@@ -106,7 +106,7 @@ fn spawn_backend_if_needed() -> Option<Child> {
 
     let child = cmd.spawn().ok()?;
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if backend_reachable() {
             break;

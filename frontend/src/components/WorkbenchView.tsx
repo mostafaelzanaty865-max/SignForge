@@ -101,6 +101,7 @@ export function WorkbenchView({
     setPatch({
       ...DEFAULT_PATCH,
       strip_plugins: signingMode === 'apple_id' && meta.app_extensions_count > 0,
+      strip_watch: signingMode === 'apple_id' && meta.has_watch_app,
     })
   }
 

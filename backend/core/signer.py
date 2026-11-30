@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import plistlib
 import shutil
 import struct
@@ -225,6 +226,13 @@ def sign_ipa_sync(
         _log(f"Unpacking {src_ipa.name} into temporary workspace")
         with zipfile.ZipFile(src_ipa, "r") as zf:
             zf.extractall(work_dir)
+
+        # Ensure extracted files/dirs are writable on Windows (some macOS-built IPAs carry read-only bits)
+        for extracted in work_dir.rglob("*"):
+            try:
+                os.chmod(extracted, 0o777 if extracted.is_dir() else 0o666)
+            except OSError:
+                pass
 
         payload_dir = work_dir / "Payload"
         app_bundles = list(payload_dir.glob("*.app")) if payload_dir.is_dir() else []
