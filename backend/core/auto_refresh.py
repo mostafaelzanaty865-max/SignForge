@@ -99,12 +99,17 @@ class AutoRefreshDaemon:
         self.last_scan_summary: str = "Idle"
         self._alerted_ids: set[str] = set()
         self._failure_backoff: dict[str, float] = {}
+        self._scan_lock = asyncio.Lock()
 
     @property
     def is_running(self) -> bool:
-        return self._running
+        return bool(self._running and self._task is not None and not self._task.done())
 
     def start(self) -> None:
+        try:
+            db.recover_interrupted_state()
+        except Exception:
+            pass
         if self._task is None or self._task.done():
             self._running = True
             self._task = asyncio.create_task(self._loop())
@@ -120,25 +125,36 @@ class AutoRefreshDaemon:
 
     async def _loop(self) -> None:
         while self._running:
-            settings = db.get_settings()
-            interval = max(20, int(settings.get("check_interval_seconds", 60)))
-            if settings.get("auto_refresh_enabled", True):
-                try:
+            interval = 60
+            try:
+                settings = db.get_settings()
+                interval = max(20, min(86400, int(settings.get("check_interval_seconds", 60))))
+                if settings.get("auto_refresh_enabled", True):
                     await self.scan_and_refresh_due(trigger_auto=True)
-                except Exception as exc:
-                    self.last_scan_summary = f"Scan warning: {exc}"
+            except Exception as exc:
+                self.last_scan_summary = f"Scan warning: {exc}"
             await asyncio.sleep(interval)
 
     async def scan_and_refresh_due(self, trigger_auto: bool = True, manual: bool = False) -> dict[str, Any]:
+        async with self._scan_lock:
+            return await self._scan_and_refresh_due_locked(trigger_auto=trigger_auto, manual=manual)
+
+    async def _scan_and_refresh_due_locked(self, trigger_auto: bool = True, manual: bool = False) -> dict[str, Any]:
         settings = db.get_settings()
-        threshold_hours = int(settings.get("refresh_threshold_hours", 48))
-        low_alert_hours = int(settings.get("notify_low_expiry_hours", 24))
+        try:
+            threshold_hours = max(1, min(168, int(settings.get("refresh_threshold_hours", 48))))
+        except (TypeError, ValueError):
+            threshold_hours = 48
+        try:
+            low_alert_hours = max(1, min(168, int(settings.get("notify_low_expiry_hours", 24))))
+        except (TypeError, ValueError):
+            low_alert_hours = 24
         notify_enabled = bool(settings.get("notify_on_refresh", True))
         wifi_allowed = bool(settings.get("wifi_silent_refresh", True))
 
         connected = await list_devices()
         connected_by_udid = {
-            d["udid"]: d
+            d["udid"].replace("-", "").upper(): d
             for d in connected
             if d.get("paired") and (wifi_allowed or d.get("connection_type") == "USB")
         }
@@ -175,10 +191,32 @@ class AutoRefreshDaemon:
                 if now_mono < until:
                     continue
 
+            # Static .p12/.mobileprovision certificates cannot be silently extended; warn once instead of looping!
+            if app.get("signing_mode") != "apple_id":
+                if rem_h <= low_alert_hours and app["id"] not in self._alerted_ids:
+                    self._alerted_ids.add(app["id"])
+                    if notify_enabled:
+                        send_windows_toast(
+                            "SignForge Certificate Alert",
+                            f"{app['display_name']} certificate expires in {int(rem_h)}h. Import a fresh profile in Accounts & Certs.",
+                        )
+                continue
+
             if is_due and app.get("auto_refresh") and trigger_auto:
-                udid = app["device_udid"]
+                norm_udid = app["device_udid"].replace("-", "").upper()
                 ipa_vault_path = app.get("ipa_vault_path")
-                if udid in connected_by_udid and ipa_vault_path and Path(ipa_vault_path).is_file():
+                if not ipa_vault_path or not Path(ipa_vault_path).is_file():
+                    db.update_tracked_app_fields(
+                        app["id"],
+                        {
+                            "auto_refresh": False,
+                            "last_refresh_status": "error",
+                            "last_error": "Cached source IPA is missing from local vault — reinstall via Workbench to re-enable auto-refresh.",
+                        },
+                    )
+                    continue
+
+                if norm_udid in connected_by_udid:
                     job = await self.refresh_single_app(app["id"])
                     if job:
                         refreshed_jobs.append(job["id"])
@@ -186,7 +224,7 @@ class AutoRefreshDaemon:
                         if notify_enabled:
                             send_windows_toast(
                                 "SignForge 7-Day Shield",
-                                f"Auto-refresh started for {app['display_name']} ({connected_by_udid[udid]['connection_type']})",
+                                f"Auto-refresh started for {app['display_name']} ({connected_by_udid[norm_udid]['connection_type']})",
                             )
                 elif rem_h <= low_alert_hours and app["id"] not in self._alerted_ids:
                     due_unreachable.append(app["display_name"])

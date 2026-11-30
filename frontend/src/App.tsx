@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Globe, RefreshCw } from 'lucide-react'
+import { AlertTriangle, Globe, RefreshCw } from 'lucide-react'
 import { api, WS_URL } from './api'
 import { AccountsCertsView } from './components/AccountsCertsView'
 import { DevicesView } from './components/DevicesView'
@@ -16,9 +16,21 @@ import type {
   IpaMetadata,
   Lang,
   NavTab,
+  PatchOptions,
   ShieldResponse,
   SideloadJob,
 } from './types'
+
+export const DEFAULT_PATCH: PatchOptions = {
+  display_name: '',
+  bundle_id: '',
+  version: '',
+  minimum_os_version: '',
+  enable_file_sharing: false,
+  remove_supported_devices: false,
+  strip_plugins: false,
+  strip_watch: false,
+}
 
 export default function App() {
   const [lang, setLang] = useState<Lang>(() => {
@@ -27,16 +39,23 @@ export default function App() {
   })
   const [activeTab, setActiveTab] = useState<NavTab>('workbench')
   const [engineOnline, setEngineOnline] = useState(false)
+  const [bootChecked, setBootChecked] = useState(false)
   const [devices, setDevices] = useState<DeviceInfo[]>([])
   const [accounts, setAccounts] = useState<AppleAccount[]>([])
   const [certificates, setCertificates] = useState<CertificateRecord[]>([])
   const [shield, setShield] = useState<ShieldResponse | null>(null)
   const [activeIpa, setActiveIpa] = useState<IpaMetadata | null>(null)
+  const [signingMode, setSigningMode] = useState<'apple_id' | 'certificate'>('apple_id')
+  const [patch, setPatch] = useState<PatchOptions>(DEFAULT_PATCH)
   const [activeJob, setActiveJob] = useState<SideloadJob | null>(null)
   const [refreshingDevices, setRefreshingDevices] = useState(false)
 
   const activeJobRef = useRef<SideloadJob | null>(null)
   activeJobRef.current = activeJob
+  const wsOpenRef = useRef(false)
+
+  const isJobActive =
+    activeJob?.status === 'running' || activeJob?.status === 'queued'
 
   useEffect(() => {
     document.documentElement.lang = lang
@@ -44,13 +63,45 @@ export default function App() {
     window.localStorage.setItem('signforge_lang', lang)
   }, [lang])
 
+  const applyIpaWithDefaults = useCallback(
+    (meta: IpaMetadata | null, modeOverride?: 'apple_id' | 'certificate') => {
+      setActiveIpa(meta)
+      if (!meta) {
+        setPatch(DEFAULT_PATCH)
+        return
+      }
+      const mode = modeOverride ?? signingMode
+      setPatch({
+        ...DEFAULT_PATCH,
+        strip_plugins: mode === 'apple_id' && meta.app_extensions_count > 0,
+        strip_watch: mode === 'apple_id' && meta.has_watch_app,
+      })
+    },
+    [signingMode],
+  )
+
+  const handleSetSigningMode = useCallback(
+    (nextMode: 'apple_id' | 'certificate') => {
+      setSigningMode(nextMode)
+      if (activeIpa && nextMode === 'apple_id') {
+        setPatch((prev) => ({
+          ...prev,
+          strip_plugins: prev.strip_plugins || activeIpa.app_extensions_count > 0,
+          strip_watch: prev.strip_watch || activeIpa.has_watch_app,
+        }))
+      }
+    },
+    [activeIpa],
+  )
+
   const loadDevices = useCallback(async () => {
     setRefreshingDevices(true)
     try {
       const res = await api.listDevices()
       setDevices(res.devices)
     } catch {
-      // Backend might be warming up
+      // If engine is offline, clear stale device cards
+      setDevices([])
     } finally {
       setRefreshingDevices(false)
     }
@@ -60,32 +111,63 @@ export default function App() {
     try {
       await api.health()
       setEngineOnline(true)
-      const [accRes, certRes, shieldRes, jobsRes] = await Promise.all([
-        api.listAccounts(),
-        api.listCertificates(),
-        api.shieldStatus(),
-        api.listJobs(),
-      ])
-      setAccounts(accRes.accounts)
-      setCertificates(certRes.certificates)
-      setShield(shieldRes)
-      if (jobsRes.jobs.length > 0 && !activeJobRef.current) {
-        const latest = jobsRes.jobs[0]
-        if (latest.status === 'running') {
-          setActiveJob(latest)
-        }
-      }
     } catch {
       setEngineOnline(false)
+      setDevices([])
+      setBootChecked(true)
+      return
     }
+    setBootChecked(true)
+
+    // Fetch lightweight DB endpoints independently from slower USB/Wi-Fi shieldStatus()
+    const [accRes, certRes, jobsRes] = await Promise.allSettled([
+      api.listAccounts(),
+      api.listCertificates(),
+      api.listJobs(),
+    ])
+    if (accRes.status === 'fulfilled') setAccounts(accRes.value.accounts)
+    if (certRes.status === 'fulfilled') setCertificates(certRes.value.certificates)
+    if (jobsRes.status === 'fulfilled') {
+      const jobs = jobsRes.value.jobs
+      const cur = activeJobRef.current
+      if (cur) {
+        const reconciled = jobs.find((j) => j.id === cur.id)
+        if (reconciled) {
+          setActiveJob(reconciled)
+        }
+      } else if (jobs.length > 0 && (jobs[0].status === 'running' || jobs[0].status === 'queued')) {
+        setActiveJob(jobs[0])
+      }
+    }
+
+    api
+      .shieldStatus()
+      .then(setShield)
+      .catch(() => {})
   }, [])
 
   useEffect(() => {
     loadDevices()
     loadCoreState()
     const timer = window.setInterval(() => {
-      // Do not poll usbmuxd/misagent while an active USB/Wi-Fi IPA installation is running
-      if (activeJobRef.current?.status === 'running') return
+      const busy =
+        activeJobRef.current?.status === 'running' ||
+        activeJobRef.current?.status === 'queued'
+      if (busy) {
+        // Reconcile active job if WS dropped so UI can never permanently freeze in "Running"
+        if (!wsOpenRef.current) {
+          api
+            .listJobs()
+            .then((r) => {
+              const cur = activeJobRef.current
+              if (!cur) return
+              const found = r.jobs.find((j) => j.id === cur.id)
+              if (found) setActiveJob(found)
+            })
+            .catch(() => {})
+        }
+        return
+      }
       loadDevices()
       loadCoreState()
     }, 15000)
@@ -102,10 +184,22 @@ export default function App() {
       if (closed) return
       try {
         ws = new WebSocket(WS_URL)
-        ws.onopen = () => setEngineOnline(true)
+        ws.onopen = () => {
+          wsOpenRef.current = true
+          setEngineOnline(true)
+          loadCoreState()
+          const busy =
+            activeJobRef.current?.status === 'running' ||
+            activeJobRef.current?.status === 'queued'
+          if (!busy) loadDevices()
+        }
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(ev.data)
+            if (msg.type === 'ping') {
+              ws?.send('ping')
+              return
+            }
             if (msg.type === 'job_update' && msg.data) {
               const job = msg.data as SideloadJob
               setActiveJob(job)
@@ -120,11 +214,14 @@ export default function App() {
           }
         }
         ws.onclose = () => {
+          wsOpenRef.current = false
           if (!closed) {
+            setEngineOnline(false)
             reconnectTimer = window.setTimeout(connect, 3000)
           }
         }
       } catch {
+        wsOpenRef.current = false
         reconnectTimer = window.setTimeout(connect, 3000)
       }
     }
@@ -132,10 +229,11 @@ export default function App() {
     connect()
     return () => {
       closed = true
+      wsOpenRef.current = false
       if (reconnectTimer) window.clearTimeout(reconnectTimer)
       ws?.close()
     }
-  }, [loadCoreState])
+  }, [loadCoreState, loadDevices])
 
   function handleToggleLang() {
     const next: Lang = lang === 'ar' ? 'en' : 'ar'
@@ -144,6 +242,7 @@ export default function App() {
   }
 
   const t = getCopy(lang)
+  const primaryDevice = devices.find((d) => d.paired) || devices[0] || null
 
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-[#141415] text-[#ededed]">
@@ -162,12 +261,14 @@ export default function App() {
           <div className="flex items-center gap-3 text-[13px] text-[#a1a1a6]">
             <span>
               {devices.length > 0
-                ? `${devices.length} ${t.deviceConnected}`
+                ? `${devices.length} ${devices.length === 1 ? t.deviceConnected : t.devicesConnected}`
                 : t.noDeviceConnected}
             </span>
-            {devices[0] && (
+            {primaryDevice && (
               <span className="sf-keycap hidden sm:inline-block" dir="ltr">
-                {devices[0].model_name} · iOS {devices[0].ios_version}
+                {primaryDevice.model_name}
+                {primaryDevice.ios_version ? ` · iOS ${primaryDevice.ios_version}` : ''}
+                {!primaryDevice.paired ? ' · Untrusted' : ''}
               </span>
             )}
           </div>
@@ -175,6 +276,7 @@ export default function App() {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={refreshingDevices || isJobActive}
               onClick={loadDevices}
               className="sf-btn-secondary h-8 px-3 text-[12px] flex items-center gap-1.5 cursor-pointer"
             >
@@ -199,6 +301,25 @@ export default function App() {
         {/* Fluid workspace canvas capped at 1440px */}
         <main className="flex-1 overflow-y-auto px-6 py-6 lg:px-8">
           <div className="max-w-[1440px] mx-auto pb-8">
+            {bootChecked && !engineOnline && (
+              <div className="mb-5 p-3.5 rounded-[10px] bg-[#e0a243]/10 border border-[#e0a243]/30 flex flex-wrap items-center justify-between gap-3 text-[13px] text-[#e0a243]">
+                <span className="flex items-center gap-2">
+                  <AlertTriangle size={16} strokeWidth={1.5} className="shrink-0" />
+                  <span>{t.offlineRetryBanner}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    loadCoreState()
+                    loadDevices()
+                  }}
+                  className="sf-btn-secondary h-7 px-3 text-[12px] text-[#ededed] cursor-pointer"
+                >
+                  {t.retryBtn}
+                </button>
+              </div>
+            )}
+
             {activeTab === 'workbench' && (
               <WorkbenchView
                 lang={lang}
@@ -206,7 +327,11 @@ export default function App() {
                 accounts={accounts}
                 certificates={certificates}
                 activeIpa={activeIpa}
-                onSetActiveIpa={setActiveIpa}
+                onSetActiveIpa={(ipa) => applyIpaWithDefaults(ipa)}
+                signingMode={signingMode}
+                onSetSigningMode={handleSetSigningMode}
+                patch={patch}
+                onSetPatch={setPatch}
                 activeJob={activeJob}
                 onJobStarted={(job) => setActiveJob(job)}
                 onClearJob={() => setActiveJob(null)}
@@ -225,6 +350,7 @@ export default function App() {
             {activeTab === 'accounts' && (
               <AccountsCertsView
                 lang={lang}
+                engineOnline={engineOnline}
                 accounts={accounts}
                 certificates={certificates}
                 onReload={loadCoreState}
@@ -234,9 +360,10 @@ export default function App() {
             {activeTab === 'zeropc' && (
               <ZeroPcView
                 lang={lang}
+                engineOnline={engineOnline}
                 devices={devices}
                 onLoadIpaIntoWorkbench={(ipa) => {
-                  setActiveIpa(ipa)
+                  applyIpaWithDefaults(ipa)
                   setActiveTab('workbench')
                 }}
               />

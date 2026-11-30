@@ -29,7 +29,7 @@ export function Sidebar({
   expiringCount,
 }: SidebarProps) {
   const t = getCopy(lang)
-  const primaryDevice = devices[0] || null
+  const primaryDevice = devices.find((d) => d.paired) || devices[0] || null
 
   const workspaceItems: { id: NavTab; label: string; icon: typeof Layers; meta?: string }[] = [
     { id: 'workbench', label: t.navWorkbench, icon: Layers },
@@ -153,7 +153,10 @@ export function Sidebar({
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="w-2 h-2 rounded-full bg-[#4cc38a] shrink-0" />
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: primaryDevice.paired ? '#4cc38a' : '#e0a243' }}
+                  />
                   <span className="text-[13px] font-medium text-[#ededed] truncate" dir="ltr">
                     {primaryDevice.name}
                   </span>
@@ -167,7 +170,11 @@ export function Sidebar({
                 </span>
               </div>
               <div className="flex items-center justify-between text-[12px] text-[#85858b] font-mono-tabular" dir="ltr">
-                <span>iOS {primaryDevice.ios_version || '—'}</span>
+                <span>
+                  {primaryDevice.paired
+                    ? `iOS ${primaryDevice.ios_version || '—'}`
+                    : 'Untrusted'}
+                </span>
                 <span>
                   {primaryDevice.battery_level !== null ? `${primaryDevice.battery_level}%` : primaryDevice.connection_type}
                 </span>
@@ -190,7 +197,7 @@ export function Sidebar({
             <span>{engineOnline ? t.engineOnline : t.engineOffline}</span>
           </span>
           <span className="font-mono-tabular" dir="ltr">
-            v1.0.0
+            v1.0.1
           </span>
         </div>
       </div>

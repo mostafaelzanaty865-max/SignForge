@@ -56,7 +56,13 @@ def load_private_v3_state() -> dict[str, Any] | None:
         return None
     try:
         data = json.loads(ANISETTE_V3_STATE_PATH.read_text(encoding="utf-8"))
-        if data.get("adi_pb") and data.get("identifier") and data.get("device_id"):
+        if (
+            data.get("adi_pb")
+            and data.get("identifier")
+            and data.get("device_id")
+            and data.get("server_url")
+            and data.get("local_user_lu")
+        ):
             return data
     except Exception:
         pass
@@ -65,7 +71,9 @@ def load_private_v3_state() -> dict[str, Any] | None:
 
 def _save_private_v3_state(state: dict[str, Any]) -> None:
     ensure_app_dirs()
-    ANISETTE_V3_STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp_path = ANISETTE_V3_STATE_PATH.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp_path, ANISETTE_V3_STATE_PATH)
 
 
 def get_private_identity_status() -> dict[str, Any]:
@@ -104,7 +112,7 @@ async def provision_private_v3_identity(
 
         candidates = list(
             dict.fromkeys(
-                [u.rstrip("/") for u in V3_PROVISION_SERVERS + (server_urls or []) if u and u.startswith("http")]
+                [u.rstrip("/") for u in (server_urls or []) + V3_PROVISION_SERVERS if u and u.startswith("http")]
             )
         )
         last_error: Exception | None = None
@@ -112,7 +120,8 @@ async def provision_private_v3_identity(
         for base_url in candidates:
             ws_url = base_url.replace("https://", "wss://").replace("http://", "ws://") + "/v3/provisioning_session"
             try:
-                async with httpx.AsyncClient(timeout=15.0, verify=_apple_ssl_context()) as client:
+                ssl_ctx = _apple_ssl_context()
+                async with httpx.AsyncClient(timeout=15.0, verify=ssl_ctx, follow_redirects=True) as client:
                     ci_resp = await client.get(f"{base_url}/v3/client_info", headers={"User-Agent": "SignForge/1.0"})
                     ci_resp.raise_for_status()
                     ci_data = ci_resp.json()
@@ -152,18 +161,19 @@ async def provision_private_v3_identity(
                     start_resp.raise_for_status()
                     spim = plistlib.loads(start_resp.content)["Response"]["spim"]
 
-                    async with websockets.connect(ws_url, open_timeout=10, close_timeout=5) as ws:
-                        msg1 = json.loads(await ws.recv())
+                    ws_ssl = ssl_ctx if ws_url.startswith("wss://") else None
+                    async with websockets.connect(ws_url, open_timeout=10, close_timeout=5, ssl=ws_ssl) as ws:
+                        msg1 = json.loads(await asyncio.wait_for(ws.recv(), timeout=15.0))
                         if msg1.get("result") != "GiveIdentifier":
                             raise RuntimeError(f"Unexpected v3 handshake step 1: {msg1}")
                         await ws.send(json.dumps({"identifier": identifier_b64}))
 
-                        msg2 = json.loads(await ws.recv())
+                        msg2 = json.loads(await asyncio.wait_for(ws.recv(), timeout=15.0))
                         if msg2.get("result") != "GiveStartProvisioningData":
                             raise RuntimeError(f"Unexpected v3 handshake step 2: {msg2}")
                         await ws.send(json.dumps({"spim": spim}))
 
-                        msg3 = json.loads(await ws.recv())
+                        msg3 = json.loads(await asyncio.wait_for(ws.recv(), timeout=15.0))
                         if msg3.get("result") != "GiveEndProvisioningData":
                             raise RuntimeError(f"Unexpected v3 handshake step 3: {msg3}")
                         cpim = msg3["cpim"]
@@ -180,7 +190,7 @@ async def provision_private_v3_identity(
                             raise RuntimeError(f"Apple midFinishProvisioning rejected: {end_body.get('Status')}")
 
                         await ws.send(json.dumps({"ptm": end_body["ptm"], "tk": end_body["tk"]}))
-                        msg4 = json.loads(await ws.recv())
+                        msg4 = json.loads(await asyncio.wait_for(ws.recv(), timeout=15.0))
                         if msg4.get("result") != "ProvisioningSuccess" or not msg4.get("adi_pb"):
                             raise RuntimeError(f"v3 provisioning failed: {msg4}")
 
@@ -219,14 +229,14 @@ async def fetch_anisette_headers(
     # Prioritize THIS identity's provisioning server and mutually-compatible Apple-ADI v3 mirrors
     fallback_urls = list(
         dict.fromkeys(
-            [base_url]
+            [u.rstrip("/") for u in (server_urls or []) if u and u.startswith("http")]
+            + [base_url]
             + [u.rstrip("/") for u in V3_PROVISION_SERVERS if u]
-            + [u.rstrip("/") for u in (server_urls or []) if u and u.startswith("http")]
         )
     )
 
     last_error: Exception | None = None
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=timeout, verify=_apple_ssl_context(), follow_redirects=True) as client:
         for url in fallback_urls:
             try:
                 resp = await client.post(
@@ -238,6 +248,15 @@ async def fetch_anisette_headers(
                 data = resp.json()
                 if data.get("result") != "Headers" or not data.get("X-Apple-I-MD") or not data.get("X-Apple-I-MD-M"):
                     raise ValueError(f"v3 get_headers rejected at {url}: {data}")
+
+                # Persist working mirror so subsequent calls do not stall on an offline primary
+                if url != base_url:
+                    try:
+                        updated_state = dict(state)
+                        updated_state["server_url"] = url
+                        _save_private_v3_state(updated_state)
+                    except Exception:
+                        pass
 
                 headers = {
                     "X-Apple-I-Client-Time": _utc_client_time(),

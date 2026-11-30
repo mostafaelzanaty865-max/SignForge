@@ -10,8 +10,9 @@ datas = [
     (str(root / "core" / "certs" / "apple_roots.pem"), "core/certs"),
     (str(root / "core" / "certs" / "apple_wwdr_g3.pem"), "core/certs"),
 ]
-if frontend_dist.is_dir():
-    datas.append((str(frontend_dist), "frontend_dist"))
+if not (frontend_dist / "index.html").is_file():
+    raise SystemExit(f"Frontend dist missing at {frontend_dist}. Run 'npm run build' in frontend/ first.")
+datas.append((str(frontend_dist), "frontend_dist"))
 
 datas += collect_data_files("certifi")
 datas += collect_data_files("pymobiledevice3")

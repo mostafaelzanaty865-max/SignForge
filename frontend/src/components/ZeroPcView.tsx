@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Check, Copy, Download, ExternalLink, FileKey2, ShieldCheck } from 'lucide-react'
 import { api } from '../api'
 import { formatBytes, getCopy } from '../i18n'
@@ -6,44 +6,52 @@ import type { DeviceInfo, IpaMetadata, Lang, ZeroPcStatus } from '../types'
 
 interface ZeroPcViewProps {
   lang: Lang
+  engineOnline: boolean
   devices: DeviceInfo[]
   onLoadIpaIntoWorkbench: (ipa: IpaMetadata) => void
 }
 
-export function ZeroPcView({ lang, devices, onLoadIpaIntoWorkbench }: ZeroPcViewProps) {
+export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench }: ZeroPcViewProps) {
   const t = getCopy(lang)
   const [status, setStatus] = useState<ZeroPcStatus | null>(null)
+  const [loadingStatus, setLoadingStatus] = useState(true)
+  const [statusError, setStatusError] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [pairingError, setPairingError] = useState<string | null>(null)
+  const [downloadError, setDownloadError] = useState<string | null>(null)
   const [copiedPath, setCopiedPath] = useState<string | null>(null)
 
-  const primaryDevice = devices.find((d) => d.paired) || devices[0] || null
+  const pairedDevice = devices.find((d) => d.paired) || null
 
-  async function loadStatus() {
+  const loadStatus = useCallback(async () => {
+    setLoadingStatus(true)
+    setStatusError(null)
     try {
       const res = await api.zeroPcStatus()
       setStatus(res)
-    } catch {
-      // Ignore offline error
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoadingStatus(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
     loadStatus()
-  }, [])
+  }, [loadStatus, engineOnline])
 
   async function handleExportPairing() {
-    if (!primaryDevice) return
+    if (!pairedDevice) return
     setBusyId('pairing')
-    setError(null)
+    setPairingError(null)
     setMessage(null)
     try {
-      const res = await api.exportPairing(primaryDevice.udid)
+      const res = await api.exportPairing(pairedDevice.udid)
       setMessage(res.file_path)
       await loadStatus()
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setPairingError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusyId(null)
     }
@@ -51,12 +59,12 @@ export function ZeroPcView({ lang, devices, onLoadIpaIntoWorkbench }: ZeroPcView
 
   async function handleDownloadEcosystem(url: string, filename: string, id: string) {
     setBusyId(id)
-    setError(null)
+    setDownloadError(null)
     try {
       const res = await api.downloadEcosystemIpa(url, filename)
       onLoadIpaIntoWorkbench(res.ipa)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setDownloadError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusyId(null)
     }
@@ -80,14 +88,19 @@ export function ZeroPcView({ lang, devices, onLoadIpaIntoWorkbench }: ZeroPcView
           </div>
           <button
             type="button"
-            disabled={!primaryDevice || busyId === 'pairing'}
+            disabled={!pairedDevice || busyId !== null}
+            title={!pairedDevice ? t.missingDeviceHint : undefined}
             onClick={handleExportPairing}
             className="sf-btn-primary h-9 px-4 text-[13px] flex items-center gap-2 shrink-0 cursor-pointer"
           >
             <FileKey2 size={15} strokeWidth={1.5} />
-            <span>{t.exportPairing}</span>
+            <span>{busyId === 'pairing' ? '...' : t.exportPairing}</span>
           </button>
         </div>
+
+        {!pairedDevice && (
+          <div className="text-[12px] text-[#85858b]">{t.missingDeviceHint}</div>
+        )}
 
         {message && (
           <div
@@ -97,16 +110,18 @@ export function ZeroPcView({ lang, devices, onLoadIpaIntoWorkbench }: ZeroPcView
             {message}
           </div>
         )}
-        {error && (
+        {pairingError && (
           <div className="p-3 rounded-[8px] bg-[#e5484d]/10 border border-[#e5484d]/25 text-[12px] text-[#e5484d]" dir="ltr">
-            {error}
+            {pairingError}
           </div>
         )}
 
         {/* Exported pairing history */}
         <div className="pt-3 border-t border-[rgba(237,237,237,0.08)]">
           <div className="text-[12px] text-[#85858b] mb-2">{t.exportedPairings}</div>
-          {!status || status.exported_pairings.length === 0 ? (
+          {loadingStatus && !status ? (
+            <div className="text-[13px] text-[#85858b]">{t.loadingStatus}</div>
+          ) : !status || status.exported_pairings.length === 0 ? (
             <div className="text-[13px] text-[#85858b]">{t.noPairingsYet}</div>
           ) : (
             <div className="flex flex-col gap-1.5">
@@ -150,61 +165,82 @@ export function ZeroPcView({ lang, devices, onLoadIpaIntoWorkbench }: ZeroPcView
           <p className="text-[13px] text-[#a1a1a6] mt-1">{t.step2Desc}</p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {(status?.ecosystem || []).map((item) => (
-            <div
-              key={item.id}
-              className="p-4 rounded-[10px] bg-[#141415] border border-[rgba(237,237,237,0.08)] flex flex-col justify-between gap-4"
+        {downloadError && (
+          <div className="p-3 rounded-[8px] bg-[#e5484d]/10 border border-[#e5484d]/25 text-[12px] text-[#e5484d]" dir="ltr">
+            {downloadError}
+          </div>
+        )}
+
+        {statusError && !status ? (
+          <div className="p-4 rounded-[8px] bg-[#141415] border border-[rgba(237,237,237,0.08)] flex items-center justify-between gap-3 text-[13px] text-[#a1a1a6]">
+            <span dir="ltr" className="truncate">{statusError}</span>
+            <button
+              type="button"
+              onClick={loadStatus}
+              className="sf-btn-secondary h-8 px-3 text-[12px] shrink-0 cursor-pointer"
             >
-              <div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[15px] font-medium text-[#ededed]" dir="ltr">
-                    {item.name}
-                  </span>
-                  {item.latest_tag && (
-                    <span className="sf-keycap" dir="ltr">
-                      {item.latest_tag}
+              {t.retryBtn}
+            </button>
+          </div>
+        ) : loadingStatus && !status ? (
+          <div className="text-[13px] text-[#85858b] py-4">{t.loadingStatus}</div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {(status?.ecosystem || []).map((item) => (
+              <div
+                key={item.id}
+                className="p-4 rounded-[10px] bg-[#141415] border border-[rgba(237,237,237,0.08)] flex flex-col justify-between gap-4"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[15px] font-medium text-[#ededed]" dir="ltr">
+                      {item.name}
                     </span>
+                    {item.latest_tag && (
+                      <span className="sf-keycap" dir="ltr">
+                        {item.latest_tag}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[13px] text-[#a1a1a6] mt-2">
+                    {lang === 'ar' ? item.summary_ar : item.summary_en}
+                  </p>
+                  {item.ipa_name && (
+                    <div className="flex items-center gap-2 mt-2.5 text-[11px] font-mono-tabular text-[#85858b]" dir="ltr">
+                      <span className="sf-keycap">{item.ipa_name}</span>
+                      {item.ipa_size_bytes ? <span>{formatBytes(item.ipa_size_bytes)}</span> : null}
+                    </div>
                   )}
                 </div>
-                <p className="text-[13px] text-[#a1a1a6] mt-2">
-                  {lang === 'ar' ? item.summary_ar : item.summary_en}
-                </p>
-                {item.ipa_name && (
-                  <div className="flex items-center gap-2 mt-2.5 text-[11px] font-mono-tabular text-[#85858b]" dir="ltr">
-                    <span className="sf-keycap">{item.ipa_name}</span>
-                    {item.ipa_size_bytes ? <span>{formatBytes(item.ipa_size_bytes)}</span> : null}
-                  </div>
-                )}
-              </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                {item.ipa_download_url && item.ipa_name && (
-                  <button
-                    type="button"
-                    disabled={busyId === item.id}
-                    onClick={() =>
-                      handleDownloadEcosystem(item.ipa_download_url!, item.ipa_name!, item.id)
-                    }
-                    className="sf-btn-primary h-8 px-3 text-[12px] flex items-center gap-1.5 cursor-pointer"
+                <div className="flex flex-wrap items-center gap-2">
+                  {item.ipa_download_url && item.ipa_name && (
+                    <button
+                      type="button"
+                      disabled={busyId !== null}
+                      onClick={() =>
+                        handleDownloadEcosystem(item.ipa_download_url!, item.ipa_name!, item.id)
+                      }
+                      className="sf-btn-primary h-8 px-3 text-[12px] flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download size={14} strokeWidth={1.5} />
+                      <span>{busyId === item.id ? '...' : t.downloadToWorkbench}</span>
+                    </button>
+                  )}
+                  <a
+                    href={item.release_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="sf-btn-secondary h-8 px-3 text-[12px] inline-flex items-center gap-1.5"
                   >
-                    <Download size={14} strokeWidth={1.5} />
-                    <span>{busyId === item.id ? '...' : t.downloadToWorkbench}</span>
-                  </button>
-                )}
-                <a
-                  href={item.release_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="sf-btn-secondary h-8 px-3 text-[12px] inline-flex items-center gap-1.5"
-                >
-                  <ExternalLink size={13} strokeWidth={1.5} />
-                  <span>{t.openGithub}</span>
-                </a>
+                    <ExternalLink size={13} strokeWidth={1.5} />
+                    <span>{t.openGithub}</span>
+                  </a>
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Step 3: On-device renewal summary */}

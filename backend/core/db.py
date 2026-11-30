@@ -29,7 +29,7 @@ class Database:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
         conn.execute("PRAGMA foreign_keys=ON;")
         try:
             yield conn
@@ -42,6 +42,7 @@ class Database:
 
     def _init_schema(self) -> None:
         with _LOCK, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS accounts (
@@ -216,9 +217,12 @@ class Database:
         app_ids_max: int = 10,
     ) -> dict[str, Any]:
         now = utc_now_iso()
-        existing = self.get_account_by_email(email)
-        acc_id = existing["id"] if existing else str(uuid.uuid4())
         with _LOCK, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM accounts WHERE lower(email) = lower(?)",
+                (email,),
+            ).fetchone()
+            acc_id = str(existing["id"]) if existing else str(uuid.uuid4())
             if existing:
                 conn.execute(
                     """
@@ -521,6 +525,45 @@ class Database:
             out.append(d)
         return out
 
+    def recover_interrupted_state(self) -> None:
+        """Reset any jobs/apps left stuck in running/refreshing after an abrupt process exit."""
+        now = utc_now_iso()
+        with _LOCK, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tracked_apps
+                SET last_refresh_status = 'active',
+                    last_error = COALESCE(last_error, 'Previous refresh was interrupted by app restart'),
+                    updated_at = ?
+                WHERE last_refresh_status = 'refreshing'
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'failed',
+                    stage = 'error',
+                    error = COALESCE(error, 'Interrupted by engine restart'),
+                    updated_at = ?
+                WHERE status IN ('queued', 'running')
+                """,
+                (now,),
+            )
+
+    def pause_auto_refresh_for_cert(self, cert_id: str) -> None:
+        with _LOCK, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tracked_apps
+                SET auto_refresh = 0,
+                    last_error = 'Associated signing certificate was deleted from vault',
+                    updated_at = ?
+                WHERE cert_id = ?
+                """,
+                (utc_now_iso(), cert_id),
+            )
+
     def update_job(
         self,
         job_id: str,
@@ -536,6 +579,12 @@ class Database:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 return None
+            # Guard against late async log/progress updates reverting terminal job status/stage
+            current_status = row["status"]
+            if current_status in ("completed", "failed"):
+                status = None
+                stage = None
+                progress = None
             logs = json.loads(row["logs_json"] or "[]")
             if log_line is not None:
                 logs.append({"ts": utc_now_iso(), "msg": log_line})

@@ -85,8 +85,10 @@ def uncrush_ios_png(png_bytes: bytes) -> bytes:
     idat_parts: list[bytes] = []
     other_chunks: list[tuple[bytes, bytes]] = []
 
-    while pos + 8 <= len(png_bytes):
+    while pos + 12 <= len(png_bytes):
         length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+        if pos + 12 + length > len(png_bytes):
+            return png_bytes
         ctype = png_bytes[pos + 4 : pos + 8]
         cdata = png_bytes[pos + 8 : pos + 8 + length]
         pos += 12 + length
@@ -102,16 +104,29 @@ def uncrush_ios_png(png_bytes: bytes) -> bytes:
         else:
             other_chunks.append((ctype, cdata))
 
-    if not is_cgbi or ihdr_data is None:
+    if not is_cgbi or ihdr_data is None or len(ihdr_data) < 13:
         return png_bytes
 
     width, height, bit_depth, color_type = struct.unpack(">IIBB", ihdr_data[:10])
-    if bit_depth != 8 or color_type not in (2, 6):
+    interlace = ihdr_data[12]
+    if (
+        bit_depth != 8
+        or color_type not in (2, 6)
+        or interlace != 0
+        or width <= 0
+        or height <= 0
+        or width > 2048
+        or height > 2048
+    ):
         return png_bytes
 
     bpp = 4 if color_type == 6 else 3
+    max_raw = height * (1 + width * bpp)
     try:
-        raw_scanlines = zlib.decompress(b"".join(idat_parts), -15)
+        dec = zlib.decompressobj(-15)
+        raw_scanlines = dec.decompress(b"".join(idat_parts), max_raw + 1)
+        if len(raw_scanlines) > max_raw:
+            return png_bytes
         pixels = _unfilter_scanlines(raw_scanlines, width, height, bpp)
     except Exception:
         return png_bytes
@@ -181,19 +196,24 @@ def inspect_ipa(ipa_path: str | Path) -> dict[str, Any]:
 
     with zipfile.ZipFile(path, "r") as zf:
         names = zf.namelist()
+        names_set = set(names)
         app_dirs = sorted(
             {
                 "/".join(n.split("/")[:2]) + "/"
                 for n in names
-                if n.startswith("Payload/") and len(n.split("/")) >= 2 and n.split("/")[1].endswith(".app")
+                if n.startswith("Payload/")
+                and len(n.split("/")) >= 2
+                and n.split("/")[1].endswith(".app")
+                and not n.split("/")[1].startswith("._")
             }
         )
+        app_dirs = [d for d in app_dirs if (d + "Info.plist") in names_set] or app_dirs
         if not app_dirs:
             raise ValueError("Invalid IPA archive: no Payload/*.app bundle found")
 
         app_prefix = app_dirs[0]
         info_plist_member = app_prefix + "Info.plist"
-        if info_plist_member not in names:
+        if info_plist_member not in names_set:
             raise ValueError(f"Missing Info.plist inside {app_prefix}")
 
         plist = plistlib.loads(zf.read(info_plist_member))
@@ -250,9 +270,12 @@ def inspect_ipa(ipa_path: str | Path) -> dict[str, Any]:
             reverse=True,
         )
         if icon_candidates:
-            raw_icon = zf.read(icon_candidates[0])
-            clean_png = uncrush_ios_png(raw_icon)
-            icon_b64 = "data:image/png;base64," + base64.b64encode(clean_png).decode("ascii")
+            try:
+                raw_icon = zf.read(icon_candidates[0])
+                clean_png = uncrush_ios_png(raw_icon)
+                icon_b64 = "data:image/png;base64," + base64.b64encode(clean_png).decode("ascii")
+            except Exception:
+                icon_b64 = None
 
         display_name = (
             plist.get("CFBundleDisplayName")
@@ -318,10 +341,24 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
                     try:
                         ext_plist = plistlib.loads(ext_plist_path.read_bytes())
                         ext_bid = str(ext_plist.get("CFBundleIdentifier") or "")
-                        if old_bundle_id and ext_bid.startswith(old_bundle_id + "."):
+                        if old_bundle_id and ext_bid.lower().startswith(old_bundle_id.lower() + "."):
                             suffix = ext_bid[len(old_bundle_id) :]
                             ext_plist["CFBundleIdentifier"] = new_bundle_id + suffix
                             ext_plist_path.write_bytes(plistlib.dumps(ext_plist, fmt=plistlib.FMT_XML))
+                    except Exception:
+                        continue
+        if not options.get("strip_watch"):
+            watch_dir = app_path / "Watch"
+            if watch_dir.is_dir():
+                for w_plist_path in watch_dir.glob("*.app/Info.plist"):
+                    try:
+                        w_plist = plistlib.loads(w_plist_path.read_bytes())
+                        if "WKCompanionAppBundleIdentifier" in w_plist:
+                            w_plist["WKCompanionAppBundleIdentifier"] = new_bundle_id
+                        w_bid = str(w_plist.get("CFBundleIdentifier") or "")
+                        if old_bundle_id and w_bid.lower().startswith(old_bundle_id.lower() + "."):
+                            w_plist["CFBundleIdentifier"] = new_bundle_id + w_bid[len(old_bundle_id) :]
+                        w_plist_path.write_bytes(plistlib.dumps(w_plist, fmt=plistlib.FMT_XML))
                     except Exception:
                         continue
 
@@ -384,33 +421,38 @@ def detect_special_app_in_ipa(ipa_path: str | Path) -> str | None:
     try:
         with zipfile.ZipFile(ipa_path, "r") as zf:
             names = zf.namelist()
+            names_set = set(names)
             app_dirs = sorted(
                 {
                     "/".join(n.split("/")[:2]) + "/"
                     for n in names
-                    if n.startswith("Payload/") and len(n.split("/")) >= 2 and n.split("/")[1].endswith(".app")
+                    if n.startswith("Payload/")
+                    and len(n.split("/")) >= 2
+                    and n.split("/")[1].endswith(".app")
+                    and not n.split("/")[1].startswith("._")
                 }
             )
+            app_dirs = [d for d in app_dirs if (d + "Info.plist") in names_set] or app_dirs
             if not app_dirs:
                 return None
             app_prefix = app_dirs[0]
             info_member = app_prefix + "Info.plist"
-            if info_member not in names:
+            if info_member not in names_set:
                 return None
             plist = plistlib.loads(zf.read(info_member))
             bid = str(plist.get("CFBundleIdentifier") or "")
-            if bid == "com.SideStore.SideStore":
+            if bid.startswith("com.SideStore.SideStore"):
                 return "sidestore"
             # Check for embedded SideStoreApp.framework (combined LiveContainer+SideStore)
             for member in names:
                 if member.startswith(app_prefix + "Frameworks/") and member.endswith(".framework/Info.plist"):
                     try:
                         fw_pl = plistlib.loads(zf.read(member))
-                        if str(fw_pl.get("CFBundleIdentifier") or "") == "com.SideStore.SideStore":
+                        if str(fw_pl.get("CFBundleIdentifier") or "").startswith("com.SideStore.SideStore"):
                             return "sidestore_lc"
                     except Exception:
                         continue
-            if bid == "com.kdt.livecontainer":
+            if bid.startswith("com.kdt.livecontainer"):
                 return "livecontainer"
     except Exception:
         return None

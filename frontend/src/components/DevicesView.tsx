@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
 import {
+  AlertTriangle,
   Battery,
   Check,
   Copy,
   FileKey2,
+  Link2,
   RefreshCw,
   Smartphone,
   Trash2,
@@ -25,6 +27,9 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
   const [selectedUdid, setSelectedUdid] = useState<string>('')
   const [appsData, setAppsData] = useState<DeviceAppsResponse | null>(null)
   const [loadingApps, setLoadingApps] = useState(false)
+  const [appsError, setAppsError] = useState<string | null>(null)
+  const [reloadSeq, setReloadSeq] = useState(0)
+  const [refreshingAll, setRefreshingAll] = useState(false)
   const [filterSideloaded, setFilterSideloaded] = useState(true)
   const [copied, setCopied] = useState(false)
   const [pairingPath, setPairingPath] = useState<string | null>(null)
@@ -33,22 +38,35 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
   const [confirmUninstall, setConfirmUninstall] = useState<string | null>(null)
 
   const activeDevice =
-    devices.find((d) => d.udid === selectedUdid) || devices[0] || null
+    devices.find((d) => d.udid === selectedUdid) || devices.find((d) => d.paired) || devices[0] || null
+
+  // Reset per-device transient state when switching between connected iPhones
+  useEffect(() => {
+    setPairingPath(null)
+    setActionError(null)
+    setConfirmUninstall(null)
+  }, [activeDevice?.udid])
 
   useEffect(() => {
     if (!activeDevice?.paired) {
       setAppsData(null)
+      setAppsError(null)
+      setLoadingApps(false)
       return
     }
     let cancelled = false
     setLoadingApps(true)
+    setAppsError(null)
     api
       .deviceApps(activeDevice.udid)
       .then((res) => {
         if (!cancelled) setAppsData(res)
       })
-      .catch(() => {
-        if (!cancelled) setAppsData(null)
+      .catch((err) => {
+        if (!cancelled) {
+          setAppsData(null)
+          setAppsError(err instanceof Error ? err.message : String(err))
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingApps(false)
@@ -56,7 +74,31 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
     return () => {
       cancelled = true
     }
-  }, [activeDevice?.udid, activeDevice?.paired])
+  }, [activeDevice?.udid, activeDevice?.paired, reloadSeq])
+
+  async function handleRefreshEverything() {
+    setRefreshingAll(true)
+    try {
+      await onRefreshDevices()
+      setReloadSeq((n) => n + 1)
+    } finally {
+      setRefreshingAll(false)
+    }
+  }
+
+  async function handlePairDevice(udid: string) {
+    setBusyAction('pair')
+    setActionError(null)
+    try {
+      await api.pairDevice(udid)
+      await onRefreshDevices()
+      setReloadSeq((n) => n + 1)
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
 
   async function handleExportPairing(udid: string) {
     setBusyAction('pairing')
@@ -121,10 +163,11 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
         </div>
         <button
           type="button"
-          onClick={() => onRefreshDevices()}
+          disabled={refreshingAll}
+          onClick={handleRefreshEverything}
           className="sf-btn-secondary h-9 px-4 text-[13px] flex items-center gap-2 cursor-pointer"
         >
-          <RefreshCw size={15} strokeWidth={1.5} />
+          <RefreshCw size={15} strokeWidth={1.5} className={refreshingAll ? 'animate-spin' : ''} />
           <span>{t.refreshDevices}</span>
         </button>
       </div>
@@ -171,9 +214,12 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
                     <span className="sf-keycap" dir="ltr">
                       {activeDevice.model_name}
                     </span>
-                    <span className="sf-keycap" dir="ltr">
-                      iOS {activeDevice.ios_version} ({activeDevice.build_version})
-                    </span>
+                    {activeDevice.ios_version && (
+                      <span className="sf-keycap" dir="ltr">
+                        iOS {activeDevice.ios_version}
+                        {activeDevice.build_version ? ` (${activeDevice.build_version})` : ''}
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-2 mt-2">
                     <span className="text-[12px] text-[#85858b] font-mono-tabular" dir="ltr">
@@ -196,28 +242,57 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
               </div>
 
               <div className="flex flex-wrap gap-2">
-                {!activeDevice.wifi_sync_enabled && (
+                {!activeDevice.paired ? (
                   <button
                     type="button"
-                    disabled={busyAction === 'wifi'}
-                    onClick={() => handleEnableWifi(activeDevice.udid)}
-                    className="sf-btn-secondary h-9 px-3.5 text-[13px] flex items-center gap-2 cursor-pointer"
+                    disabled={busyAction === 'pair'}
+                    onClick={() => handlePairDevice(activeDevice.udid)}
+                    className="sf-btn-primary h-9 px-4 text-[13px] flex items-center gap-2 cursor-pointer"
                   >
-                    <Wifi size={15} strokeWidth={1.5} />
-                    <span>{t.enableWifiSync}</span>
+                    <Link2 size={15} strokeWidth={1.5} />
+                    <span>{busyAction === 'pair' ? '...' : t.pairDeviceBtn}</span>
                   </button>
+                ) : (
+                  <>
+                    {!activeDevice.wifi_sync_enabled && (
+                      <button
+                        type="button"
+                        disabled={busyAction === 'wifi'}
+                        onClick={() => handleEnableWifi(activeDevice.udid)}
+                        className="sf-btn-secondary h-9 px-3.5 text-[13px] flex items-center gap-2 cursor-pointer"
+                      >
+                        <Wifi size={15} strokeWidth={1.5} />
+                        <span>{busyAction === 'wifi' ? '...' : t.enableWifiSync}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busyAction === 'pairing'}
+                      onClick={() => handleExportPairing(activeDevice.udid)}
+                      className="sf-btn-primary h-9 px-3.5 text-[13px] flex items-center gap-2 cursor-pointer"
+                    >
+                      <FileKey2 size={15} strokeWidth={1.5} />
+                      <span>{busyAction === 'pairing' ? '...' : t.exportPairing}</span>
+                    </button>
+                  </>
                 )}
-                <button
-                  type="button"
-                  disabled={busyAction === 'pairing'}
-                  onClick={() => handleExportPairing(activeDevice.udid)}
-                  className="sf-btn-primary h-9 px-3.5 text-[13px] flex items-center gap-2 cursor-pointer"
-                >
-                  <FileKey2 size={15} strokeWidth={1.5} />
-                  <span>{t.exportPairing}</span>
-                </button>
               </div>
             </div>
+
+            {!activeDevice.paired && (
+              <div className="mt-4 p-3.5 rounded-[8px] bg-[#e0a243]/10 border border-[#e0a243]/30 flex items-start gap-2.5 text-[13px] text-[#e0a243]">
+                <AlertTriangle size={16} strokeWidth={1.5} className="shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-medium">{t.deviceUntrustedTitle}</div>
+                  <div className="text-[12px] text-[#a1a1a6] mt-0.5">{t.deviceUntrustedDesc}</div>
+                  {activeDevice.error && (
+                    <div className="text-[11px] font-mono-tabular text-[#e0a243]/80 mt-1 break-all" dir="ltr">
+                      {activeDevice.error}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Hardware key metrics row */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-5 pt-5 border-t border-[rgba(237,237,237,0.08)]">
@@ -355,10 +430,29 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
                         {t.loadingApps}
                       </td>
                     </tr>
+                  ) : !activeDevice.paired ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-center text-[13px] text-[#e0a243]">
+                        {t.deviceUntrustedDesc}
+                      </td>
+                    </tr>
+                  ) : appsError ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 px-5 text-center text-[13px] text-[#e5484d]">
+                        <div dir="ltr" className="break-all mb-2">{appsError}</div>
+                        <button
+                          type="button"
+                          onClick={() => setReloadSeq((n) => n + 1)}
+                          className="sf-btn-secondary h-7 px-3 text-[12px] text-[#ededed] cursor-pointer"
+                        >
+                          {t.retryBtn}
+                        </button>
+                      </td>
+                    </tr>
                   ) : visibleApps.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="py-8 text-center text-[13px] text-[#85858b]">
-                        {t.noSideloadedApps}
+                        {filterSideloaded ? t.noSideloadedApps : t.noUserApps}
                       </td>
                     </tr>
                   ) : (
@@ -367,18 +461,24 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
                         key={app.bundle_id}
                         className="border-b border-[rgba(237,237,237,0.06)] hover:bg-[#1f1f22] transition-colors"
                       >
-                        <td className="py-3 px-5">
-                          <div className="text-[14px] font-medium text-[#ededed]" dir="ltr">
-                            {app.display_name}
+                        <td className="py-3 px-5 text-start">
+                          <div className="text-[14px] font-medium text-[#ededed]">
+                            <span dir="ltr" className="inline-block">
+                              {app.display_name}
+                            </span>
                           </div>
-                          <div className="text-[12px] text-[#85858b] font-mono-tabular" dir="ltr">
-                            {app.bundle_id}
+                          <div className="text-[12px] text-[#85858b] font-mono-tabular">
+                            <span dir="ltr" className="inline-block">
+                              {app.bundle_id}
+                            </span>
                           </div>
                         </td>
-                        <td className="py-3 px-4 text-[13px] font-mono-tabular text-[#a1a1a6]" dir="ltr">
-                          {app.version || '—'}
+                        <td className="py-3 px-4 text-[13px] font-mono-tabular text-[#a1a1a6] text-start">
+                          <span dir="ltr" className="inline-block">
+                            {app.version || '—'}
+                          </span>
                         </td>
-                        <td className="py-3 px-4 text-[13px]">
+                        <td className="py-3 px-4 text-[13px] text-start">
                           <span
                             className="sf-keycap"
                             style={{
@@ -388,9 +488,11 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
                             {app.is_sideloaded ? t.typeSideloaded : t.typeAppStore}
                           </span>
                         </td>
-                        <td className="py-3 px-4 text-[13px] font-mono-tabular" dir="ltr">
+                        <td className="py-3 px-4 text-[13px] font-mono-tabular text-start">
                           {app.remaining_seconds !== null ? (
                             <span
+                              dir="ltr"
+                              className="inline-block"
                               style={{
                                 color: app.is_expired
                                   ? '#e5484d'

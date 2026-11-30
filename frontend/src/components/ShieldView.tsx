@@ -17,7 +17,10 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
   const [busyAppId, setBusyAppId] = useState<string | null>(null)
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [scanNotice, setScanNotice] = useState<string | null>(null)
   const [policy, setPolicy] = useState<Partial<ShieldSettings>>({})
+  const [thresholdInput, setThresholdInput] = useState<string>('48')
+  const [policyDirty, setPolicyDirty] = useState(false)
   const [savingPolicy, setSavingPolicy] = useState(false)
   const [policySaved, setPolicySaved] = useState(false)
 
@@ -32,17 +35,29 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
   }, [shield])
 
   useEffect(() => {
-    if (shield?.settings) {
+    if (shield?.settings && !policyDirty) {
       setPolicy(shield.settings)
+      setThresholdInput(String(shield.settings.refresh_threshold_hours ?? 48))
     }
-  }, [shield?.settings])
+  }, [shield?.settings, policyDirty])
 
   async function handleRefreshAll() {
     setRefreshingAll(true)
     setActionError(null)
+    setScanNotice(null)
     try {
-      await api.shieldRefreshAll()
+      const res = await api.shieldRefreshAll()
       await onReload()
+      const triggered = res.refreshed_jobs?.length ?? 0
+      const unreachable = res.due_unreachable?.length ?? 0
+      if (triggered > 0) {
+        setScanNotice(`${t.scanTriggeredPrefix} (${triggered})`)
+      } else if (unreachable > 0) {
+        setScanNotice(t.scanNoDeviceDue)
+      } else {
+        setScanNotice(t.scanAllHealthy)
+      }
+      window.setTimeout(() => setScanNotice(null), 5000)
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -64,12 +79,15 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
   }
 
   async function handleToggleAuto(appId: string, nextVal: boolean) {
+    setBusyAppId(appId)
     setActionError(null)
     try {
       await api.shieldPatchApp(appId, { auto_refresh: nextVal })
       await onReload()
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusyAppId(null)
     }
   }
 
@@ -88,16 +106,21 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
   }
 
   async function handleSavePolicy() {
+    if (!shield) return
     setSavingPolicy(true)
     setPolicySaved(false)
     setActionError(null)
+    const parsedNum = Number(thresholdInput)
+    const clampedHours = Math.max(6, Math.min(144, Number.isFinite(parsedNum) && thresholdInput.trim() !== '' ? Math.round(parsedNum) : 48))
     try {
       await api.updateSettings({
         auto_refresh_enabled: Boolean(policy.auto_refresh_enabled),
-        refresh_threshold_hours: Math.max(6, Math.min(144, Number(policy.refresh_threshold_hours || 48))),
+        refresh_threshold_hours: clampedHours,
         wifi_silent_refresh: Boolean(policy.wifi_silent_refresh),
         notify_on_refresh: Boolean(policy.notify_on_refresh),
       })
+      setThresholdInput(String(clampedHours))
+      setPolicyDirty(false)
       setPolicySaved(true)
       await onReload()
       window.setTimeout(() => setPolicySaved(false), 2000)
@@ -140,6 +163,12 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
         </button>
       </div>
 
+      {scanNotice && (
+        <div className="p-3 rounded-[8px] bg-[#4cc38a]/10 border border-[#4cc38a]/25 text-[13px] text-[#4cc38a]">
+          {scanNotice}
+        </div>
+      )}
+
       {actionError && (
         <div className="p-3 rounded-[8px] bg-[#e5484d]/10 border border-[#e5484d]/25 text-[13px] text-[#e5484d]" dir="ltr">
           {actionError}
@@ -156,8 +185,10 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
         </div>
         <div className="sf-card p-5">
           <div className="text-[12px] text-[#85858b]">{t.statNextExpiry}</div>
-          <div className="text-[24px] leading-none font-medium text-[#ededed] font-mono-tabular mt-3.5" dir="ltr">
-            {formatCountdown(liveSeconds(stats?.next_expiry_seconds))}
+          <div className="text-[24px] leading-none font-medium text-[#ededed] font-mono-tabular mt-3.5 text-start">
+            <span dir="ltr" className="inline-block">
+              {formatCountdown(liveSeconds(stats?.next_expiry_seconds))}
+            </span>
           </div>
         </div>
         <div className="sf-card p-5">
@@ -174,8 +205,10 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
         </div>
         <div className="sf-card p-5">
           <div className="text-[12px] text-[#85858b]">{t.statAppIds}</div>
-          <div className="text-[28px] leading-none font-medium text-[#ededed] font-mono-tabular mt-3" dir="ltr">
-            {stats ? `${stats.app_ids_used}/${stats.app_ids_max}` : '0/10'}
+          <div className="text-[28px] leading-none font-medium text-[#ededed] font-mono-tabular mt-3 text-start">
+            <span dir="ltr" className="inline-block">
+              {stats ? `${stats.app_ids_used}/${stats.app_ids_max}` : '0/10'}
+            </span>
           </div>
         </div>
       </div>
@@ -247,7 +280,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
 
                       <div className="text-end shrink-0">
                         <div
-                          className="font-mono-tabular text-[14px] font-medium"
+                          className={`text-[14px] font-medium ${app.health === 'expired' ? '' : 'font-mono-tabular'}`}
                           style={{
                             color:
                               app.health === 'expired'
@@ -256,7 +289,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
                                   ? '#e0a243'
                                   : '#ededed',
                           }}
-                          dir="ltr"
+                          dir={app.health === 'expired' ? undefined : 'ltr'}
                         >
                           {app.health === 'expired' ? t.expired : formatCountdown(remSec)}
                         </div>
@@ -291,22 +324,30 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
                     )}
 
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#85858b]">
-                      <div className="flex items-center gap-3">
-                        <span className="flex items-center gap-1.5" dir="ltr">
+                      <div className="flex items-center gap-3 flex-wrap">
+                        <span className="flex items-center gap-1.5">
                           <span
                             className="w-1.5 h-1.5 rounded-full"
                             style={{ backgroundColor: app.device_online ? '#4cc38a' : '#85858b' }}
                           />
-                          <span>{app.device_name || app.device_udid.slice(0, 12)}</span>
+                          <span dir="ltr">{app.device_name || app.device_udid.slice(0, 12)}</span>
+                          {!app.device_online && (
+                            <span className="text-[#85858b]">({t.deviceOfflineLabel})</span>
+                          )}
                         </span>
-                        {app.source === 'signforge' && (
+                        {app.source === 'signforge' ? (
                           <button
                             type="button"
+                            disabled={busyAppId === app.id}
                             onClick={() => handleToggleAuto(app.id, !app.auto_refresh)}
                             className="text-[#a1a1a6] hover:text-[#ededed] transition-colors cursor-pointer"
                           >
                             {app.auto_refresh ? t.autoRefreshOn : t.autoRefreshOff}
                           </button>
+                        ) : (
+                          <span className="text-[#85858b]" title={t.externalAppHint}>
+                            {t.externalAppHint}
+                          </span>
                         )}
                       </div>
 
@@ -315,6 +356,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
                           <button
                             type="button"
                             disabled={isRefreshing || !app.device_online}
+                            title={!app.device_online ? t.offlineRefreshHint : undefined}
                             onClick={() => handleRefreshOne(app.id)}
                             className="sf-btn-secondary h-7 px-2.5 text-[12px] flex items-center gap-1.5 cursor-pointer"
                           >
@@ -376,7 +418,10 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
             <input
               type="checkbox"
               checked={Boolean(policy.auto_refresh_enabled)}
-              onChange={(e) => setPolicy({ ...policy, auto_refresh_enabled: e.target.checked })}
+              onChange={(e) => {
+                setPolicyDirty(true)
+                setPolicy({ ...policy, auto_refresh_enabled: e.target.checked })
+              }}
               className="accent-[#3b82f6] w-4 h-4"
             />
           </label>
@@ -386,7 +431,10 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
             <input
               type="checkbox"
               checked={Boolean(policy.wifi_silent_refresh)}
-              onChange={(e) => setPolicy({ ...policy, wifi_silent_refresh: e.target.checked })}
+              onChange={(e) => {
+                setPolicyDirty(true)
+                setPolicy({ ...policy, wifi_silent_refresh: e.target.checked })
+              }}
               className="accent-[#3b82f6] w-4 h-4"
             />
           </label>
@@ -396,7 +444,10 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
             <input
               type="checkbox"
               checked={Boolean(policy.notify_on_refresh)}
-              onChange={(e) => setPolicy({ ...policy, notify_on_refresh: e.target.checked })}
+              onChange={(e) => {
+                setPolicyDirty(true)
+                setPolicy({ ...policy, notify_on_refresh: e.target.checked })
+              }}
               className="accent-[#3b82f6] w-4 h-4"
             />
           </label>
@@ -408,17 +459,18 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
               min={6}
               max={144}
               dir="ltr"
-              value={policy.refresh_threshold_hours ?? 48}
-              onChange={(e) =>
-                setPolicy({ ...policy, refresh_threshold_hours: Number(e.target.value) })
-              }
+              value={thresholdInput}
+              onChange={(e) => {
+                setPolicyDirty(true)
+                setThresholdInput(e.target.value)
+              }}
               className="sf-input w-full h-9 px-3 text-[13px] font-mono-tabular"
             />
           </div>
 
           <button
             type="button"
-            disabled={savingPolicy}
+            disabled={!shield || savingPolicy}
             onClick={handleSavePolicy}
             className="sf-btn-secondary h-9 px-4 text-[13px] cursor-pointer mt-1"
           >

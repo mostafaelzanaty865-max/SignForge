@@ -6,13 +6,23 @@ import type { AppleAccount, CertificateRecord, Lang } from '../types'
 
 interface AccountsCertsViewProps {
   lang: Lang
+  engineOnline: boolean
   accounts: AppleAccount[]
   certificates: CertificateRecord[]
   onReload: () => Promise<void>
 }
 
+function normalizeSixDigitCode(raw: string): string {
+  // Normalize Arabic-Indic (٠-٩) and Extended Persian (۰-۹) digits to ASCII 0-9, strip spaces/dashes, cap at 6
+  const ascii = raw
+    .replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+    .replace(/[\u06f0-\u06f9]/g, (c) => String(c.charCodeAt(0) - 0x06f0))
+  return ascii.replace(/\D/g, '').slice(0, 6)
+}
+
 export function AccountsCertsView({
   lang,
+  engineOnline,
   accounts,
   certificates,
   onReload,
@@ -41,8 +51,10 @@ export function AccountsCertsView({
 
   // Saved account/cert inline action state
   const [syncingId, setSyncingId] = useState<string | null>(null)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [vaultError, setVaultError] = useState<string | null>(null)
+  const [certVaultError, setCertVaultError] = useState<string | null>(null)
 
   // Private Anisette v3 identity state
   const [identity, setIdentity] = useState<{
@@ -54,7 +66,22 @@ export function AccountsCertsView({
 
   useEffect(() => {
     api.anisetteIdentity().then(setIdentity).catch(() => {})
-  }, [])
+  }, [engineOnline])
+
+  // Allow Escape key to dismiss 2FA modal when not actively submitting
+  useEffect(() => {
+    if (!challengeId) return
+    function onKeyDown(ev: KeyboardEvent) {
+      if (ev.key === 'Escape' && !verifying2fa) {
+        setChallengeId(null)
+        setTwoFaCode('')
+        setTwoFaError(null)
+        setTwoFaInfo(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [challengeId, verifying2fa])
 
   async function handleProvisionV3() {
     setProvisioningV3(true)
@@ -95,6 +122,9 @@ export function AccountsCertsView({
       } else {
         setEmail('')
         setPassword('')
+        if (res.warning) {
+          setVaultError(res.warning)
+        }
         await onReload()
         api.anisetteIdentity().then(setIdentity).catch(() => {})
       }
@@ -103,6 +133,19 @@ export function AccountsCertsView({
     } finally {
       setLoggingIn(false)
     }
+  }
+
+  function handle2faError(err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (/expired or not found|404/i.test(msg)) {
+      setChallengeId(null)
+      setTwoFaCode('')
+      setTwoFaError(null)
+      setTwoFaInfo(null)
+      setLoginError(msg)
+      return
+    }
+    setTwoFaError(msg)
   }
 
   async function handleResend2fa() {
@@ -114,7 +157,7 @@ export function AccountsCertsView({
       await api.resend2fa(challengeId, twoFaMode === 'sms' ? selectedPhoneId : null)
       setTwoFaInfo(twoFaMode === 'sms' ? t.smsSent : t.codeResent)
     } catch (err) {
-      setTwoFaError(err instanceof Error ? err.message : String(err))
+      handle2faError(err)
     } finally {
       setResending2fa(false)
     }
@@ -132,7 +175,7 @@ export function AccountsCertsView({
       setSelectedPhoneId(res.phone_id)
       setTwoFaInfo(t.smsSent)
     } catch (err) {
-      setTwoFaError(err instanceof Error ? err.message : String(err))
+      handle2faError(err)
     } finally {
       setResending2fa(false)
     }
@@ -144,15 +187,18 @@ export function AccountsCertsView({
     setVerifying2fa(true)
     setTwoFaError(null)
     try {
-      await api.verify2fa(challengeId, twoFaCode.trim(), twoFaMode, selectedPhoneId)
+      const res = await api.verify2fa(challengeId, twoFaCode.trim(), twoFaMode, selectedPhoneId)
       setChallengeId(null)
       setTwoFaCode('')
       setEmail('')
       setPassword('')
+      if (res.warning) {
+        setVaultError(res.warning)
+      }
       await onReload()
       api.anisetteIdentity().then(setIdentity).catch(() => {})
     } catch (err) {
-      setTwoFaError(err instanceof Error ? err.message : String(err))
+      handle2faError(err)
     } finally {
       setVerifying2fa(false)
     }
@@ -201,6 +247,7 @@ export function AccountsCertsView({
   }
 
   async function handleDeleteAccount(id: string) {
+    setDeletingId(id)
     setVaultError(null)
     try {
       await api.deleteAccount(id)
@@ -208,17 +255,22 @@ export function AccountsCertsView({
       await onReload()
     } catch (err) {
       setVaultError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setDeletingId(null)
     }
   }
 
   async function handleDeleteCert(id: string) {
-    setCertError(null)
+    setDeletingId(id)
+    setCertVaultError(null)
     try {
       await api.deleteCertificate(id)
       setConfirmDeleteId(null)
       await onReload()
     } catch (err) {
-      setCertError(err instanceof Error ? err.message : String(err))
+      setCertVaultError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setDeletingId(null)
     }
   }
 
@@ -253,15 +305,19 @@ export function AccountsCertsView({
                   <div className="text-[12px] font-medium text-[#ededed]">
                     {identity?.provisioned ? t.privateV3Ready : t.privateV3Pending}
                   </div>
-                  <div className="text-[11px] text-[#85858b] mt-0.5 truncate">
-                    {identity?.device_id ? (
-                      <span className="font-mono-tabular" dir="ltr">
+                  {identity?.device_id ? (
+                    <div className="text-[11px] text-[#85858b] mt-0.5 truncate">
+                      <span className="font-mono-tabular inline-block" dir="ltr">
                         ID: {identity.device_id.slice(0, 18)}... · {identity.server_url}
                       </span>
-                    ) : (
-                      t.secondaryAppleTip
-                    )}
-                  </div>
+                    </div>
+                  ) : identity?.server_url ? (
+                    <div className="text-[11px] text-[#85858b] mt-0.5 truncate">
+                      <span className="font-mono-tabular inline-block" dir="ltr">
+                        {identity.server_url}
+                      </span>
+                    </div>
+                  ) : null}
                 </div>
               </div>
               {!identity?.provisioned && (
@@ -353,9 +409,11 @@ export function AccountsCertsView({
                     className="p-3.5 rounded-[10px] bg-[#141415] border border-[rgba(237,237,237,0.08)] flex flex-col gap-2.5"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-[14px] font-medium text-[#ededed] truncate" dir="ltr">
-                          {acc.email}
+                      <div className="min-w-0 text-start">
+                        <div className="text-[14px] font-medium text-[#ededed] truncate">
+                          <span dir="ltr" className="inline-block">
+                            {acc.email}
+                          </span>
                         </div>
                         <div className="text-[12px] text-[#85858b] mt-0.5">
                           {acc.account_type === 'developer' ? t.devAccount : t.freeAccount}
@@ -380,10 +438,11 @@ export function AccountsCertsView({
                           <div className="flex items-center gap-1">
                             <button
                               type="button"
+                              disabled={deletingId === acc.id}
                               onClick={() => handleDeleteAccount(acc.id)}
                               className="h-6 px-2 rounded-[6px] bg-[#e5484d]/15 border border-[#e5484d]/35 text-[#e5484d] text-[11px] cursor-pointer"
                             >
-                              {t.confirmDelete}
+                              {deletingId === acc.id ? '...' : t.confirmDelete}
                             </button>
                             <button
                               type="button"
@@ -454,7 +513,7 @@ export function AccountsCertsView({
                   dir="ltr"
                   value={p12Password}
                   onChange={(e) => setP12Password(e.target.value)}
-                  placeholder="Optional"
+                  placeholder={t.optionalPlaceholder}
                   className="sf-input w-full h-9 px-3 text-[13px]"
                 />
               </div>
@@ -463,7 +522,7 @@ export function AccountsCertsView({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="p-3 rounded-[8px] bg-[#141415] border border-[rgba(237,237,237,0.08)] hover:border-[rgba(237,237,237,0.16)] transition-colors cursor-pointer flex items-center gap-2.5 text-[13px] text-[#a1a1a6]">
                 <Upload size={15} strokeWidth={1.5} className="shrink-0" />
-                <span className="truncate" dir="ltr">
+                <span className="truncate" dir={p12File ? 'ltr' : undefined}>
                   {p12File ? p12File.name : t.p12File}
                 </span>
                 <input
@@ -477,7 +536,7 @@ export function AccountsCertsView({
 
               <label className="p-3 rounded-[8px] bg-[#141415] border border-[rgba(237,237,237,0.08)] hover:border-[rgba(237,237,237,0.16)] transition-colors cursor-pointer flex items-center gap-2.5 text-[13px] text-[#a1a1a6]">
                 <Upload size={15} strokeWidth={1.5} className="shrink-0" />
-                <span className="truncate" dir="ltr">
+                <span className="truncate" dir={profileFile ? 'ltr' : undefined}>
                   {profileFile ? profileFile.name : t.profileFile}
                 </span>
                 <input
@@ -514,6 +573,12 @@ export function AccountsCertsView({
               </span>
             </div>
 
+            {certVaultError && (
+              <div className="p-2.5 rounded-[8px] bg-[#e5484d]/10 border border-[#e5484d]/25 text-[12px] text-[#e5484d]" dir="ltr">
+                {certVaultError}
+              </div>
+            )}
+
             {certificates.length === 0 ? (
               <div className="text-[13px] text-[#85858b] py-4">{t.noCertsHint}</div>
             ) : (
@@ -522,16 +587,18 @@ export function AccountsCertsView({
                   key={c.id}
                   className="p-3.5 rounded-[10px] bg-[#141415] border border-[rgba(237,237,237,0.08)] flex items-start justify-between gap-3"
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 text-start">
                     <div className="text-[14px] font-medium text-[#ededed] truncate">{c.name}</div>
-                    <div className="text-[12px] text-[#85858b] font-mono-tabular truncate mt-0.5" dir="ltr">
-                      {c.common_name || '—'} · {c.team_id || '—'}
+                    <div className="text-[12px] text-[#85858b] font-mono-tabular truncate mt-0.5">
+                      <span dir="ltr" className="inline-block">
+                        {c.common_name || '—'} · {c.team_id || '—'}
+                      </span>
                     </div>
-                    <div className="flex flex-wrap gap-1.5 mt-2" dir="ltr">
-                      <span className="sf-keycap">{c.bundle_id_pattern || '*'}</span>
-                      <span className="sf-keycap">{c.udids.length} UDIDs</span>
+                    <div className="flex flex-wrap gap-1.5 mt-2">
+                      <span className="sf-keycap" dir="ltr">{c.bundle_id_pattern || '*'}</span>
+                      <span className="sf-keycap" dir="ltr">{c.udids.length} UDIDs</span>
                       {c.expires_at && (
-                        <span className="sf-keycap">{c.expires_at.slice(0, 10)}</span>
+                        <span className="sf-keycap" dir="ltr">{c.expires_at.slice(0, 10)}</span>
                       )}
                     </div>
                   </div>
@@ -539,10 +606,11 @@ export function AccountsCertsView({
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
+                        disabled={deletingId === c.id}
                         onClick={() => handleDeleteCert(c.id)}
                         className="h-6 px-2 rounded-[6px] bg-[#e5484d]/15 border border-[#e5484d]/35 text-[#e5484d] text-[11px] cursor-pointer"
                       >
-                        {t.confirmDelete}
+                        {deletingId === c.id ? '...' : t.confirmDelete}
                       </button>
                       <button
                         type="button"
@@ -585,6 +653,7 @@ export function AccountsCertsView({
             {twoFaMode === 'sms' && trustedPhones.length > 1 && (
               <select
                 value={selectedPhoneId ?? trustedPhones[0].id}
+                disabled={resending2fa || verifying2fa}
                 onChange={(e) => handleSwitchToSms(Number(e.target.value))}
                 dir="ltr"
                 className="sf-input h-9 px-3 text-[13px] font-mono-tabular"
@@ -598,11 +667,13 @@ export function AccountsCertsView({
             )}
             <input
               type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
               dir="ltr"
-              maxLength={6}
               autoFocus
+              disabled={verifying2fa}
               value={twoFaCode}
-              onChange={(e) => setTwoFaCode(e.target.value.replace(/\D/g, ''))}
+              onChange={(e) => setTwoFaCode(normalizeSixDigitCode(e.target.value))}
               placeholder={t.twoFaPlaceholder}
               className="sf-input h-11 px-4 text-center text-[20px] tracking-[0.3em] font-mono-tabular"
             />
@@ -620,7 +691,7 @@ export function AccountsCertsView({
               <div className="flex items-center gap-3">
                 <button
                   type="button"
-                  disabled={resending2fa}
+                  disabled={resending2fa || verifying2fa}
                   onClick={handleResend2fa}
                   className="text-[12px] text-[#a1a1a6] hover:text-[#ededed] transition-colors cursor-pointer"
                 >
@@ -629,7 +700,7 @@ export function AccountsCertsView({
                 {twoFaMode !== 'sms' && (
                   <button
                     type="button"
-                    disabled={resending2fa}
+                    disabled={resending2fa || verifying2fa}
                     onClick={() => handleSwitchToSms(null)}
                     className="text-[12px] text-[#3b82f6] hover:underline transition-colors cursor-pointer"
                   >
@@ -640,6 +711,7 @@ export function AccountsCertsView({
               <div className="flex gap-2">
                 <button
                   type="button"
+                  disabled={verifying2fa}
                   onClick={() => {
                     setChallengeId(null)
                     setTwoFaCode('')
@@ -655,7 +727,7 @@ export function AccountsCertsView({
                   disabled={verifying2fa || twoFaCode.length < 6}
                   className="sf-btn-primary h-9 px-4 text-[13px] cursor-pointer"
                 >
-                  {t.verifyCode}
+                  {verifying2fa ? '...' : t.verifyCode}
                 </button>
               </div>
             </div>

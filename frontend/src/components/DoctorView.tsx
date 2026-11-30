@@ -14,6 +14,7 @@ export function DoctorView({ lang, currentAnisetteUrl, onAnisetteChanged }: Doct
   const t = getCopy(lang)
   const [report, setReport] = useState<DoctorReport | null>(null)
   const [running, setRunning] = useState(false)
+  const [selectingUrl, setSelectingUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   async function runCheck() {
@@ -34,8 +35,16 @@ export function DoctorView({ lang, currentAnisetteUrl, onAnisetteChanged }: Doct
   }, [])
 
   async function handleSelectAnisette(url: string) {
-    await api.updateSettings({ anisette_url: url })
-    await onAnisetteChanged()
+    setSelectingUrl(url)
+    setError(null)
+    try {
+      await api.updateSettings({ anisette_url: url })
+      await onAnisetteChanged()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSelectingUrl(null)
+    }
   }
 
   function statusIcon(st: 'ok' | 'warning' | 'error') {
@@ -73,7 +82,12 @@ export function DoctorView({ lang, currentAnisetteUrl, onAnisetteChanged }: Doct
 
       {/* Hardware & Driver Checks */}
       <div className="sf-card divide-y divide-[rgba(237,237,237,0.06)]">
-        {(report?.checks || []).map((chk) => (
+        {running && !report ? (
+          <div className="p-6 text-center text-[13px] text-[#85858b]">{t.runningDiagnostics}</div>
+        ) : (report?.checks || []).length === 0 ? (
+          <div className="p-6 text-center text-[13px] text-[#85858b]">{t.offlineRetryBanner}</div>
+        ) : (
+          (report?.checks || []).map((chk) => (
           <div key={chk.id} className="p-4 px-5 flex items-start justify-between gap-4">
             <div className="flex items-start gap-3 min-w-0">
               <span className="mt-0.5 shrink-0">{statusIcon(chk.status)}</span>
@@ -115,7 +129,8 @@ export function DoctorView({ lang, currentAnisetteUrl, onAnisetteChanged }: Doct
                   : t.statusError}
             </span>
           </div>
-        ))}
+        ))
+        )}
       </div>
 
       {/* Anisette v3 Latency Table */}
@@ -172,15 +187,17 @@ export function DoctorView({ lang, currentAnisetteUrl, onAnisetteChanged }: Doct
                     </td>
                     <td className="py-3 px-5 text-end">
                       {isDefault ? (
-                        <span className="sf-keycap text-[#4cc38a]">{t.activeDefault}</span>
+                        <span className="sf-keycap" style={{ color: '#4cc38a' }}>
+                          {t.activeDefault}
+                        </span>
                       ) : (
                         <button
                           type="button"
-                          disabled={srv.status !== 'online'}
+                          disabled={srv.status !== 'online' || selectingUrl !== null}
                           onClick={() => handleSelectAnisette(srv.url)}
                           className="sf-btn-secondary h-7 px-2.5 text-[12px] cursor-pointer"
                         >
-                          {t.useServer}
+                          {selectingUrl === srv.url ? '...' : t.useServer}
                         </button>
                       )}
                     </td>

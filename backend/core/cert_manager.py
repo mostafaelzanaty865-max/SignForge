@@ -47,8 +47,10 @@ def parse_p12(p12_bytes: bytes, password: str = "") -> dict[str, Any]:
 
 def extract_mobileprovision_plist(raw_bytes: bytes) -> dict[str, Any]:
     start = raw_bytes.find(b"<?xml")
-    end = raw_bytes.find(b"</plist>")
-    if start == -1 or end == -1:
+    if start == -1:
+        raise ValueError("Invalid .mobileprovision file: XML plist payload not found")
+    end = raw_bytes.find(b"</plist>", start)
+    if end == -1:
         raise ValueError("Invalid .mobileprovision file: XML plist payload not found")
     xml_bytes = raw_bytes[start : end + len(b"</plist>")]
     return plistlib.loads(xml_bytes)
@@ -115,7 +117,7 @@ def verify_p12_matches_profile(p12_meta: dict[str, Any], profile_meta: dict[str,
     fps = profile_meta.get("developer_cert_fingerprints") or []
     p12_fp = (p12_meta.get("sha1_fingerprint") or "").upper()
     if not fps or not p12_fp:
-        return True
+        return False
     return p12_fp in fps
 
 
@@ -135,32 +137,45 @@ def extract_entitlements_xml(
     entitlements: dict[str, Any] = dict(plist.get("Entitlements", {}) or {})
     team_ids = plist.get("TeamIdentifier") or []
     team_id = str(team_ids[0]) if team_ids else str(entitlements.get("com.apple.developer.team-identifier") or "")
+    app_id_prefixes = plist.get("ApplicationIdentifierPrefix") or []
+    app_id_prefix = str(app_id_prefixes[0]) if app_id_prefixes else team_id
+
+    orig_kag = entitlements.get("keychain-access-groups")
+    has_wildcard_kag = (
+        not isinstance(orig_kag, list)
+        or not orig_kag
+        or any(str(entry).endswith(".*") or str(entry) == "*" for entry in orig_kag)
+    )
 
     clean_bid = (bundle_id or "").strip()
     if clean_bid:
         app_id = str(entitlements.get("application-identifier") or "")
         if app_id.endswith(".*") or app_id == "*":
-            prefix = app_id[:-2] if app_id.endswith(".*") else team_id
+            prefix = app_id_prefix or (app_id.split(".", 1)[0] if "." in app_id else team_id)
             if prefix:
                 entitlements["application-identifier"] = f"{prefix}.{clean_bid}"
-        elif not app_id and team_id:
-            entitlements["application-identifier"] = f"{team_id}.{clean_bid}"
+        elif not app_id and (app_id_prefix or team_id):
+            entitlements["application-identifier"] = f"{app_id_prefix or team_id}.{clean_bid}"
 
-        kag = entitlements.get("keychain-access-groups")
-        if isinstance(kag, list):
+        if isinstance(orig_kag, list):
             expanded_kag: list[str] = []
-            for entry in kag:
+            for entry in orig_kag:
                 s = str(entry)
-                if s.endswith(".*"):
-                    expanded_kag.append(f"{s[:-2]}.{clean_bid}")
+                if s == "*":
+                    prefix = app_id_prefix or team_id
+                    expanded_kag.append(f"{prefix}.{clean_bid}" if prefix else clean_bid)
+                elif s.endswith(".*"):
+                    prefix = app_id_prefix or s.split(".", 1)[0]
+                    expanded_kag.append(f"{prefix}.{clean_bid}")
                 else:
                     expanded_kag.append(s)
             entitlements["keychain-access-groups"] = expanded_kag
 
-    if livecontainer_keychain_groups and team_id:
+    if livecontainer_keychain_groups and (app_id_prefix or team_id) and has_wildcard_kag:
         # Match isideload/LiveContainer's 128 isolated guest-app keychain groups
-        lc_groups = [f"{team_id}.com.kdt.livecontainer.shared"] + [
-            f"{team_id}.com.kdt.livecontainer.shared.{n}" for n in range(1, 128)
+        lc_prefix = app_id_prefix or team_id
+        lc_groups = [f"{lc_prefix}.com.kdt.livecontainer.shared"] + [
+            f"{lc_prefix}.com.kdt.livecontainer.shared.{n}" for n in range(1, 128)
         ]
         entitlements["keychain-access-groups"] = lc_groups
 
@@ -173,16 +188,22 @@ def extract_entitlements_xml(
 
 
 def repack_p12_with_password(p12_path: str | Path, old_password: str, new_password: str) -> bytes:
-    """Re-encrypt an existing .p12 with a target password (e.g., Apple machineId for SideStore ALTCertificate.p12)."""
+    """Re-encrypt an existing .p12 with a target password (compatible with iOS 14-27 SecPKCS12Import)."""
     pwd = old_password.encode("utf-8") if old_password else None
     key, cert, cas = pkcs12.load_key_and_certificates(Path(p12_path).read_bytes(), pwd)
     if key is None or cert is None:
         raise ValueError("Source .p12 missing key or certificate")
-    enc = (
-        serialization.BestAvailableEncryption(new_password.encode("utf-8"))
-        if new_password
-        else serialization.NoEncryption()
-    )
+    if new_password:
+        # Use PBESv1 3DES + SHA1 so iOS <=17 SecPKCS12Import (SideStore ALTCertificate.p12) accepts it too
+        enc = (
+            serialization.PrivateFormat.PKCS12.encryption_builder()
+            .kdf_rounds(2048)
+            .key_cert_algorithm(pkcs12.PBES.PBESv1SHA1And3KeyTripleDESCBC)
+            .hmac_hash(hashes.SHA1())
+            .build(new_password.encode("utf-8"))
+        )
+    else:
+        enc = serialization.NoEncryption()
     return pkcs12.serialize_key_and_certificates(
         name=b"ALTCertificate",
         key=key,

@@ -43,7 +43,7 @@ FRONTEND_DIST = _resolve_frontend_dist()
 APPLE_ROOTS_PEM = _resolve_cert_file("apple_roots.pem")
 APPLE_WWDR_G3_PEM = _resolve_cert_file("apple_wwdr_g3.pem")
 
-APP_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SignForge"
+APP_DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "SignForge"
 DB_PATH = APP_DATA_DIR / "signforge.db"
 CERTS_DIR = APP_DATA_DIR / "certs"
 PROFILES_DIR = APP_DATA_DIR / "profiles"

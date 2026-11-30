@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import subprocess
 from pathlib import Path
@@ -35,10 +36,14 @@ def _check_usbmuxd_port() -> dict[str, Any]:
 
 
 def _check_itunes_install() -> dict[str, Any]:
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    cpf = os.environ.get("CommonProgramFiles", str(Path(pf) / "Common Files"))
+    cpf86 = os.environ.get("CommonProgramFiles(x86)", str(Path(pf86) / "Common Files"))
     direct_paths = [
-        Path(r"C:\Program Files\Common Files\Apple\Mobile Device Support\AppleMobileDeviceService.exe"),
-        Path(r"C:\Program Files (x86)\Common Files\Apple\Mobile Device Support\AppleMobileDeviceService.exe"),
-        Path(r"C:\Program Files\iTunes\iTunes.exe"),
+        Path(cpf) / "Apple" / "Mobile Device Support" / "AppleMobileDeviceService.exe",
+        Path(cpf86) / "Apple" / "Mobile Device Support" / "AppleMobileDeviceService.exe",
+        Path(pf) / "iTunes" / "iTunes.exe",
     ]
     has_direct = any(p.is_file() for p in direct_paths)
     if has_direct:
@@ -51,7 +56,7 @@ def _check_itunes_install() -> dict[str, Any]:
             "detail_ar": "تم العثور على النسخة الرسمية المباشرة من تعريفات Apple.",
         }
 
-    # Check if Microsoft Store iTunes is installed
+    # Check if Microsoft Store iTunes or Windows 11 Apple Devices app is installed
     has_store = False
     try:
         proc = subprocess.run(
@@ -59,10 +64,12 @@ def _check_itunes_install() -> dict[str, Any]:
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                "(Get-AppxPackage -Name '*AppleInc.iTunes*' -ErrorAction SilentlyContinue).Count",
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; (Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*AppleInc.iTunes*' -or $_.Name -like '*AppleInc.AppleDevices*' }).Count",
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -76,8 +83,8 @@ def _check_itunes_install() -> dict[str, Any]:
             "title_en": "Apple Mobile Device Drivers",
             "title_ar": "تعريفات Apple / iTunes",
             "status": "warning",
-            "detail_en": "Microsoft Store iTunes detected. Keep iTunes open in the background, or install the direct web iTunes for always-on USB/Wi-Fi detection.",
-            "detail_ar": "مثبّت نسخة Microsoft Store من iTunes. اترك iTunes مفتوحاً في الخلفية، أو ثبّت النسخة المباشرة من Apple لتعريف دائم بدون فتح iTunes.",
+            "detail_en": "Microsoft Store iTunes / Apple Devices detected. Keep it open for USB, or install Apple's direct 64-bit iTunes for always-on Bonjour Wi-Fi auto-refresh.",
+            "detail_ar": "مثبّت نسخة Microsoft Store من iTunes أو Apple Devices. اتركه مفتوحاً للـ USB، أو ثبّت النسخة المباشرة من Apple لتفعيل خدمة Bonjour والتجديد عبر Wi-Fi دائماً.",
             "action_url": "https://www.apple.com/itunes/download/win64",
             "action_label_en": "Direct Apple iTunes 64-bit",
             "action_label_ar": "تحميل iTunes الرسمي المباشر",
@@ -103,10 +110,12 @@ def _check_usb_pnp() -> dict[str, Any]:
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                "Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VID_05AC' } | Select-Object Status, FriendlyName | ConvertTo-Json -Compress",
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VID_05AC' } | Select-Object Status, FriendlyName | ConvertTo-Json -Compress",
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=6,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -159,14 +168,36 @@ def _check_signer_binary() -> dict[str, Any]:
             [path, "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        if proc.returncode != 0:
+            return {
+                "id": "signer",
+                "title_en": "Native Code-Signing Engine",
+                "title_ar": "محرك التوقيع الأصلي",
+                "status": "error",
+                "detail_en": f"{kind} failed to execute (exit {proc.returncode}). Missing Visual C++ runtime DLLs?",
+                "detail_ar": f"تعذر تشغيل محرك التوقيع {kind} (رمز الخروج {proc.returncode}).",
+                "binary_kind": kind,
+                "binary_path": path,
+            }
         out = (proc.stdout or proc.stderr or "").strip().splitlines()
         if out:
             version_text = out[0]
-    except Exception:
-        pass
+    except Exception as exc:
+        return {
+            "id": "signer",
+            "title_en": "Native Code-Signing Engine",
+            "title_ar": "محرك التوقيع الأصلي",
+            "status": "error",
+            "detail_en": f"Could not execute {kind}: {exc}",
+            "detail_ar": f"تعذر تشغيل {kind}: {exc}",
+            "binary_kind": kind,
+            "binary_path": path,
+        }
 
     return {
         "id": "signer",
@@ -226,12 +257,13 @@ def _check_private_v3_identity() -> dict[str, Any]:
 
 async def run_diagnostics() -> dict[str, Any]:
     settings = db.get_settings()
-    servers = settings.get("anisette_servers") or []
+    raw_servers = settings.get("anisette_servers")
+    servers = list(raw_servers) if isinstance(raw_servers, list) else []
     preferred = settings.get("anisette_url")
-    if preferred and preferred not in servers:
-        servers = [preferred] + list(servers)
+    if isinstance(preferred, str) and preferred and preferred not in servers:
+        servers = [preferred] + servers
 
-    usbmux_res, itunes_res, usb_res, signer_res, certs_res, priv_v3_res, anisette_res = await asyncio.gather(
+    raw_results = await asyncio.gather(
         asyncio.to_thread(_check_usbmuxd_port),
         asyncio.to_thread(_check_itunes_install),
         asyncio.to_thread(_check_usb_pnp),
@@ -239,7 +271,28 @@ async def run_diagnostics() -> dict[str, Any]:
         asyncio.to_thread(_check_apple_certs),
         asyncio.to_thread(_check_private_v3_identity),
         probe_anisette_servers(servers),
+        return_exceptions=True,
     )
+
+    def _safe_check(res: Any, cid: str, title_en: str, title_ar: str) -> dict[str, Any]:
+        if isinstance(res, dict):
+            return res
+        return {
+            "id": cid,
+            "title_en": title_en,
+            "title_ar": title_ar,
+            "status": "error",
+            "detail_en": f"Diagnostic error: {res}",
+            "detail_ar": f"خطأ أثناء الفحص: {res}",
+        }
+
+    usbmux_res = _safe_check(raw_results[0], "usbmuxd", "Apple Mobile Device Socket (usbmuxd)", "خدمة الاتصال بالأجهزة (usbmuxd)")
+    itunes_res = _safe_check(raw_results[1], "itunes", "Apple Mobile Device Drivers", "تعريفات Apple / iTunes")
+    usb_res = _safe_check(raw_results[2], "usb", "Apple USB Hardware", "اتصال USB بالآيفون")
+    signer_res = _safe_check(raw_results[3], "signer", "Native Code-Signing Engine", "محرك التوقيع الأصلي")
+    certs_res = _safe_check(raw_results[4], "apple_certs", "Apple Root CA & WWDR G3 Chain", "شهادات ثقة Apple Root و WWDR G3")
+    priv_v3_res = _safe_check(raw_results[5], "private_v3", "Private Per-PC Anisette v3 Identity", "هوية Anisette v3 الحصرية لجهازك")
+    anisette_res = raw_results[6] if isinstance(raw_results[6], list) else []
 
     online_anisette = [s for s in anisette_res if s["status"] == "online"]
     anisette_check = {

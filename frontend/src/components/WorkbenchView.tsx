@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
   FileArchive,
   FolderOpen,
   Play,
+  RefreshCw,
   SlidersHorizontal,
   Terminal,
   Upload,
@@ -30,21 +32,14 @@ interface WorkbenchViewProps {
   certificates: CertificateRecord[]
   activeIpa: IpaMetadata | null
   onSetActiveIpa: (ipa: IpaMetadata | null) => void
+  signingMode: 'apple_id' | 'certificate'
+  onSetSigningMode: (mode: 'apple_id' | 'certificate') => void
+  patch: PatchOptions
+  onSetPatch: (patch: PatchOptions) => void
   activeJob: SideloadJob | null
   onJobStarted: (job: SideloadJob) => void
   onClearJob: () => void
-  onNavigateTab: (tab: 'accounts' | 'shield') => void
-}
-
-const DEFAULT_PATCH: PatchOptions = {
-  display_name: '',
-  bundle_id: '',
-  version: '',
-  minimum_os_version: '',
-  enable_file_sharing: false,
-  remove_supported_devices: false,
-  strip_plugins: false,
-  strip_watch: false,
+  onNavigateTab: (tab: 'accounts' | 'shield' | 'devices') => void
 }
 
 export function WorkbenchView({
@@ -54,6 +49,10 @@ export function WorkbenchView({
   certificates,
   activeIpa,
   onSetActiveIpa,
+  signingMode,
+  onSetSigningMode,
+  patch,
+  onSetPatch,
   activeJob,
   onJobStarted,
   onClearJob,
@@ -69,10 +68,8 @@ export function WorkbenchView({
   const [inspectError, setInspectError] = useState<string | null>(null)
 
   const [showPatch, setShowPatch] = useState(false)
-  const [patch, setPatch] = useState<PatchOptions>(DEFAULT_PATCH)
 
   const [selectedDevice, setSelectedDevice] = useState<string>('')
-  const [signingMode, setSigningMode] = useState<'apple_id' | 'certificate'>('apple_id')
   const [selectedAccount, setSelectedAccount] = useState<string>('')
   const [selectedCert, setSelectedCert] = useState<string>('')
   const [autoRefresh, setAutoRefresh] = useState(true)
@@ -80,9 +77,10 @@ export function WorkbenchView({
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [showLogs, setShowLogs] = useState(true)
 
-  const resolvedDevice = devices.some((d) => d.udid === selectedDevice)
-    ? selectedDevice
-    : devices[0]?.udid || ''
+  const defaultDevice = devices.find((d) => d.paired) || devices[0] || null
+  const resolvedDeviceObj = devices.find((d) => d.udid === selectedDevice) || defaultDevice
+  const resolvedDevice = resolvedDeviceObj?.udid || ''
+  const resolvedDevicePaired = Boolean(resolvedDeviceObj?.paired)
   const resolvedAccount = accounts.some((a) => a.id === selectedAccount)
     ? selectedAccount
     : accounts[0]?.id || ''
@@ -96,13 +94,12 @@ export function WorkbenchView({
     }
   }, [activeJob?.logs.length, showLogs])
 
+  function setPatch(next: PatchOptions) {
+    onSetPatch(next)
+  }
+
   function applyIpaDefaults(meta: IpaMetadata) {
     onSetActiveIpa(meta)
-    setPatch({
-      ...DEFAULT_PATCH,
-      strip_plugins: signingMode === 'apple_id' && meta.app_extensions_count > 0,
-      strip_watch: signingMode === 'apple_id' && meta.has_watch_app,
-    })
   }
 
   async function handleFileSelect(file: File) {
@@ -157,13 +154,24 @@ export function WorkbenchView({
     }
   }
 
+  const isJobActive = activeJob?.status === 'running' || activeJob?.status === 'queued'
+
   const canStart =
     Boolean(activeIpa) &&
     Boolean(resolvedDevice) &&
+    resolvedDevicePaired &&
     ((signingMode === 'apple_id' && Boolean(resolvedAccount)) ||
       (signingMode === 'certificate' && Boolean(resolvedCert))) &&
     !submitting &&
-    activeJob?.status !== 'running'
+    !isJobActive
+
+  const missingPrereqHint = !activeIpa
+    ? t.missingIpaHint
+    : !resolvedDevice || !resolvedDevicePaired
+      ? t.missingDeviceHint
+      : (signingMode === 'apple_id' && !resolvedAccount) || (signingMode === 'certificate' && !resolvedCert)
+        ? t.missingAccountHint
+        : null
 
   const stages = [
     { key: 'inspect', label: t.stageInspect },
@@ -174,7 +182,19 @@ export function WorkbenchView({
   ]
 
   const stageOrder = ['queued', 'inspect', 'provision', 'sign', 'install', 'done']
-  const activeStageIdx = activeJob ? stageOrder.indexOf(activeJob.stage) : -1
+  const rawStageIdx = activeJob ? stageOrder.indexOf(activeJob.stage) : -1
+  // Infer failed stage index from progress percentage when backend sets stage='error'
+  const failedStageIdx =
+    activeJob?.status === 'failed'
+      ? activeJob.progress >= 75
+        ? 4
+        : activeJob.progress >= 55
+          ? 3
+          : activeJob.progress >= 25
+            ? 2
+            : 1
+      : -1
+  const activeStageIdx = activeJob?.status === 'failed' ? failedStageIdx : rawStageIdx
 
   return (
     <div className="sf-enter flex flex-col gap-6">
@@ -231,8 +251,12 @@ export function WorkbenchView({
                   onClick={() => fileInputRef.current?.click()}
                   className="sf-btn-primary h-9 px-4 text-[14px] flex items-center gap-2 cursor-pointer"
                 >
-                  <FileArchive size={16} strokeWidth={1.5} />
-                  <span>{t.browseIpa}</span>
+                  {inspecting ? (
+                    <RefreshCw size={16} strokeWidth={1.5} className="animate-spin" />
+                  ) : (
+                    <FileArchive size={16} strokeWidth={1.5} />
+                  )}
+                  <span>{inspecting ? t.inspectingIpa : t.browseIpa}</span>
                 </button>
               </div>
 
@@ -258,7 +282,7 @@ export function WorkbenchView({
                     className="sf-btn-secondary h-9 px-4 text-[13px] flex items-center gap-2 shrink-0 cursor-pointer"
                   >
                     <FolderOpen size={15} strokeWidth={1.5} />
-                    <span>{t.loadPath}</span>
+                    <span>{inspecting ? '...' : t.loadPath}</span>
                   </button>
                 </div>
               </div>
@@ -286,31 +310,36 @@ export function WorkbenchView({
                         <FileArchive size={24} strokeWidth={1.5} />
                       </div>
                     )}
-                    <div className="min-w-0">
-                      <div className="text-[18px] font-medium text-[#ededed] truncate" dir="ltr">
-                        {activeIpa.display_name}
+                    <div className="min-w-0 text-start">
+                      <div className="text-[18px] font-medium text-[#ededed] truncate">
+                        <span dir="ltr" className="inline-block">
+                          {activeIpa.display_name}
+                        </span>
                       </div>
-                      <div
-                        className="text-[13px] text-[#a1a1a6] font-mono-tabular truncate mt-0.5"
-                        dir="ltr"
-                      >
-                        {activeIpa.bundle_id}
+                      <div className="text-[13px] text-[#a1a1a6] font-mono-tabular truncate mt-0.5">
+                        <span dir="ltr" className="inline-block">
+                          {activeIpa.bundle_id}
+                        </span>
                       </div>
-                      <div className="flex flex-wrap items-center gap-2 mt-2.5" dir="ltr">
-                        <span className="sf-keycap">v{activeIpa.version}</span>
-                        <span className="sf-keycap">iOS {activeIpa.minimum_os_version}+</span>
+                      <div className="flex flex-wrap items-center gap-2 mt-2.5">
+                        <span className="sf-keycap" dir="ltr">v{activeIpa.version}</span>
+                        <span className="sf-keycap" dir="ltr">iOS {activeIpa.minimum_os_version}+</span>
                         {activeIpa.architectures.map((arch) => (
-                          <span key={arch} className="sf-keycap">
+                          <span key={arch} className="sf-keycap" dir="ltr">
                             {arch}
                           </span>
                         ))}
-                        <span className="sf-keycap">{formatBytes(activeIpa.file_size_bytes)}</span>
+                        <span className="sf-keycap" dir="ltr">{formatBytes(activeIpa.file_size_bytes)}</span>
                       </div>
                     </div>
                   </div>
                   <button
                     type="button"
-                    onClick={() => onSetActiveIpa(null)}
+                    onClick={() => {
+                      setSubmitError(null)
+                      setInspectError(null)
+                      onSetActiveIpa(null)
+                    }}
                     className="sf-btn-secondary h-8 px-2.5 text-[12px] flex items-center gap-1.5 shrink-0 cursor-pointer"
                   >
                     <X size={14} strokeWidth={1.5} />
@@ -474,7 +503,7 @@ export function WorkbenchView({
                   <span className="font-mono-tabular text-[13px] text-[#a1a1a6]" dir="ltr">
                     {activeJob.progress}%
                   </span>
-                  {activeJob.status !== 'running' && (
+                  {!isJobActive && (
                     <button
                       type="button"
                       onClick={onClearJob}
@@ -490,24 +519,34 @@ export function WorkbenchView({
               <div className="grid grid-cols-5 gap-2 mb-4">
                 {stages.map((st, idx) => {
                   const sIdx = idx + 1
-                  const done = activeJob.status === 'completed' || activeStageIdx > sIdx
-                  const current = activeJob.status === 'running' && activeStageIdx === sIdx
+                  const isFailedHere = activeJob.status === 'failed' && activeStageIdx === sIdx
+                  const done =
+                    activeJob.status === 'completed' ||
+                    (activeStageIdx > sIdx && activeJob.status !== 'failed') ||
+                    (activeJob.status === 'failed' && activeStageIdx > sIdx)
+                  const current = isJobActive && activeStageIdx === sIdx
                   return (
                     <div key={st.key} className="flex flex-col gap-1.5">
                       <div
                         className="h-1.5 rounded-full transition-colors"
                         style={{
-                          backgroundColor: done
-                            ? '#4cc38a'
-                            : current
-                              ? '#3b82f6'
-                              : '#232325',
+                          backgroundColor: isFailedHere
+                            ? '#e5484d'
+                            : done
+                              ? '#4cc38a'
+                              : current
+                                ? '#3b82f6'
+                                : '#232325',
                         }}
                       />
                       <span
                         className="text-[12px] truncate"
                         style={{
-                          color: done || current ? '#ededed' : '#85858b',
+                          color: isFailedHere
+                            ? '#e5484d'
+                            : done || current
+                              ? '#ededed'
+                              : '#85858b',
                         }}
                       >
                         {st.label}
@@ -565,18 +604,30 @@ export function WorkbenchView({
               value={resolvedDevice}
               onChange={(e) => setSelectedDevice(e.target.value)}
               className="sf-input w-full h-10 px-3 text-[13px]"
-              dir="ltr"
+              dir={devices.length > 0 ? 'ltr' : undefined}
             >
               {devices.length === 0 ? (
                 <option value="">{t.noDeviceConnected}</option>
               ) : (
                 devices.map((d) => (
                   <option key={d.udid} value={d.udid}>
-                    {d.name} (iOS {d.ios_version}) — {d.connection_type}
+                    {d.name}
+                    {d.ios_version ? ` (iOS ${d.ios_version})` : ''} — {d.connection_type}
+                    {!d.paired ? ' [Untrusted]' : ''}
                   </option>
                 ))
               )}
             </select>
+            {resolvedDeviceObj && !resolvedDevicePaired && (
+              <button
+                type="button"
+                onClick={() => onNavigateTab('devices')}
+                className="mt-2 w-full p-2.5 rounded-[8px] bg-[#e0a243]/10 border border-[#e0a243]/30 text-[12px] text-[#e0a243] flex items-center gap-2 text-start cursor-pointer"
+              >
+                <AlertTriangle size={14} strokeWidth={1.5} className="shrink-0" />
+                <span>{t.deviceUntrustedTitle} — {t.deviceUntrustedDesc}</span>
+              </button>
+            )}
           </div>
 
           {/* Signing Mode segmented switcher */}
@@ -585,7 +636,7 @@ export function WorkbenchView({
             <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#141415] border border-[rgba(237,237,237,0.08)] rounded-[10px]">
               <button
                 type="button"
-                onClick={() => setSigningMode('apple_id')}
+                onClick={() => onSetSigningMode('apple_id')}
                 className="h-8 rounded-[6px] text-[13px] font-medium transition-colors cursor-pointer"
                 style={{
                   backgroundColor: signingMode === 'apple_id' ? '#232325' : 'transparent',
@@ -596,7 +647,7 @@ export function WorkbenchView({
               </button>
               <button
                 type="button"
-                onClick={() => setSigningMode('certificate')}
+                onClick={() => onSetSigningMode('certificate')}
                 className="h-8 rounded-[6px] text-[13px] font-medium transition-colors cursor-pointer"
                 style={{
                   backgroundColor: signingMode === 'certificate' ? '#232325' : 'transparent',
@@ -688,7 +739,7 @@ export function WorkbenchView({
             onClick={handleStartSideload}
             className="sf-btn-primary h-11 px-5 text-[14px] flex items-center justify-center gap-2 cursor-pointer"
           >
-            {activeJob?.status === 'running' ? (
+            {isJobActive ? (
               <span>{t.signingInProgress}</span>
             ) : activeJob?.status === 'completed' ? (
               <>
@@ -702,6 +753,12 @@ export function WorkbenchView({
               </>
             )}
           </button>
+
+          {!canStart && !isJobActive && missingPrereqHint && (
+            <div className="text-[12px] text-[#85858b] text-center -mt-2">
+              {missingPrereqHint}
+            </div>
+          )}
         </div>
       </div>
     </div>

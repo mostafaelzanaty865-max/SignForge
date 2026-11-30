@@ -20,8 +20,8 @@ function Invoke-Native {
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $FilePath @Arguments
-        $code = $LASTEXITCODE
+        & $FilePath @Arguments | Out-Host
+        $code = [int]$LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevPref
     }
@@ -82,6 +82,14 @@ if (-not $Rcodesign) {
     throw "rcodesign.exe not found in bin/. Install via: cargo install apple-codesign --root bin"
 }
 Copy-Item $Rcodesign (Join-Path $BundleDir "bin\rcodesign.exe")
+
+# Bundle MSVC runtime DLLs beside rcodesign.exe so clean Windows 10/11 PCs without VC++ Redist can sign!
+foreach ($dllName in @("VCRUNTIME140.dll", "VCRUNTIME140_1.dll")) {
+    $dllSrc = Join-Path $BundleDir "engine\_internal\$dllName"
+    if (Test-Path $dllSrc) {
+        Copy-Item $dllSrc (Join-Path $BundleDir "bin\$dllName") -Force
+    }
+}
 
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 Add-Type -AssemblyName System.IO.Compression.FileSystem

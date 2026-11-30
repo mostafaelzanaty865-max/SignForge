@@ -21,9 +21,15 @@ function Invoke-Native {
 
 Write-Host "=== SignForge Developer Setup (Windows) ===" -ForegroundColor Cyan
 
+if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+    throw "Node.js (npm) not found. Install Node.js 20+ from https://nodejs.org and re-run .\install.ps1"
+}
+
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Host "Installing uv (Python package manager)..." -ForegroundColor Yellow
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to install uv" }
     $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
 }
 

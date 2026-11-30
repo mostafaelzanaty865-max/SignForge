@@ -14,7 +14,7 @@ from typing import Any
 
 import certifi
 import httpx
-import srp
+from srp import _pysrp as srp
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -70,9 +70,16 @@ srp.no_username_in_x()
 
 
 def _sanitize_portal_name(raw: str, fallback: str = "SignForge Device", max_len: int = 40) -> str:
-    cleaned = "".join(ch if ch.isalnum() or ch == " " else " " for ch in (raw or ""))
+    cleaned = "".join(ch if ch.isascii() and (ch.isalnum() or ch == " ") else " " for ch in (raw or ""))
     collapsed = " ".join(cleaned.split())
     return (collapsed or fallback)[:max_len]
+
+
+def _safe_int(val: Any, default: int) -> int:
+    try:
+        return int(val) if val is not None and str(val).strip() != "" else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _check_lockout_guard(email: str) -> None:
@@ -135,7 +142,7 @@ def _load_apple_plist(raw: bytes, context: str = "plist") -> dict[str, Any]:
 
     idx = stripped.find(b"<?xml")
     if idx != -1:
-        end = stripped.find(b"</plist>")
+        end = stripped.find(b"</plist>", idx)
         if end != -1:
             return plistlib.loads(stripped[idx : end + 8])
 
@@ -354,17 +361,19 @@ class AppleSession:
                 auth_mode = "trusted_device"
                 trusted_phones: list[dict[str, Any]] = []
                 default_phone_id: int | None = None
-                if au == "trustedDeviceSecondaryAuth":
-                    await self.request_2fa_push(str(self.adsid), str(idms_token), client=client)
-                elif au == "secondaryAuth":
+                if au == "secondaryAuth":
                     auth_mode = "sms"
                     trusted_phones = await self.get_trusted_phone_numbers(
                         str(self.adsid), str(idms_token), client=client
                     )
                     default_phone_id = int(trusted_phones[0]["id"]) if trusted_phones else 1
-                    await self.request_sms_2fa(
+                    default_phone_id, resolved_phones = await self.request_sms_2fa(
                         str(self.adsid), str(idms_token), phone_id=default_phone_id, client=client
                     )
+                    if resolved_phones:
+                        trusted_phones = resolved_phones
+                else:
+                    await self.request_2fa_push(str(self.adsid), str(idms_token), client=client)
 
                 raise AppleTwoFactorRequired(
                     pending_session={
@@ -461,8 +470,9 @@ class AppleSession:
         phone_id: int = 1,
         *,
         client: httpx.AsyncClient | None = None,
-    ) -> None:
-        """Request a 6-digit SMS 2FA code to the specified trusted phone number ID."""
+        _retried: bool = False,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Request a 6-digit SMS 2FA code; returns (resolved_phone_id, trusted_phones)."""
         headers = await self._build_2fa_headers(adsid, idms_token, json_mode=True)
         payload = {"phoneNumber": {"id": int(phone_id)}, "mode": "sms"}
         if client is not None:
@@ -472,25 +482,40 @@ class AppleSession:
                 resp = await own_client.put(GSA_2FA_SMS_SEND, json=payload, headers=headers)
 
         _auth_trace(f"sms 2fa request HTTP {resp.status_code} phone_id={phone_id}")
-        if 200 <= resp.status_code < 300:
-            return
-
-        # Handle HTTP 412 active challenge or -22979/-22981 (last SMS code still valid)
         try:
             body = resp.json()
         except Exception:
             body = {}
+        raw_phones = body.get("trustedPhoneNumbers") or []
+        parsed_phones = [
+            {
+                "id": int(p["id"]),
+                "numberWithDialCode": str(p.get("numberWithDialCode") or p.get("obfuscatedNumber") or f"Phone #{p['id']}"),
+            }
+            for p in raw_phones
+            if isinstance(p, dict) and "id" in p
+        ]
+
+        if 200 <= resp.status_code < 300:
+            return int(phone_id), parsed_phones
+
+        # Handle HTTP 412 active challenge or -22979/-22981 (last SMS code still valid)
         svc_errors = body.get("serviceErrors") or []
         if svc_errors and isinstance(svc_errors, list):
             first = svc_errors[0]
             code = str(first.get("code", ""))
             if code in ("-22979", "-22981"):
-                return
+                return int(phone_id), parsed_phones
             raise AppleAuthError(
                 f"SMS 2FA request failed ({code}): {first.get('message') or first.get('title') or 'Rejected'}"
             )
-        if resp.status_code == 412 and body.get("mode") == "sms":
-            return
+        if resp.status_code == 412:
+            if parsed_phones and not _retried and not any(p["id"] == int(phone_id) for p in parsed_phones):
+                return await self.request_sms_2fa(
+                    adsid, idms_token, phone_id=parsed_phones[0]["id"], client=client, _retried=True
+                )
+            if body.get("mode") == "sms":
+                return int(phone_id), parsed_phones
         raise AppleAuthError(f"SMS 2FA request failed (HTTP {resp.status_code})")
 
     async def submit_sms_2fa_code(
@@ -542,7 +567,6 @@ class AppleSession:
 
         headers = {
             **fresh_ani,
-            "X-Mme-Client-Info": fresh_ani["X-MMe-Client-Info"],
             "X-Apple-App-Info": "com.apple.gs.xcode.auth",
             "X-Xcode-Version": XCODE_VERSION,
             "User-Agent": XCODE_USER_AGENT,
@@ -556,22 +580,24 @@ class AppleSession:
         async with httpx.AsyncClient(timeout=20.0, verify=_apple_ssl_context()) as client:
             resp = await client.get(GSA_2FA_TD_VALIDATE, headers=headers)
             _auth_trace(f"validate HTTP {resp.status_code} src={src} len={len(resp.content)}")
-            if resp.status_code >= 400:
-                raise AppleAuthError(f"2FA code rejected by Apple (HTTP {resp.status_code})")
 
             ec_val = 0
             em_val = ""
             content_strip = resp.content.strip()
-            if content_strip.startswith(b"{"):
-                jdata = resp.json()
-                ec_val = int(jdata.get("ec", jdata.get("Status", {}).get("ec", 0)))
-                em_val = str(jdata.get("em", jdata.get("Status", {}).get("em", "")))
-            elif content_strip:
-                vplist = _load_apple_plist(content_strip, "2FA validate")
-                resp_node = vplist.get("Response", vplist)
-                status_node = resp_node.get("Status", resp_node)
-                ec_val = int(status_node.get("ec", 0))
-                em_val = str(status_node.get("em", ""))
+            try:
+                if content_strip.startswith(b"{"):
+                    jdata = resp.json()
+                    ec_val = _safe_int(jdata.get("ec", (jdata.get("Status") or {}).get("ec", 0)), 0)
+                    em_val = str(jdata.get("em", (jdata.get("Status") or {}).get("em", "")))
+                elif content_strip and b"<" in content_strip:
+                    vplist = _load_apple_plist(content_strip, "2FA validate")
+                    resp_node = vplist.get("Response", vplist)
+                    status_node = resp_node.get("Status", resp_node)
+                    ec_val = _safe_int(status_node.get("ec", 0), 0)
+                    em_val = str(status_node.get("em", ""))
+            except Exception:
+                pass
+
             _auth_trace(f"validate parsed ec={ec_val} em={em_val}")
             if ec_val == -21669:
                 raise AppleTwoFactorInvalidCodeError(
@@ -579,6 +605,8 @@ class AppleSession:
                 )
             if ec_val != 0:
                 raise AppleAuthError(f"2FA verification failed ({ec_val}): {em_val or 'Invalid code'}")
+            if resp.status_code >= 400:
+                raise AppleAuthError(f"2FA code rejected by Apple (HTTP {resp.status_code})")
 
         # Re-authenticate with fresh OTP from the EXACT SAME private PC identity (now trusted!)
         return await self.login(password, skip_guard=True, _post_2fa=True)
@@ -682,7 +710,6 @@ class AppleSession:
         }
         headers = {
             **anisette,
-            "X-Mme-Client-Info": anisette["X-MMe-Client-Info"],
             "X-Apple-GS-Token": self.token,
             "X-Apple-I-Identity-Id": self.adsid,
             "X-Apple-App-Info": "com.apple.gs.xcode.auth",
@@ -748,12 +775,13 @@ class AppleSession:
     async def list_app_ids(self, team_id: str) -> dict[str, Any]:
         data = await self._portal_request("ios/listAppIds.action", {"teamId": team_id})
         app_ids = list(data.get("appIds") or [])
-        max_qty = data.get("maxQuantity")
+        max_qty = _safe_int(data.get("maxQuantity"), 10)
+        avail_qty = _safe_int(data.get("availableQuantity"), max(0, max_qty - len(app_ids)))
         return {
             "app_ids": app_ids,
             "used": len(app_ids),
-            "max_quantity": int(max_qty) if max_qty is not None else 10,
-            "available_quantity": int(data.get("availableQuantity", max(0, 10 - len(app_ids)))),
+            "max_quantity": max_qty,
+            "available_quantity": avail_qty,
         }
 
     async def delete_app_id(self, team_id: str, app_id_id: str) -> None:
@@ -764,8 +792,9 @@ class AppleSession:
 
     async def ensure_app_id(self, team_id: str, bundle_id: str, app_name: str) -> str:
         info = await self.list_app_ids(team_id)
+        target_lower = bundle_id.lower()
         for item in info["app_ids"]:
-            if item.get("identifier") == bundle_id:
+            if str(item.get("identifier") or "").lower() == target_lower:
                 return str(item["appIdId"])
         safe_name = _sanitize_portal_name(app_name, fallback="SignForge App", max_len=40)
         created = await self._portal_request(
@@ -780,8 +809,9 @@ class AppleSession:
 
     async def ensure_app_group(self, team_id: str, name: str, identifier: str) -> str:
         groups = await self.list_app_groups(team_id)
+        target_lower = identifier.lower()
         for g in groups:
-            if g.get("identifier") == identifier:
+            if str(g.get("identifier") or "").lower() == target_lower:
                 return str(g["applicationGroup"])
         safe_name = _sanitize_portal_name(name, fallback="SignForge Group", max_len=40)
         created = await self._portal_request(
@@ -846,14 +876,30 @@ class AppleSession:
                 {"teamId": team_id, "csrContent": csr_pem, "machineId": machine_id, "machineName": "SignForge PC"},
             )
         except AppleAuthError as exc:
-            # 7460 = Free account already has an active iOS Development certificate (e.g., from another tool)
+            # 7460 = Account reached active iOS Development certificate limit.
+            # Revoke only ONE cert (preferring our own SignForge PC cert) rather than wiping all team certs!
             if "(7460)" not in str(exc):
                 raise
             old_certs = await self.list_development_certs(team_id)
-            for old_cert in old_certs:
+            prioritized = sorted(
+                old_certs,
+                key=lambda c: 0 if str(c.get("machineName") or "") == "SignForge PC" else 1,
+            )
+            revoked_one = False
+            for old_cert in prioritized:
                 serial = old_cert.get("serialNumber")
-                if serial:
+                if not serial:
+                    continue
+                try:
                     await self.revoke_development_cert(team_id, str(serial))
+                    revoked_one = True
+                    break
+                except AppleAuthError:
+                    continue
+            if not revoked_one:
+                raise AppleAuthError(
+                    "Certificate limit reached (7460) and no revocable iOS Development certificate was found on this team."
+                )
             resp = await self._portal_request(
                 "ios/submitDevelopmentCSR.action",
                 {"teamId": team_id, "csrContent": csr_pem, "machineId": machine_id, "machineName": "SignForge PC"},
@@ -862,24 +908,39 @@ class AppleSession:
         cert_request = resp.get("certRequest") or {}
         cert_der = cert_request.get("certContent")
         req_id = cert_request.get("certRequestId")
+        expected_pub = private_key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
         if not cert_der:
             certs = await self.list_development_certs(team_id)
-            matched = next(
-                (
-                    c
-                    for c in certs
-                    if c.get("certContent")
-                    and (
-                        c.get("machineId") == machine_id
-                        or (req_id and c.get("certificateId") == req_id)
+            matched = None
+            for c in certs:
+                raw_c = c.get("certContent")
+                if not raw_c:
+                    continue
+                try:
+                    cand_pub = x509.load_der_x509_certificate(raw_c).public_key().public_bytes(
+                        serialization.Encoding.DER,
+                        serialization.PublicFormat.SubjectPublicKeyInfo,
                     )
-                ),
-                None,
-            )
+                    if cand_pub == expected_pub:
+                        matched = c
+                        break
+                except Exception:
+                    continue
             if not matched:
-                matched = next((c for c in certs if c.get("certContent")), None)
+                matched = next(
+                    (
+                        c
+                        for c in certs
+                        if c.get("certContent")
+                        and (c.get("machineId") == machine_id or (req_id and c.get("certificateId") == req_id))
+                    ),
+                    None,
+                )
             if not matched:
-                raise AppleAuthError("Apple did not return development certificate content")
+                raise AppleAuthError("Apple did not return matching development certificate content")
             cert_der = matched["certContent"]
 
         cert = x509.load_der_x509_certificate(cert_der)

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import os
+import sys
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from api.routes import router
 from core.auto_refresh import shield_daemon
-from core.config import BACKEND_HOST, BACKEND_PORT, FRONTEND_DIST, ensure_app_dirs
+from core.config import APP_DATA_DIR, BACKEND_HOST, BACKEND_PORT, FRONTEND_DIST, TEMP_DIR, ensure_app_dirs
 
 ALLOWED_ORIGINS = [
     f"http://{BACKEND_HOST}:{BACKEND_PORT}",
@@ -21,6 +23,8 @@ ALLOWED_ORIGINS = [
     "https://tauri.localhost",
     "tauri://localhost",
 ]
+
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "testserver"}
 
 
 def is_allowed_origin(origin: str | None) -> bool:
@@ -38,9 +42,27 @@ def is_allowed_origin(origin: str | None) -> bool:
     return False
 
 
+def is_allowed_host(host_header: str | None) -> bool:
+    """Block DNS-rebinding attacks by requiring loopback Host headers."""
+    if not host_header:
+        return True
+    host_only = host_header.strip().lower()
+    if host_only.startswith("["):
+        host_only = host_only.split("]", 1)[0] + "]"
+    elif ":" in host_only:
+        host_only = host_only.rsplit(":", 1)[0]
+    return host_only in _ALLOWED_HOSTS
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ensure_app_dirs()
+    # Prune any leftover temp uploads from interrupted prior runs
+    for old_tmp in TEMP_DIR.glob("upload_*.ipa"):
+        try:
+            old_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     shield_daemon.start()
     try:
         yield
@@ -50,7 +72,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="SignForge Engine",
-    version="1.0.0",
+    version="1.0.1",
     lifespan=lifespan,
 )
 
@@ -66,6 +88,8 @@ app.add_middleware(
 
 @app.middleware("http")
 async def enforce_local_origin(request: Request, call_next):
+    if not is_allowed_host(request.headers.get("host")):
+        return JSONResponse(status_code=403, content={"detail": "Non-local Host header is forbidden"})
     origin = request.headers.get("origin")
     if request.method in ("POST", "PUT", "PATCH", "DELETE") and origin and not is_allowed_origin(origin):
         return JSONResponse(status_code=403, content={"detail": "Cross-origin requests are forbidden"})
@@ -81,6 +105,8 @@ if FRONTEND_DIST.is_dir():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
         dist_root = FRONTEND_DIST.resolve()
         candidate = (dist_root / full_path).resolve()
         if full_path and candidate.is_relative_to(dist_root) and candidate.is_file():
@@ -88,7 +114,33 @@ if FRONTEND_DIST.is_dir():
         return FileResponse(str(dist_root / "index.html"))
 
 
+def _ensure_stdio_for_windowless_exe() -> None:
+    """
+    On Windows GUI executables (PyInstaller console=False), sys.stdout and sys.stderr are None,
+    which crashes Uvicorn's ColourizedFormatter (.isatty()). Redirect safely to engine.log or devnull.
+    """
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        ensure_app_dirs()
+        log_fp = (APP_DATA_DIR / "engine.log").open("a", encoding="utf-8", buffering=1)
+    except Exception:
+        log_fp = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = log_fp
+    if sys.stderr is None:
+        sys.stderr = log_fp
+
+
 if __name__ == "__main__":
+    _ensure_stdio_for_windowless_exe()
     import uvicorn
 
-    uvicorn.run(app, host=BACKEND_HOST, port=BACKEND_PORT, reload=False, log_level="warning")
+    uvicorn.run(
+        app,
+        host=BACKEND_HOST,
+        port=BACKEND_PORT,
+        reload=False,
+        log_level="warning",
+        use_colors=False,
+    )

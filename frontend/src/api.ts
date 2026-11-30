@@ -20,7 +20,18 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, init)
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
-    throw new Error(data.detail || data.message || `HTTP ${res.status}`)
+    let detailMsg = ''
+    if (Array.isArray(data.detail)) {
+      detailMsg = data.detail
+        .map((d: { msg?: string; loc?: unknown[] }) => d?.msg || JSON.stringify(d))
+        .filter(Boolean)
+        .join('; ')
+    } else if (typeof data.detail === 'string') {
+      detailMsg = data.detail
+    } else if (typeof data.message === 'string') {
+      detailMsg = data.message
+    }
+    throw new Error(detailMsg || `HTTP ${res.status}`)
   }
   return data as T
 }
@@ -37,6 +48,12 @@ export const api = {
     }>('/api/health'),
 
   listDevices: () => req<{ devices: DeviceInfo[] }>('/api/devices'),
+
+  pairDevice: (udid: string) =>
+    req<{ ok: boolean; paired: boolean; udid: string; name: string }>(
+      `/api/devices/${encodeURIComponent(udid)}/pair`,
+      { method: 'POST' },
+    ),
 
   deviceApps: (udid: string) => req<DeviceAppsResponse>(`/api/devices/${encodeURIComponent(udid)}/apps`),
 
@@ -101,7 +118,7 @@ export const api = {
 
   loginApple: (email: string, password: string, savePassword: boolean) =>
     req<
-      | { status: 'authenticated'; account: AppleAccount }
+      | { status: 'authenticated'; account: AppleAccount; warning?: string }
       | {
           status: '2fa_required'
           challenge_id: string
@@ -179,7 +196,13 @@ export const api = {
 
   shieldStatus: () => req<ShieldResponse>('/api/shield/apps'),
 
-  shieldRefreshAll: () => req<Record<string, unknown>>('/api/shield/refresh-all', { method: 'POST' }),
+  shieldRefreshAll: () =>
+    req<{
+      last_scan_at: string | null
+      connected_devices: number
+      refreshed_jobs: string[]
+      due_unreachable: string[]
+    }>('/api/shield/refresh-all', { method: 'POST' }),
 
   shieldRefreshOne: (appId: string) =>
     req<{ job: SideloadJob }>(`/api/shield/refresh/${encodeURIComponent(appId)}`, {

@@ -28,8 +28,8 @@ def protect_secret(plaintext: str) -> str:
     if not _dpapi_available():
         return "plain:" + base64.b64encode(raw).decode("ascii")
 
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
     buf = ctypes.create_string_buffer(raw, len(raw))
     in_blob = DATA_BLOB(len(raw), buf)
@@ -46,7 +46,8 @@ def protect_secret(plaintext: str) -> str:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise OSError("Windows DPAPI CryptProtectData failed")
+        err = ctypes.get_last_error()
+        raise OSError(f"Windows DPAPI CryptProtectData failed (Win32 error {err})")
 
     try:
         encrypted = ctypes.string_at(out_blob.pbData, out_blob.cbData)
@@ -68,8 +69,8 @@ def unprotect_secret(blob: str) -> str:
         raise RuntimeError("Cannot decrypt Windows DPAPI secret on non-Windows platform")
 
     encrypted = base64.b64decode(blob[len(_PREFIX) :])
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
     buf = ctypes.create_string_buffer(encrypted, len(encrypted))
     in_blob = DATA_BLOB(len(encrypted), buf)
@@ -85,7 +86,8 @@ def unprotect_secret(blob: str) -> str:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise OSError("Windows DPAPI CryptUnprotectData failed")
+        err = ctypes.get_last_error()
+        raise OSError(f"Windows DPAPI CryptUnprotectData failed (Win32 error {err})")
 
     try:
         decrypted = ctypes.string_at(out_blob.pbData, out_blob.cbData)

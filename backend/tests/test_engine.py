@@ -542,3 +542,306 @@ def test_fastapi_endpoints_cors_origin_guard_and_ssrf_protection():
             json={"url": "http://127.0.0.1:18420/api/health", "filename": "bad.ipa"},
         )
         assert r_bad.status_code == 400
+
+
+def test_pure_python_srp_and_portal_name_sanitization():
+    import core.apple_gsa as gsa_mod
+
+    # Must always use pure-Python SRP so clean Windows PCs without OpenSSL on PATH never crash
+    assert gsa_mod.srp.__name__ == "srp._pysrp"
+    assert gsa_mod._sanitize_portal_name("آيفون مصطفى", fallback="SignForge iPhone") == "SignForge iPhone"
+    assert gsa_mod._sanitize_portal_name("Mostafa's iPhone (17)!") == "Mostafa s iPhone 17"
+
+
+def test_prefix_wildcard_entitlements_and_fail_closed_cert_matching():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        p12_path, _ = _make_test_p12_and_profile(tmp, wildcard=True, match_cert=True)
+        now = dt.datetime.now(dt.timezone.utc)
+        profile_plist = {
+            "Name": "Prefix Wildcard Dev",
+            "UUID": "22222222-3333-4444-5555-666666666666",
+            "TeamName": "SignForge Labs",
+            "TeamIdentifier": ["TEAM123456"],
+            "ApplicationIdentifierPrefix": ["TEAM123456"],
+            "AppIDName": "Prefix Wildcard",
+            "CreationDate": now,
+            "ExpirationDate": now + dt.timedelta(days=365),
+            "ProvisionedDevices": [SAMPLE_UDID],
+            "DeveloperCertificates": [],
+            "Entitlements": {
+                "application-identifier": "TEAM123456.com.company.*",
+                "keychain-access-groups": ["TEAM123456.com.company.*"],
+                "com.apple.developer.team-identifier": "TEAM123456",
+            },
+        }
+        mp_prefix = tmp / "prefix.mobileprovision"
+        mp_prefix.write_bytes(b"\x30\x82\x01\x00" + plistlib.dumps(profile_plist, fmt=plistlib.FMT_XML))
+
+        # Prefix wildcard must NOT double 'com.company.' -> 'TEAM123456.com.company.myapp'
+        ent_out = tmp / "prefix_ent.plist"
+        extract_entitlements_xml(mp_prefix, ent_out, bundle_id="com.company.myapp")
+        ent = plistlib.loads(ent_out.read_bytes())
+        assert ent["application-identifier"] == "TEAM123456.com.company.myapp"
+        assert ent["keychain-access-groups"] == ["TEAM123456.com.company.myapp"]
+
+        # Fail-closed matching: empty fingerprints MUST return False
+        p12_info = parse_p12(p12_path.read_bytes(), "testpass123")
+        mp_info = parse_mobileprovision(mp_prefix.read_bytes())
+        assert verify_p12_matches_profile(p12_info, mp_info) is False
+        assert verify_p12_matches_profile({"sha1_fingerprint": ""}, {"certificate_sha1_fingerprints": []}) is False
+
+        # Explicit (non-wildcard) profile must NOT inject 128 LiveContainer keychain groups
+        _, mp_explicit = _make_test_p12_and_profile(tmp, wildcard=False, match_cert=True)
+        ent_explicit = tmp / "explicit_ent.plist"
+        extract_entitlements_xml(
+            mp_explicit,
+            ent_explicit,
+            bundle_id="com.example.sampleapp",
+            livecontainer_keychain_groups=True,
+        )
+        ent_ex = plistlib.loads(ent_explicit.read_bytes())
+        assert len(ent_ex["keychain-access-groups"]) == 1
+
+
+def test_signer_zip_slip_appledouble_readonly_and_symlinks():
+    import stat
+    from core.signer import SigningError, _safe_extract_zip, _zip_payload
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+
+        # 1. Zip Slip path traversal MUST be rejected
+        evil_zip = tmp / "evil.ipa"
+        with zipfile.ZipFile(evil_zip, "w") as zf:
+            zf.writestr("../../escaped.txt", b"pwned")
+        with zipfile.ZipFile(evil_zip, "r") as zf:
+            with pytest.raises(SigningError, match="Unsafe ZIP member path"):
+                _safe_extract_zip(zf, tmp / "extract_evil")
+
+        # 2. AppleDouble macOS junk ignored by inspect_ipa + Unix symlinks preserved cleanly on roundtrip
+        sym_zip = tmp / "sym.ipa"
+        with zipfile.ZipFile(sym_zip, "w") as zf:
+            zf.writestr("Payload/._SampleApp.app/Info.plist", b"junk")
+            zf.writestr("Payload/SampleApp.app/Info.plist", plistlib.dumps({"CFBundleIdentifier": "com.example.sym"}))
+            zf.writestr("Payload/SampleApp.app/SampleApp", _make_minimal_arm64_macho())
+            sym_zi = zipfile.ZipInfo("Payload/SampleApp.app/Current")
+            sym_zi.create_system = 3
+            sym_zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(sym_zi, b"Info.plist")
+
+        # inspect_ipa ignores ._SampleApp.app AppleDouble entries
+        meta = inspect_ipa(sym_zip)
+        assert meta["bundle_id"] == "com.example.sym"
+
+        extract_dir = tmp / "extract_sym"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(sym_zip, "r") as zf:
+            symlinks = _safe_extract_zip(zf, extract_dir)
+        assert "Payload/SampleApp.app/Current" in symlinks
+
+        repacked = tmp / "repacked.ipa"
+        _zip_payload(extract_dir, repacked, main_executable="SampleApp", symlinks=symlinks)
+        with zipfile.ZipFile(repacked, "r") as zf:
+            zi = zf.getinfo("Payload/SampleApp.app/Current")
+            assert stat.S_ISLNK(zi.external_attr >> 16)
+            assert zf.read("Payload/SampleApp.app/Current") == b"Info.plist"
+
+
+def test_corrupted_cgbi_png_never_crashes_inspect_ipa():
+    # Truncated CgBI PNG & bogus dimensions must fall back cleanly without raising
+    corrupt_cgbi = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 4) + b"CgBI" + b"\x00\x00\x00\x00" + b"\x00\x00\x00\x00" + b"\xFF\xFF"
+    out = uncrush_ios_png(corrupt_cgbi)
+    assert out == corrupt_cgbi
+
+
+def test_7460_revokes_only_one_cert_and_2fa_error_parsing():
+    import core.apple_gsa as gsa_mod
+    import httpx
+
+    # 1. Error 7460 must revoke ONLY ONE cert (preferring 'SignForge PC'), never all team certs!
+    sess = AppleSession(email="dev@example.com", adsid="001-ADSID", token="FAKE-TOKEN")
+    revoked: list[str] = []
+    submit_attempts = 0
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    async def _mock_portal(endpoint: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        nonlocal submit_attempts
+        if endpoint == "ios/submitDevelopmentCSR.action":
+            submit_attempts += 1
+            if submit_attempts == 1:
+                raise AppleAuthError("Apple Developer Portal error (7460): Maximum number of certificates generated")
+            # Sign a certificate using the actual public key from the submitted CSR
+            csr = x509.load_pem_x509_csr(str((extra or {})["csrContent"]).encode("ascii"))
+            now = dt.datetime.now(dt.timezone.utc)
+            signed_cert = (
+                x509.CertificateBuilder()
+                .subject_name(csr.subject)
+                .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Apple WWDR Test CA")]))
+                .public_key(csr.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - dt.timedelta(minutes=5))
+                .not_valid_after(now + dt.timedelta(days=7))
+                .sign(ca_key, hashes.SHA256())
+            )
+            return {"certRequest": {"certContent": signed_cert.public_bytes(serialization.Encoding.DER)}}
+        if endpoint == "ios/listAllDevelopmentCerts.action":
+            return {
+                "certificates": [
+                    {"serialNumber": "AAA111", "machineName": "MacBook Pro"},
+                    {"serialNumber": "BBB222", "machineName": "SignForge PC"},
+                    {"serialNumber": "CCC333", "machineName": "Workstation"},
+                ]
+            }
+        if endpoint == "ios/revokeDevelopmentCert.action":
+            revoked.append(str((extra or {}).get("serialNumber")))
+            return {"resultCode": 0}
+        return {}
+
+    sess._portal_request = _mock_portal  # type: ignore[method-assign]
+    with tempfile.TemporaryDirectory() as td:
+        p12_out = Path(td) / "dev.p12"
+        asyncio.run(sess.create_dev_certificate_p12("TEAM123", p12_out, "pw123"))
+        assert p12_out.is_file()
+    assert revoked == ["BBB222"], f"Expected only SignForge PC cert revoked, got {revoked}"
+
+    # 2. HTTP 409 with Apple error -21669 in submit_2fa_code (GET plist) & submit_sms_2fa_code (POST JSON)
+    class _FakeResp:
+        def __init__(self, status_code: int, content: bytes, json_body: dict[str, Any] | None = None):
+            self.status_code = status_code
+            self.content = content
+            self._json = json_body
+
+        def json(self):
+            return self._json or {}
+
+    class _FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, *args, **kwargs):
+            plist_body = plistlib.dumps({"Status": {"ec": -21669, "em": "Incorrect verification code"}})
+            return _FakeResp(409, plist_body)
+
+        async def post(self, *args, **kwargs):
+            j = {"serviceErrors": [{"code": "-21669", "message": "Incorrect SMS code"}]}
+            return _FakeResp(409, b'{"serviceErrors":[{"code":"-21669"}]}', j)
+
+    sess2 = AppleSession(email="dev@example.com")
+
+    async def _fake_ani():
+        return ({"X-MMe-Client-Info": "<MacBookPro13,3>"}, "test-v3")
+
+    sess2._fresh_private_anisette = _fake_ani  # type: ignore[method-assign]
+    orig_client = gsa_mod.httpx.AsyncClient
+    gsa_mod.httpx.AsyncClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
+    try:
+        pending = {"adsid": "001-ADSID", "idms_token": "TOK"}
+        with pytest.raises(gsa_mod.AppleTwoFactorInvalidCodeError):
+            asyncio.run(sess2.submit_2fa_code(pending, "000000", "pw"))
+        with pytest.raises(gsa_mod.AppleTwoFactorInvalidCodeError):
+            asyncio.run(sess2.submit_sms_2fa_code(pending, "000000", 1, "pw"))
+    finally:
+        gsa_mod.httpx.AsyncClient = orig_client  # type: ignore[assignment]
+
+
+def test_pipeline_team_selection_filename_sanitization_and_db_recovery():
+    from core.pipeline import _safe_filename_stem, pick_preferred_team
+
+    teams = [
+        {"teamId": "FREE001", "name": "Personal Team", "type": "Individual", "memberships": [{"name": "Free Provisioning"}]},
+        {"teamId": "PAID999", "name": "Acme Corp", "type": "Company/Organization", "memberships": [{"name": "iOS Developer"}]},
+    ]
+    chosen, acc_type, max_ids = pick_preferred_team(teams)
+    assert chosen["teamId"] == "PAID999"
+    assert acc_type == "developer"
+    assert max_ids == 999
+
+    stem = _safe_filename_stem("../../../bad:name*?.ipa")
+    assert ".." not in stem and "/" not in stem and ":" not in stem and "*" not in stem
+
+    with tempfile.TemporaryDirectory() as td:
+        test_db = Database(Path(td) / "recovery.db")
+        app_row = test_db.upsert_tracked_app(
+            {
+                "device_udid": SAMPLE_UDID,
+                "device_name": "iPhone",
+                "bundle_id": "com.example.stuck",
+                "display_name": "StuckApp",
+                "version": "1.0",
+                "signing_mode": "certificate",
+                "cert_id": "cert-123",
+                "auto_refresh": True,
+                "last_refresh_status": "refreshing",
+                "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=5)).isoformat(),
+            }
+        )
+        job = test_db.create_job("sideload", {"test": True})
+        test_db.update_job(job["id"], status="running", stage="signing", progress=50)
+
+        # Crash recovery resets stuck refreshing apps & active jobs
+        test_db.recover_interrupted_state()
+        assert test_db.get_tracked_app(app_row["id"])["last_refresh_status"] == "active"
+        assert test_db.get_job(job["id"])["status"] == "failed"
+
+        # Terminal job status cannot be reverted back to running by a late update
+        job2 = test_db.create_job("sideload", {})
+        test_db.update_job(job2["id"], status="completed", stage="done", progress=100)
+        test_db.update_job(job2["id"], status="running", stage="late", progress=80)
+        assert test_db.get_job(job2["id"])["status"] == "completed"
+
+        # Pausing auto_refresh when a certificate is deleted
+        test_db.pause_auto_refresh_for_cert("cert-123")
+        assert test_db.get_tracked_app(app_row["id"])["auto_refresh"] is False
+
+
+def test_security_host_header_ws_origin_settings_validation_and_windowless_stdio():
+    import sys
+    from api.routes import _is_local_ws_origin
+    from main import _ensure_stdio_for_windowless_exe, is_allowed_host
+
+    assert is_allowed_host("127.0.0.1:18420") is True
+    assert is_allowed_host("localhost:18420") is True
+    assert is_allowed_host("evil.example:18420") is False
+
+    # WebSocket origin prefix bypass MUST be rejected
+    assert _is_local_ws_origin("http://127.0.0.1:18420") is True
+    assert _is_local_ws_origin("http://tauri.localhost") is True
+    assert _is_local_ws_origin("http://localhost.evil.com") is False
+    assert _is_local_ws_origin("http://127.0.0.1.evil.com:18420") is False
+
+    with TestClient(app) as client:
+        # DNS rebinding Host guard
+        r_host = client.get("/api/health", headers={"Host": "evil.example:18420"})
+        assert r_host.status_code == 403
+
+        # Unknown /api/* must return 404, not SPA index.html
+        r_404 = client.get("/api/definitely-does-not-exist")
+        assert r_404.status_code == 404
+
+        # Settings Pydantic validation rejects bad types & SSRF Anisette URLs
+        r_bad_type = client.patch("/api/shield/settings", json={"check_interval_seconds": "not-an-int"})
+        assert r_bad_type.status_code == 422
+
+        r_ssrf = client.patch("/api/shield/settings", json={"anisette_url": "http://169.254.169.254/latest"})
+        assert r_ssrf.status_code == 422
+
+    # Windowless PyInstaller console=False stdio guard must never leave sys.stdout/stderr as None
+    orig_out, orig_err = sys.stdout, sys.stderr
+    try:
+        sys.stdout = None  # type: ignore[assignment]
+        sys.stderr = None  # type: ignore[assignment]
+        _ensure_stdio_for_windowless_exe()
+        assert sys.stdout is not None and sys.stderr is not None
+        assert sys.stdout.isatty() is False
+        assert sys.stderr.isatty() is False
+    finally:
+        try:
+            if sys.stdout and sys.stdout is not orig_out:
+                sys.stdout.close()
+        except Exception:
+            pass
+        sys.stdout, sys.stderr = orig_out, orig_err

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -10,8 +11,10 @@ from typing import Any
 from fastapi import WebSocket
 
 from .apple_gsa import (
+    AppleAuthError,
     AppleSession,
     AppleSessionExpiredError,
+    AppleTwoFactorRequired,
     dump_session_json,
     load_session_json,
 )
@@ -22,6 +25,49 @@ from .device_manager import export_pairing_file, install_signed_ipa, push_file_t
 from .ipa_studio import detect_special_app_in_ipa, inspect_ipa
 from .signer import sign_ipa_sync
 from .vault import unprotect_secret
+
+_ACCOUNT_LOCKS: dict[str, asyncio.Lock] = {}
+_DEVICE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _get_account_lock(email: str) -> asyncio.Lock:
+    key = email.strip().lower()
+    lock = _ACCOUNT_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ACCOUNT_LOCKS[key] = lock
+    return lock
+
+
+def _get_device_lock(udid: str) -> asyncio.Lock:
+    key = udid.replace("-", "").upper()
+    lock = _DEVICE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _DEVICE_LOCKS[key] = lock
+    return lock
+
+
+def _safe_filename_stem(raw: str, fallback: str = "app", max_len: int = 80) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (raw or "").strip()).strip("._")
+    return (cleaned or fallback)[:max_len]
+
+
+def pick_preferred_team(teams: list[dict[str, Any]]) -> tuple[dict[str, Any], str, int]:
+    """Select paid Apple Developer / Organization team over a free Personal Team when both exist."""
+    for team in teams:
+        memberships = team.get("memberships") or []
+        is_free = any("free" in str(m.get("name", "")).lower() for m in memberships)
+        t_type = str(team.get("type", "")).lower()
+        if not is_free and any(k in t_type for k in ("individual", "company", "enterprise")):
+            return team, "developer", 999
+    t0 = teams[0]
+    memberships = t0.get("memberships") or []
+    is_free = any("free" in str(m.get("name", "")).lower() for m in memberships)
+    t_type = str(t0.get("type", "")).lower()
+    if not is_free and any(k in t_type for k in ("individual", "company", "enterprise")):
+        return t0, "developer", 999
+    return t0, "free", 10
 
 
 class EventBus:
@@ -38,15 +84,22 @@ class EventBus:
         self._clients.discard(ws)
 
     async def publish(self, event_type: str, data: dict[str, Any]) -> None:
+        clients = list(self._clients)
+        if not clients:
+            return
         message = {"type": event_type, "ts": utc_now_iso(), "data": data}
-        dead: list[WebSocket] = []
-        for ws in list(self._clients):
+
+        async def _send_one(ws: WebSocket) -> WebSocket | None:
             try:
-                await ws.send_json(message)
+                await asyncio.wait_for(ws.send_json(message), timeout=3.0)
+                return None
             except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self._clients.discard(ws)
+                return ws
+
+        results = await asyncio.gather(*(_send_one(ws) for ws in clients))
+        for dead_ws in results:
+            if dead_ws is not None:
+                self._clients.discard(dead_ws)
 
 
 event_bus = EventBus()
@@ -97,9 +150,18 @@ async def ensure_fresh_apple_session(
 
 
 class SideloadPipeline:
+    def __init__(self) -> None:
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _spawn(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
     async def start_sideload_job(self, request_payload: dict[str, Any]) -> dict[str, Any]:
         job = db.create_job("sideload", request_payload)
-        asyncio.create_task(self._execute_sideload(job["id"], request_payload))
+        self._spawn(self._execute_sideload(job["id"], request_payload))
         return job
 
     async def _log(
@@ -144,15 +206,9 @@ class SideloadPipeline:
                 teams = await apple.list_teams()
                 if not teams:
                     raise RuntimeError("No Apple Developer / Personal Team found on this Apple ID")
-                t0 = teams[0]
-                team_id = t0["teamId"]
-                team_name = t0.get("name")
-                memberships = t0.get("memberships") or []
-                is_free = any("free" in str(m.get("name", "")).lower() for m in memberships)
-                t_type = str(t0.get("type", "")).lower()
-                if not is_free and any(k in t_type for k in ("individual", "company", "enterprise")):
-                    account_type = "developer"
-                    app_ids_max = 999
+                chosen, account_type, app_ids_max = pick_preferred_team(teams)
+                team_id = chosen["teamId"]
+                team_name = chosen.get("name")
 
             await self._log(job_id, f"Registering UDID {udid} with Apple team {team_id}", stage="provision", progress=34)
             existing_devices = await apple.list_devices(team_id)
@@ -203,8 +259,12 @@ class SideloadPipeline:
             except Exception:
                 pass
 
+            safe_team = _safe_filename_stem(str(team_id), "team", 32)
+            safe_bid = _safe_filename_stem(effective_bundle_id, "app", 80)
             p12_password = "signforge_local_cert"
-            p12_path = CERTS_DIR / f"apple_{team_id}.p12"
+            p12_path = (CERTS_DIR / f"apple_{safe_team}.p12").resolve()
+            if not p12_path.is_relative_to(CERTS_DIR.resolve()):
+                raise RuntimeError("Invalid team certificate path")
             need_new_cert = not p12_path.is_file()
             if not need_new_cert:
                 try:
@@ -223,7 +283,9 @@ class SideloadPipeline:
                 )
                 await apple.create_dev_certificate_p12(team_id, p12_path, p12_password)
 
-            profile_path = PROFILES_DIR / f"{team_id}_{effective_bundle_id}.mobileprovision"
+            profile_path = (PROFILES_DIR / f"{safe_team}_{safe_bid}.mobileprovision").resolve()
+            if not profile_path.is_relative_to(PROFILES_DIR.resolve()):
+                raise RuntimeError("Invalid provisioning profile path")
             await apple.download_provisioning_profile(team_id, app_id_id, profile_path)
 
             # Critical check: ensure our local .p12 certificate was NOT revoked by another tool (Sideloadly/AltStore)
@@ -260,22 +322,26 @@ class SideloadPipeline:
             await self._log(job_id, "Downloaded verified provisioning profile from Apple", stage="provision", progress=48)
             return p12_path, p12_password, profile_path, effective_bundle_id, special_cfg
 
-        apple = await ensure_fresh_apple_session(acc, settings, force_reauth=False)
-        try:
-            return await _run_portal(apple)
-        except AppleSessionExpiredError:
-            await self._log(
-                job_id,
-                "Apple session expired — silently refreshing credentials with Private Anisette v3",
-                stage="provision",
-                progress=32,
-            )
-            fresh_apple = await ensure_fresh_apple_session(acc, settings, force_reauth=True)
-            return await _run_portal(fresh_apple)
+        # Serialize Apple GSA + Portal provisioning per account to prevent concurrent cert revocations or login races
+        async with _get_account_lock(acc["email"]):
+            fresh_acc = db.get_account(acc["id"]) or acc
+            apple = await ensure_fresh_apple_session(fresh_acc, settings, force_reauth=False)
+            try:
+                return await _run_portal(apple)
+            except AppleSessionExpiredError:
+                await self._log(
+                    job_id,
+                    "Apple session expired — silently refreshing credentials with Private Anisette v3",
+                    stage="provision",
+                    progress=32,
+                )
+                fresh_apple = await ensure_fresh_apple_session(fresh_acc, settings, force_reauth=True)
+                return await _run_portal(fresh_apple)
 
     async def _execute_sideload(self, job_id: str, payload: dict[str, Any]) -> None:
         ensure_app_dirs()
         signed_out: Path | None = None
+        created_vault_ipa: Path | None = None
         tracked_app_id: str | None = payload.get("tracked_app_id")
         try:
             ipa_path = Path(payload["ipa_path"])
@@ -283,7 +349,8 @@ class SideloadPipeline:
             device_name = payload.get("device_name") or "iPhone"
             signing_mode = payload.get("signing_mode", "certificate")  # 'apple_id' or 'certificate'
             patch_options = dict(payload.get("patch_options") or {})
-            auto_refresh = bool(payload.get("auto_refresh", True))
+            # Certificate mode uses a static .mobileprovision that cannot be silently renewed without re-import
+            auto_refresh = bool(payload.get("auto_refresh", True)) and signing_mode == "apple_id"
 
             # Stage 1: Inspect IPA
             await self._log(job_id, f"Inspecting IPA: {ipa_path.name}", stage="inspect", progress=10, status="running")
@@ -301,9 +368,13 @@ class SideloadPipeline:
             if ipa_path.resolve().parent == IPA_VAULT_DIR.resolve():
                 vault_ipa_path = ipa_path.resolve()
             else:
-                vault_ipa_name = f"{target_bundle_id}_{uuid.uuid4().hex[:8]}.ipa"
-                vault_ipa_path = IPA_VAULT_DIR / vault_ipa_name
+                safe_stem = _safe_filename_stem(target_bundle_id, "app", 80)
+                vault_ipa_name = f"{safe_stem}_{uuid.uuid4().hex[:8]}.ipa"
+                vault_ipa_path = (IPA_VAULT_DIR / vault_ipa_name).resolve()
+                if not vault_ipa_path.is_relative_to(IPA_VAULT_DIR.resolve()):
+                    raise RuntimeError("Invalid IPA vault destination path")
                 await asyncio.to_thread(shutil.copy2, ipa_path, vault_ipa_path)
+                created_vault_ipa = vault_ipa_path
 
             # Stage 2: Provision (either .p12 + .mobileprovision cert OR Apple ID Personal Team)
             special_app = await asyncio.to_thread(detect_special_app_in_ipa, vault_ipa_path)
@@ -331,6 +402,21 @@ class SideloadPipeline:
                 p12_path = Path(cert["p12_path"])
                 p12_password = unprotect_secret(cert.get("encrypted_p12_password") or "")
                 profile_path = Path(cert["profile_path"])
+                if not p12_path.is_file() or not profile_path.is_file():
+                    raise RuntimeError("Certificate .p12 or .mobileprovision file is missing from disk — re-import it in Accounts & Certs")
+
+                # Pre-flight validate expiry and target device UDID before spending time signing
+                prof_pre = parse_mobileprovision(profile_path.read_bytes())
+                if prof_pre.get("is_expired"):
+                    raise RuntimeError(f"Provisioning profile '{cert['name']}' has expired ({prof_pre.get('expiration_date')})")
+                p12_pre = parse_p12(p12_path.read_bytes(), p12_password)
+                if p12_pre.get("is_expired"):
+                    raise RuntimeError(f"Signing certificate '{cert['name']}' has expired ({p12_pre.get('not_after')})")
+                prov_udids = {u.replace("-", "").upper() for u in (prof_pre.get("provisioned_devices") or [])}
+                if not prof_pre.get("provisions_all_devices") and prov_udids and udid.replace("-", "").upper() not in prov_udids:
+                    raise RuntimeError(
+                        f"Target device UDID ({udid}) is not included in provisioning profile '{cert['name']}'."
+                    )
 
                 # Align bundle ID automatically if the profile targets a single explicit App ID
                 prof_pattern = (cert.get("bundle_id_pattern") or "").strip()
@@ -359,12 +445,20 @@ class SideloadPipeline:
                     raise RuntimeError("Selected Apple ID account not found")
                 settings = db.get_settings()
 
-                # Free Apple IDs cannot install unsigned .appex extensions without separate profiles
+                # Free Apple IDs cannot install unsigned .appex extensions or Watch apps without separate profiles
                 if meta.get("app_extensions_count", 0) > 0 and "strip_plugins" not in payload.get("patch_options", {}):
                     patch_options["strip_plugins"] = True
                     await self._log(
                         job_id,
                         f"Auto-stripping {meta['app_extensions_count']} PlugIns extensions for single-profile Apple ID compatibility",
+                        stage="provision",
+                        progress=31,
+                    )
+                if meta.get("has_watch_app") and "strip_watch" not in payload.get("patch_options", {}):
+                    patch_options["strip_watch"] = True
+                    await self._log(
+                        job_id,
+                        "Auto-stripping Watch/ companion app for single-profile Apple ID compatibility",
                         stage="provision",
                         progress=31,
                     )
@@ -420,11 +514,12 @@ class SideloadPipeline:
                     return
                 last_logged_pct = pct
                 mapped = min(98, 75 + int(pct * 0.23))
-                loop.create_task(
+                self._spawn(
                     self._log(job_id, f"iOS install progress: {pct}%", stage="install", progress=mapped)
                 )
 
-            await install_signed_ipa(udid, signed_out, progress_cb=_install_progress)
+            async with _get_device_lock(udid):
+                await install_signed_ipa(udid, signed_out, progress_cb=_install_progress)
 
             # For SideStore / LiveContainer+SideStore, auto-push the combined RPPairing + Lockdown file to the exact SideStore path!
             if special_app in ("sidestore_lc", "sidestore"):
@@ -485,6 +580,13 @@ class SideloadPipeline:
                 }
             )
 
+            if tracked_app_id and tracked_app_id != tracked["id"]:
+                db.update_tracked_app_fields(
+                    tracked_app_id,
+                    {"last_refresh_status": "active", "last_error": None},
+                )
+
+            created_vault_ipa = None  # Vault IPA is now owned by tracked_app
             final_job = db.update_job(
                 job_id,
                 status="completed",
@@ -497,12 +599,30 @@ class SideloadPipeline:
                 await event_bus.publish("job_update", final_job)
                 await event_bus.publish("shield_updated", {"tracked_app": tracked})
         except Exception as exc:
+            if created_vault_ipa and created_vault_ipa.is_file():
+                try:
+                    created_vault_ipa.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if tracked_app_id:
-                db.update_tracked_app_fields(
-                    tracked_app_id,
-                    {"last_refresh_status": "error", "last_error": str(exc)},
+                err_str = str(exc)
+                err_low = err_str.lower()
+                is_fatal_auth = isinstance(exc, (AppleTwoFactorRequired, AppleAuthError)) or any(
+                    marker in err_low
+                    for marker in (
+                        "password was not saved",
+                        "not found in vault",
+                        "account not found",
+                        "missing from disk",
+                        "has expired",
+                        "lockout",
+                    )
                 )
-                await event_bus.publish("shield_updated", {"tracked_app_id": tracked_app_id, "error": str(exc)})
+                patch_fields: dict[str, Any] = {"last_refresh_status": "error", "last_error": err_str}
+                if is_fatal_auth:
+                    patch_fields["auto_refresh"] = False
+                db.update_tracked_app_fields(tracked_app_id, patch_fields)
+                await event_bus.publish("shield_updated", {"tracked_app_id": tracked_app_id, "error": err_str})
             failed = db.update_job(
                 job_id,
                 status="failed",

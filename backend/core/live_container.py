@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import os
+import re
+import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -14,6 +18,7 @@ _ALLOWED_DOWNLOAD_HOSTS = {
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 }
+_MAX_ECOSYSTEM_IPA_BYTES = 512 * 1024 * 1024  # 512 MB safety cap
 
 RECOMMENDED_ECOSYSTEM = [
     {
@@ -92,22 +97,53 @@ async def get_zeropc_status() -> dict[str, Any]:
     }
 
 
-async def download_ecosystem_ipa(url: str, filename: str) -> dict[str, Any]:
-    ensure_app_dirs()
-    parsed = urlparse(url)
+def _validate_download_url(target_url: str) -> None:
+    parsed = urlparse(target_url)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() not in _ALLOWED_DOWNLOAD_HOSTS:
         raise ValueError("Ecosystem IPA downloads are restricted to official GitHub release URLs")
-    safe_name = Path(filename).name
-    if not safe_name.lower().endswith(".ipa"):
-        safe_name += ".ipa"
-    dest = IPA_VAULT_DIR / safe_name
 
-    async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-        async with client.stream("GET", url, headers={"User-Agent": "SignForge/1.0"}) as resp:
-            resp.raise_for_status()
-            with dest.open("wb") as fp:
-                async for chunk in resp.aiter_bytes(chunk_size=131072):
-                    fp.write(chunk)
+
+async def download_ecosystem_ipa(url: str, filename: str) -> dict[str, Any]:
+    ensure_app_dirs()
+    _validate_download_url(url)
+
+    raw_name = Path(filename or "ecosystem.ipa").name
+    stem = re.sub(r"[^A-Za-z0-9._+-]+", "_", Path(raw_name).stem).strip("._") or "ecosystem"
+    safe_name = f"{stem[:80]}.ipa"
+    dest = (IPA_VAULT_DIR / safe_name).resolve()
+    if not dest.is_relative_to(IPA_VAULT_DIR.resolve()):
+        raise ValueError("Invalid target filename")
+
+    tmp_dest = IPA_VAULT_DIR / f".{stem[:40]}_{uuid.uuid4().hex[:8]}.part"
+
+    async def _check_redirect(response: httpx.Response) -> None:
+        if response.is_redirect and "location" in response.headers:
+            next_url = urljoin(str(response.url), response.headers["location"])
+            _validate_download_url(next_url)
+
+    total = 0
+    try:
+        async with httpx.AsyncClient(
+            timeout=120.0,
+            follow_redirects=True,
+            event_hooks={"response": [_check_redirect]},
+        ) as client:
+            async with client.stream("GET", url, headers={"User-Agent": "SignForge/1.0"}) as resp:
+                resp.raise_for_status()
+                _validate_download_url(str(resp.url))
+                with tmp_dest.open("wb") as fp:
+                    async for chunk in resp.aiter_bytes(chunk_size=131072):
+                        total += len(chunk)
+                        if total > _MAX_ECOSYSTEM_IPA_BYTES:
+                            raise ValueError("Downloaded IPA exceeds 512 MB safety limit")
+                        fp.write(chunk)
+
+        if not zipfile.is_zipfile(tmp_dest):
+            raise ValueError("Downloaded file is not a valid IPA archive")
+        os.replace(tmp_dest, dest)
+    except Exception:
+        tmp_dest.unlink(missing_ok=True)
+        raise
 
     return {
         "file_name": dest.name,

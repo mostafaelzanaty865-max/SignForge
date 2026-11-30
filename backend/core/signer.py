@@ -75,10 +75,66 @@ def _export_p12_to_ephemeral_pem(p12_path: Path, p12_password: str, out_pem_path
     return out_pem_path, has_wwdr
 
 
-def _zip_payload(payload_parent: Path, out_ipa_path: Path, main_executable: str = "") -> Path:
-    """Repack Payload/ into an iOS-valid .ipa preserving Unix +x (0o755) permissions on Mach-O executables."""
+def _win_long_path(path: Path) -> Path:
+    """Apply Windows extended-length prefix when path approaches MAX_PATH (260 chars)."""
+    if os.name == "nt":
+        s = str(path.resolve())
+        if len(s) >= 240 and not s.startswith("\\\\?\\"):
+            return Path("\\\\?\\" + s)
+    return path
+
+
+def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path, max_total_bytes: int = 8 * 1024 * 1024 * 1024) -> set[str]:
+    """
+    Safely extract an IPA archive guarding against Zip Slip path traversal, Windows MAX_PATH
+    overflows, and zip bombs; returns normalized posix paths of any Unix symlink entries.
+    """
+    dest_root = dest_dir.resolve()
+    total_written = 0
+    symlinks: set[str] = set()
+
+    for info in zf.infolist():
+        name = info.filename.replace("\\", "/")
+        if not name or name.startswith("/") or name.startswith(".."):
+            raise SigningError(f"Unsafe ZIP member path rejected: {info.filename}")
+        parts = Path(name).parts
+        if any(part == ".." for part in parts) or (parts and ":" in parts[0]):
+            raise SigningError(f"Unsafe ZIP member path rejected: {info.filename}")
+
+        target = (dest_root / name).resolve()
+        if not target.is_relative_to(dest_root):
+            raise SigningError(f"ZIP path traversal blocked: {info.filename}")
+
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == 0o120000:
+            symlinks.add(name.rstrip("/"))
+
+        safe_target = _win_long_path(target)
+        if info.is_dir():
+            safe_target.mkdir(parents=True, exist_ok=True)
+            continue
+
+        total_written += max(0, info.file_size)
+        if total_written > max_total_bytes:
+            raise SigningError("IPA uncompressed size exceeds safety limit (8 GB)")
+
+        safe_target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info, "r") as src, safe_target.open("wb") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+
+    return symlinks
+
+
+def _zip_payload(
+    payload_parent: Path,
+    out_ipa_path: Path,
+    main_executable: str = "",
+    symlinks: set[str] | None = None,
+) -> Path:
+    """Repack Payload/ into an iOS-valid .ipa streaming files (O(1) RAM) with Unix +x & symlink modes."""
     out_ipa_path.parent.mkdir(parents=True, exist_ok=True)
     payload_dir = payload_parent / "Payload"
+    symlink_set = symlinks or set()
     with zipfile.ZipFile(out_ipa_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for file_path in sorted(payload_dir.rglob("*")):
             arcname = file_path.relative_to(payload_parent).as_posix()
@@ -88,16 +144,26 @@ def _zip_payload(payload_parent: Path, out_ipa_path: Path, main_executable: str 
                 zi.external_attr = 0o040755 << 16
                 zf.writestr(zi, b"")
             else:
+                safe_fp = _win_long_path(file_path)
+                is_symlink = arcname in symlink_set
                 is_exec = (
-                    (main_executable and file_path.name == main_executable)
-                    or file_path.suffix.lower() == ".dylib"
-                    or _is_macho_file(file_path)
+                    not is_symlink
+                    and (
+                        (main_executable and file_path.name == main_executable)
+                        or file_path.suffix.lower() == ".dylib"
+                        or _is_macho_file(safe_fp)
+                    )
                 )
                 zi = zipfile.ZipInfo(arcname)
                 zi.create_system = 3  # Unix
                 zi.compress_type = zipfile.ZIP_DEFLATED
-                zi.external_attr = (0o100755 if is_exec else 0o100644) << 16
-                zf.writestr(zi, file_path.read_bytes())
+                if is_symlink:
+                    zi.external_attr = 0o120777 << 16
+                else:
+                    zi.external_attr = (0o100755 if is_exec else 0o100644) << 16
+                fsize = safe_fp.stat().st_size
+                with zf.open(zi, "w", force_zip64=fsize >= zipfile.ZIP64_LIMIT) as dst, safe_fp.open("rb") as src:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
     return out_ipa_path
 
 
@@ -108,6 +174,8 @@ def _verify_rcodesign_signature(binary: str, app_dir: Path, main_executable: str
         [binary, "print-signature-info", str(target)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -157,7 +225,7 @@ def _apply_special_app_patches(
                 if ip.is_file():
                     try:
                         fw_pl = plistlib.loads(ip.read_bytes())
-                        if str(fw_pl.get("CFBundleIdentifier") or "") == "com.SideStore.SideStore":
+                        if str(fw_pl.get("CFBundleIdentifier") or "").startswith("com.SideStore.SideStore"):
                             target_dir = fw
                             break
                     except Exception:
@@ -225,19 +293,26 @@ def sign_ipa_sync(
     try:
         _log(f"Unpacking {src_ipa.name} into temporary workspace")
         with zipfile.ZipFile(src_ipa, "r") as zf:
-            zf.extractall(work_dir)
+            zip_symlinks = _safe_extract_zip(zf, work_dir)
 
         # Ensure extracted files/dirs are writable on Windows (some macOS-built IPAs carry read-only bits)
         for extracted in work_dir.rglob("*"):
             try:
-                os.chmod(extracted, 0o777 if extracted.is_dir() else 0o666)
+                safe_ext = _win_long_path(extracted)
+                os.chmod(safe_ext, 0o777 if safe_ext.is_dir() else 0o666)
             except OSError:
                 pass
 
         payload_dir = work_dir / "Payload"
-        app_bundles = list(payload_dir.glob("*.app")) if payload_dir.is_dir() else []
+        app_bundles = sorted(
+            [
+                p
+                for p in (payload_dir.glob("*.app") if payload_dir.is_dir() else [])
+                if p.is_dir() and not p.name.startswith("._") and (p / "Info.plist").is_file()
+            ]
+        )
         if not app_bundles:
-            raise SigningError("IPA archive does not contain a Payload/*.app bundle")
+            raise SigningError("IPA archive does not contain a valid Payload/*.app bundle")
         app_dir = app_bundles[0]
 
         if patch_options:
@@ -253,6 +328,11 @@ def sign_ipa_sync(
         info_plist = plistlib.loads(info_plist_path.read_bytes()) if info_plist_path.is_file() else {}
         actual_bundle_id = str(info_plist.get("CFBundleIdentifier") or "")
         main_executable = str(info_plist.get("CFBundleExecutable") or "")
+
+        # Remove stale embedded.mobileprovision inside nested .appex / Watch bundles before embedding ours
+        for nested_mp in app_dir.rglob("embedded.mobileprovision"):
+            if nested_mp != app_dir / "embedded.mobileprovision":
+                nested_mp.unlink(missing_ok=True)
 
         # Embed target mobileprovision & extract concrete entitlements XML (expanding any wildcard .*)
         embedded_mp = app_dir / "embedded.mobileprovision"
@@ -308,6 +388,7 @@ def sign_ipa_sync(
                 ]
             )
         else:
+            Path(output_ipa_path).parent.mkdir(parents=True, exist_ok=True)
             cmd = [
                 binary,
                 "-k",
@@ -316,11 +397,9 @@ def sign_ipa_sync(
                 p12_password,
                 "-m",
                 str(profile_path),
-                "-e",
-                str(entitlements_path),
                 "-o",
                 str(output_ipa_path),
-                str(src_ipa),
+                rel_app_dir,
             ]
 
         _log(f"Invoking native signer ({kind}) on {app_dir.name}")
@@ -329,6 +408,8 @@ def sign_ipa_sync(
             cwd=str(work_dir),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=180,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -356,7 +437,7 @@ def sign_ipa_sync(
         out_path = Path(output_ipa_path)
         if kind == "rcodesign":
             _log(f"Repacking signed bundle with Unix +x executable modes -> {out_path.name}")
-            _zip_payload(work_dir, out_path, main_executable=main_executable)
+            _zip_payload(work_dir, out_path, main_executable=main_executable, symlinks=zip_symlinks)
 
         return {
             "signed_ipa_path": str(out_path.resolve()),
