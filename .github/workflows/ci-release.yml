@@ -64,16 +64,33 @@ jobs:
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Cache apple-codesign binary
+        id: cache-rcodesign
+        uses: actions/cache@v4
+        with:
+          path: bin
+          key: rcodesign-windows-0.29.0
+
       - name: Install apple-codesign (rcodesign.exe)
+        if: steps.cache-rcodesign.outputs.cache-hit != 'true'
         run: cargo install apple-codesign --version 0.29.0 --root bin
 
       - name: Install backend dependencies

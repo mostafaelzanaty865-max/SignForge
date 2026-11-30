@@ -845,3 +845,55 @@ def test_security_host_header_ws_origin_settings_validation_and_windowless_stdio
         except Exception:
             pass
         sys.stdout, sys.stderr = orig_out, orig_err
+
+
+def test_v102_session_dpapi_safe_json_toast_and_port_guard():
+    import sqlite3
+    from core.apple_gsa import dump_session_json, load_session_json
+    from core.auto_refresh import _sanitize_ps_toast
+    from core.config import _parse_backend_port
+
+    # 1. Session JSON is protected at rest (DPAPI on Windows) AND still loads legacy plaintext JSON
+    raw_session = {"email": "dev@example.com", "adsid": "001-ADSID", "token": "SECRET-GS-TOKEN"}
+    protected = dump_session_json(raw_session)
+    assert "SECRET-GS-TOKEN" not in protected
+    assert protected.startswith("dpapi:") or protected.startswith("plain:")
+    assert load_session_json(protected) == raw_session
+    # Legacy plaintext JSON backward-compatibility
+    assert load_session_json('{"token":"LEGACY-TOK","adsid":"001"}') == {"token": "LEGACY-TOK", "adsid": "001"}
+    # Non-dict / corrupt JSON returns empty dict safely
+    assert load_session_json("[1, 2, 3]") == {}
+    assert load_session_json("{bad-json") == {}
+
+    # 2. Corrupted token expiry fails closed (expired=True)
+    assert AppleSession("a@b.com", token="tok", expiry="not-a-date").is_token_expired() is True
+
+    # 3. Corrupted JSON column in SQLite never crashes list/get calls
+    with tempfile.TemporaryDirectory() as td:
+        db_file = Path(td) / "corrupt.db"
+        test_db = Database(db_file)
+        job = test_db.create_job("sideload", {"ok": True})
+        conn = sqlite3.connect(str(db_file))
+        conn.execute("UPDATE jobs SET logs_json = '{corrupt' WHERE id = ?", (job["id"],))
+        conn.commit()
+        conn.close()
+        loaded = test_db.get_job(job["id"])
+        assert loaded is not None and loaded["logs"] == []
+
+    # 4. Windows toast sanitizer preserves '&' without literal '&amp;' while stripping PS metachars
+    assert _sanitize_ps_toast("Tom & Jerry's $App`1") == "Tom & Jerry s App 1"
+
+    # 5. Non-numeric SIGNFORGE_PORT falls back cleanly to 18420
+    prev_port = os.environ.get("SIGNFORGE_PORT")
+    try:
+        os.environ["SIGNFORGE_PORT"] = "not-a-port"
+        assert _parse_backend_port() == 18420
+        os.environ["SIGNFORGE_PORT"] = "99999"
+        assert _parse_backend_port() == 18420
+        os.environ["SIGNFORGE_PORT"] = "18425"
+        assert _parse_backend_port() == 18425
+    finally:
+        if prev_port is None:
+            os.environ.pop("SIGNFORGE_PORT", None)
+        else:
+            os.environ["SIGNFORGE_PORT"] = prev_port

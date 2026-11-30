@@ -180,8 +180,9 @@ def _verify_rcodesign_signature(binary: str, app_dir: Path, main_executable: str
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    sig_verified = proc.returncode == 0 and ("signature_verifies: false" not in out)
     return {
-        "ok": proc.returncode == 0,
+        "ok": sig_verified,
         "has_slot5_xml": "Entitlements (5)" in out,
         "has_slot7_der": "EntitlementsDer (7)" in out or "DER Entitlements" in out,
         "has_team_name": "team_name:" in out and "team_name: null" not in out,
@@ -326,8 +327,12 @@ def sign_ipa_sync(
         # Read final Info.plist AFTER patching to get concrete CFBundleIdentifier & CFBundleExecutable
         info_plist_path = app_dir / "Info.plist"
         info_plist = plistlib.loads(info_plist_path.read_bytes()) if info_plist_path.is_file() else {}
-        actual_bundle_id = str(info_plist.get("CFBundleIdentifier") or "")
-        main_executable = str(info_plist.get("CFBundleExecutable") or "")
+        actual_bundle_id = str(info_plist.get("CFBundleIdentifier") or "").strip()
+        main_executable = str(info_plist.get("CFBundleExecutable") or "").strip()
+        if not actual_bundle_id:
+            raise SigningError("App bundle Info.plist is missing a valid CFBundleIdentifier")
+        if not main_executable or not (app_dir / main_executable).is_file():
+            raise SigningError(f"App bundle is missing main executable '{main_executable or '<unset>'}'")
 
         # Remove stale embedded.mobileprovision inside nested .appex / Watch bundles before embedding ours
         for nested_mp in app_dir.rglob("embedded.mobileprovision"):
@@ -424,9 +429,9 @@ def sign_ipa_sync(
         verification: dict[str, bool] | None = None
         if kind == "rcodesign" and main_executable and (app_dir / main_executable).is_file():
             verification = _verify_rcodesign_signature(binary, app_dir, main_executable)
-            if not (verification["has_slot5_xml"] and verification["has_slot7_der"]):
+            if not (verification["ok"] and verification["has_slot5_xml"] and verification["has_slot7_der"]):
                 raise SigningError(
-                    "Post-sign cryptographic check failed: Slot 5 XML or Slot 7 DER entitlements missing from CodeSignature."
+                    "Post-sign cryptographic check failed: invalid signature or Slot 5 XML / Slot 7 DER entitlements missing."
                 )
             _log(
                 "Verified iOS signature: Slot 5 XML + Slot 7 DER entitlements"
@@ -439,6 +444,9 @@ def sign_ipa_sync(
             _log(f"Repacking signed bundle with Unix +x executable modes -> {out_path.name}")
             _zip_payload(work_dir, out_path, main_executable=main_executable, symlinks=zip_symlinks)
 
+        if not out_path.is_file() or out_path.stat().st_size == 0:
+            raise SigningError(f"Signer completed without producing output IPA at {out_path}")
+
         return {
             "signed_ipa_path": str(out_path.resolve()),
             "signed_size_bytes": out_path.stat().st_size,
@@ -447,4 +455,9 @@ def sign_ipa_sync(
             "verification": verification,
         }
     finally:
+        # Explicitly delete unencrypted ephemeral private key PEM before workspace cleanup
+        try:
+            (work_dir / "signing.pem").unlink(missing_ok=True)
+        except OSError:
+            pass
         shutil.rmtree(work_dir, ignore_errors=True)

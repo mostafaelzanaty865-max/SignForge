@@ -112,7 +112,7 @@ async def provision_private_v3_identity(
 
         candidates = list(
             dict.fromkeys(
-                [u.rstrip("/") for u in (server_urls or []) + V3_PROVISION_SERVERS if u and u.startswith("http")]
+                [u.rstrip("/") for u in (server_urls or []) + V3_PROVISION_SERVERS if u and u.startswith("https://")]
             )
         )
         last_error: Exception | None = None
@@ -202,7 +202,11 @@ async def provision_private_v3_identity(
                             "local_user_id": local_user_id,
                             "local_user_lu": local_user_lu,
                             "adi_pb": msg4["adi_pb"],
-                            "rinfo": str(end_body.get("X-Apple-I-MD-RINFO", "17106176")),
+                            "rinfo": str(
+                                end_resp.headers.get("X-Apple-I-MD-RINFO")
+                                or end_body.get("X-Apple-I-MD-RINFO")
+                                or "17106176"
+                            ),
                             "client_info": client_info,
                             "user_agent": user_agent,
                             "provisioned_at": _utc_client_time(),
@@ -229,9 +233,9 @@ async def fetch_anisette_headers(
     # Prioritize THIS identity's provisioning server and mutually-compatible Apple-ADI v3 mirrors
     fallback_urls = list(
         dict.fromkeys(
-            [u.rstrip("/") for u in (server_urls or []) if u and u.startswith("http")]
-            + [base_url]
-            + [u.rstrip("/") for u in V3_PROVISION_SERVERS if u]
+            [u.rstrip("/") for u in (server_urls or []) if u and u.startswith("https://")]
+            + ([base_url] if base_url.startswith("https://") else [])
+            + [u.rstrip("/") for u in V3_PROVISION_SERVERS if u and u.startswith("https://")]
         )
     )
 
@@ -299,8 +303,15 @@ async def discover_anisette_servers(
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
             resp = await client.get(ANISETTE_REGISTRY_URL, headers={"User-Agent": "SignForge/1.0"})
             if resp.status_code == 200:
-                raw_servers = list(resp.json().get("servers") or [])
-                raw_servers.sort(key=lambda s: int(s.get("kind", 0)), reverse=True)
+                raw_servers = [s for s in (resp.json().get("servers") or []) if isinstance(s, dict)]
+
+                def _kind_score(item: dict[str, Any]) -> int:
+                    try:
+                        return int(item.get("kind", 0))
+                    except (TypeError, ValueError):
+                        return 0
+
+                raw_servers.sort(key=_kind_score, reverse=True)
                 for srv in raw_servers:
                     addr = str(srv.get("address") or "").rstrip("/")
                     if addr.startswith("https://") and addr not in urls:
@@ -318,7 +329,7 @@ async def probe_anisette_servers(
     """Measure true Apple-ADI Anisette v3 (/v3/client_info) availability and latency."""
     urls = list(
         dict.fromkeys(
-            [u.rstrip("/") for u in V3_PROVISION_SERVERS + (server_urls or []) if u and u.startswith("http")]
+            [u.rstrip("/") for u in V3_PROVISION_SERVERS + (server_urls or []) if u and u.startswith("https://")]
         )
     )
 

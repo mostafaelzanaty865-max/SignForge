@@ -18,6 +18,18 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    if not raw or not isinstance(raw, str):
+        return default
+    try:
+        val = json.loads(raw)
+        if type(val) is type(default):
+            return val
+    except Exception:
+        pass
+    return default
+
+
 class Database:
     def __init__(self, db_path: Path | None = None) -> None:
         ensure_app_dirs()
@@ -28,10 +40,10 @@ class Database:
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=15000;")
-        conn.execute("PRAGMA foreign_keys=ON;")
         try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
             yield conn
             conn.commit()
         except Exception:
@@ -279,7 +291,7 @@ class Database:
     def delete_account(self, account_id: str) -> bool:
         with _LOCK, self._connect() as conn:
             cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
-        return cur.rowcount > 0
+            return cur.rowcount > 0
 
     # --- Certificates ---
     def list_certificates(self) -> list[dict[str, Any]]:
@@ -292,8 +304,8 @@ class Database:
         for r in rows:
             d = dict(r)
             d["is_free_7day"] = bool(d["is_free_7day"])
-            d["udids"] = json.loads(d.pop("udids_json") or "[]")
-            d["entitlements"] = json.loads(d.pop("entitlements_json") or "{}")
+            d["udids"] = _safe_json_loads(d.pop("udids_json", None), [])
+            d["entitlements"] = _safe_json_loads(d.pop("entitlements_json", None), {})
             out.append(d)
         return out
 
@@ -304,8 +316,8 @@ class Database:
             return None
         d = dict(row)
         d["is_free_7day"] = bool(d["is_free_7day"])
-        d["udids"] = json.loads(d.pop("udids_json") or "[]")
-        d["entitlements"] = json.loads(d.pop("entitlements_json") or "{}")
+        d["udids"] = _safe_json_loads(d.pop("udids_json", None), [])
+        d["entitlements"] = _safe_json_loads(d.pop("entitlements_json", None), {})
         return d
 
     def insert_certificate(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -342,7 +354,7 @@ class Database:
     def delete_certificate(self, cert_id: str) -> bool:
         with _LOCK, self._connect() as conn:
             cur = conn.execute("DELETE FROM certificates WHERE id = ?", (cert_id,))
-        return cur.rowcount > 0
+            return cur.rowcount > 0
 
     # --- Tracked Apps (7-Day Shield) ---
     def list_tracked_apps(self) -> list[dict[str, Any]]:
@@ -354,7 +366,7 @@ class Database:
         for r in rows:
             d = dict(r)
             d["auto_refresh"] = bool(d["auto_refresh"])
-            d["patch_options"] = json.loads(d.pop("patch_options_json") or "{}")
+            d["patch_options"] = _safe_json_loads(d.pop("patch_options_json", None), {})
             out.append(d)
         return out
 
@@ -365,7 +377,7 @@ class Database:
             return None
         d = dict(row)
         d["auto_refresh"] = bool(d["auto_refresh"])
-        d["patch_options"] = json.loads(d.pop("patch_options_json") or "{}")
+        d["patch_options"] = _safe_json_loads(d.pop("patch_options_json", None), {})
         return d
 
     def upsert_tracked_app(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -482,7 +494,7 @@ class Database:
     def delete_tracked_app(self, app_id: str) -> bool:
         with _LOCK, self._connect() as conn:
             cur = conn.execute("DELETE FROM tracked_apps WHERE id = ?", (app_id,))
-        return cur.rowcount > 0
+            return cur.rowcount > 0
 
     # --- Jobs ---
     def create_job(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -506,9 +518,9 @@ class Database:
         if not row:
             return None
         d = dict(row)
-        d["payload"] = json.loads(d.pop("payload_json") or "{}")
-        d["logs"] = json.loads(d.pop("logs_json") or "[]")
-        d["result"] = json.loads(d.pop("result_json") or "{}")
+        d["payload"] = _safe_json_loads(d.pop("payload_json", None), {})
+        d["logs"] = _safe_json_loads(d.pop("logs_json", None), [])
+        d["result"] = _safe_json_loads(d.pop("result_json", None), {})
         return d
 
     def list_jobs(self, limit: int = 30) -> list[dict[str, Any]]:
@@ -519,9 +531,9 @@ class Database:
         out = []
         for r in rows:
             d = dict(r)
-            d["payload"] = json.loads(d.pop("payload_json") or "{}")
-            d["logs"] = json.loads(d.pop("logs_json") or "[]")
-            d["result"] = json.loads(d.pop("result_json") or "{}")
+            d["payload"] = _safe_json_loads(d.pop("payload_json", None), {})
+            d["logs"] = _safe_json_loads(d.pop("logs_json", None), [])
+            d["result"] = _safe_json_loads(d.pop("result_json", None), {})
             out.append(d)
         return out
 

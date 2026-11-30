@@ -61,8 +61,19 @@ DEFAULT_ANISETTE_SERVERS = [
     "https://mac-ani.jkcoxson.com",
 ]
 
+def _parse_backend_port() -> int:
+    raw = (os.environ.get("SIGNFORGE_PORT") or "18420").strip()
+    try:
+        port = int(raw)
+        if 1 <= port <= 65535:
+            return port
+    except ValueError:
+        pass
+    return 18420
+
+
 BACKEND_HOST = "127.0.0.1"
-BACKEND_PORT = int(os.environ.get("SIGNFORGE_PORT", "18420"))
+BACKEND_PORT = _parse_backend_port()
 
 
 def ensure_app_dirs() -> None:

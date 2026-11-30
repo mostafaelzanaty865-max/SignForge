@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import html
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -58,7 +57,7 @@ def compute_expiry_stats(expires_at_iso: str | None) -> dict[str, Any]:
 
 
 def _sanitize_ps_toast(text: str) -> str:
-    clean = html.escape(text, quote=False)
+    clean = str(text or "")
     for ch in ("'", '"', "`", "$", "\r", "\n"):
         clean = clean.replace(ch, " ")
     return " ".join(clean.split())[:160]

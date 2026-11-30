@@ -72,7 +72,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="SignForge Engine",
-    version="1.0.1",
+    version="1.0.2",
     lifespan=lifespan,
 )
 

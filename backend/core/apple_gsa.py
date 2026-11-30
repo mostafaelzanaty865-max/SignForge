@@ -25,6 +25,7 @@ from cryptography.x509.oid import NameOID
 
 from .anisette import fetch_anisette_headers
 from .config import APP_DATA_DIR, APPLE_ROOTS_PEM, APPLE_WWDR_G3_PEM, ensure_app_dirs
+from .vault import protect_secret, unprotect_secret
 
 GSA_URL = "https://gsa.apple.com/grandslam/GsService2"
 GSA_2FA_AUTH_INFO = "https://gsa.apple.com/auth"
@@ -241,8 +242,8 @@ class AppleSession:
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             return datetime.now(timezone.utc).timestamp() + skew_seconds >= dt.timestamp()
-        except ValueError:
-            return False
+        except (ValueError, TypeError):
+            return True
 
     async def _fresh_private_anisette(self) -> tuple[dict[str, str], str]:
         """Always fetch a fresh OTP bound to THIS PC's permanent private Anisette v3 adi.pb."""
@@ -333,12 +334,15 @@ class AppleSession:
                 )
 
             M2 = resp2.get("M2")
-            if M2:
-                usr.verify_session(M2)
+            if not M2:
+                raise AppleAuthError("Apple did not return SRP-6a server proof (M2)")
+            usr.verify_session(M2)
+            if not usr.authenticated():
+                raise AppleAuthError("SRP-6a server proof verification failed")
 
             session_key = usr.get_session_key()
             if not session_key:
-                raise AppleAuthError("SRP-6a server proof verification failed")
+                raise AppleAuthError("SRP-6a session key derivation failed")
 
             spd_raw = _decrypt_cbc(session_key, resp2["spd"])
             spd = _load_apple_plist(spd_raw, "GSA spd")
@@ -354,6 +358,8 @@ class AppleSession:
                     raise AppleAuthError(
                         "Apple still requires 2FA verification after code validation. Wait 60s and sign in again with a fresh code."
                     )
+                if not self.adsid or not idms_token:
+                    raise AppleAuthError("Apple did not return 2FA identity tokens (adsid / GsIdmsToken)")
 
                 # Apple routinely returns hsc=409 alongside au="trustedDeviceSecondaryAuth" BEFORE pushing the code.
                 # Always call trusteddevice push when `au` requests trustedDeviceSecondaryAuth; for SMS-only
@@ -561,8 +567,10 @@ class AppleSession:
     async def submit_2fa_code(self, pending_session: dict[str, Any], code: str, password: str) -> dict[str, Any]:
         # Fresh private v3 OTP from THIS PC's exact same adi.pb & device_id
         fresh_ani, src = await self._fresh_private_anisette()
-        adsid = pending_session["adsid"]
-        idms_token = pending_session["idms_token"]
+        adsid = pending_session.get("adsid")
+        idms_token = pending_session.get("idms_token")
+        if not adsid or not idms_token:
+            raise AppleAuthError("2FA session is missing Apple identity tokens; please sign in again.")
         auth_header = base64.b64encode(f"{adsid}:{idms_token}".encode()).decode()
 
         headers = {
@@ -992,13 +1000,17 @@ def _decrypt_gcm_or_cbc(sk: bytes, blob: bytes) -> bytes:
 
 
 def dump_session_json(session_data: dict[str, Any]) -> str:
-    return json.dumps(session_data)
+    """Serialize and protect Apple session tokens with Windows DPAPI before storing in SQLite."""
+    return protect_secret(json.dumps(session_data))
 
 
 def load_session_json(raw: str | None) -> dict[str, Any]:
+    """Load Apple session dict (transparently decrypts DPAPI blobs and legacy plaintext JSON)."""
     if not raw:
         return {}
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
+        plain = unprotect_secret(raw)
+        parsed = json.loads(plain)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
         return {}
