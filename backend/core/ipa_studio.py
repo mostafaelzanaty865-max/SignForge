@@ -1,0 +1,417 @@
+from __future__ import annotations
+
+import base64
+import plistlib
+import shutil
+import struct
+import zipfile
+import zlib
+from pathlib import Path
+from typing import Any
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+_MACHO_CPU_TYPES = {
+    0x0100000C: "arm64",
+    0x0000000C: "armv7",
+    0x01000007: "x86_64",
+    0x00000007: "i386",
+}
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _unfilter_scanlines(raw: bytes, width: int, height: int, bpp: int) -> bytearray:
+    stride = width * bpp
+    expected = height * (1 + stride)
+    if len(raw) < expected:
+        raise ValueError("Truncated PNG scanline data")
+    out = bytearray(height * stride)
+    prev = bytearray(stride)
+    pos = 0
+    for y in range(height):
+        flt = raw[pos]
+        pos += 1
+        row = bytearray(raw[pos : pos + stride])
+        pos += stride
+        if flt == 1:  # Sub
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif flt == 2:  # Up
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif flt == 3:  # Average
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif flt == 4:  # Paeth
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + _paeth(left, up, up_left)) & 0xFF
+        out[y * stride : (y + 1) * stride] = row
+        prev = row
+    return out
+
+
+def _make_png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(data))
+        + chunk_type
+        + data
+        + struct.pack(">I", zlib.crc32(chunk_type + data) & 0xFFFFFFFF)
+    )
+
+
+def uncrush_ios_png(png_bytes: bytes) -> bytes:
+    """Convert Apple CgBI-optimized iOS PNG icons into standard browser-renderable PNGs."""
+    if not png_bytes.startswith(PNG_SIGNATURE):
+        return png_bytes
+
+    pos = 8
+    is_cgbi = False
+    ihdr_data: bytes | None = None
+    idat_parts: list[bytes] = []
+    other_chunks: list[tuple[bytes, bytes]] = []
+
+    while pos + 8 <= len(png_bytes):
+        length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+        ctype = png_bytes[pos + 4 : pos + 8]
+        cdata = png_bytes[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+
+        if ctype == b"CgBI":
+            is_cgbi = True
+        elif ctype == b"IHDR":
+            ihdr_data = cdata
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+        else:
+            other_chunks.append((ctype, cdata))
+
+    if not is_cgbi or ihdr_data is None:
+        return png_bytes
+
+    width, height, bit_depth, color_type = struct.unpack(">IIBB", ihdr_data[:10])
+    if bit_depth != 8 or color_type not in (2, 6):
+        return png_bytes
+
+    bpp = 4 if color_type == 6 else 3
+    try:
+        raw_scanlines = zlib.decompress(b"".join(idat_parts), -15)
+        pixels = _unfilter_scanlines(raw_scanlines, width, height, bpp)
+    except Exception:
+        return png_bytes
+
+    stride = width * bpp
+    rebuilt = bytearray()
+    for y in range(height):
+        rebuilt.append(0)  # Filter None
+        row_start = y * stride
+        for x in range(width):
+            idx = row_start + x * bpp
+            b = pixels[idx]
+            g = pixels[idx + 1]
+            r = pixels[idx + 2]
+            if bpp == 4:
+                a = pixels[idx + 3]
+                if 0 < a < 255:
+                    r = min(255, (r * 255) // a)
+                    g = min(255, (g * 255) // a)
+                    b = min(255, (b * 255) // a)
+                rebuilt.extend((r, g, b, a))
+            else:
+                rebuilt.extend((r, g, b))
+
+    compressed = zlib.compress(bytes(rebuilt), level=6)
+    result = bytearray(PNG_SIGNATURE)
+    result.extend(_make_png_chunk(b"IHDR", ihdr_data))
+    result.extend(_make_png_chunk(b"IDAT", compressed))
+    result.extend(_make_png_chunk(b"IEND", b""))
+    return bytes(result)
+
+
+def parse_macho_architectures(header_bytes: bytes) -> list[str]:
+    if len(header_bytes) < 16:
+        return []
+    magic = struct.unpack_from(">I", header_bytes, 0)[0]
+    archs: list[str] = []
+
+    if magic == 0xCAFEBABE:  # Universal FAT (big-endian)
+        nfat = struct.unpack_from(">I", header_bytes, 4)[0]
+        for i in range(min(nfat, 8)):
+            off = 8 + i * 20
+            if off + 8 <= len(header_bytes):
+                cputype = struct.unpack_from(">I", header_bytes, off)[0]
+                archs.append(_MACHO_CPU_TYPES.get(cputype, hex(cputype)))
+    elif magic == 0xBEBAFECA:  # Universal FAT (little-endian)
+        nfat = struct.unpack_from("<I", header_bytes, 4)[0]
+        for i in range(min(nfat, 8)):
+            off = 8 + i * 20
+            if off + 8 <= len(header_bytes):
+                cputype = struct.unpack_from("<I", header_bytes, off)[0]
+                archs.append(_MACHO_CPU_TYPES.get(cputype, hex(cputype)))
+    elif magic in (0xCFFAEDFE, 0xCEFAEDFE):  # Little-endian Mach-O 64/32
+        cputype = struct.unpack_from("<I", header_bytes, 4)[0]
+        archs.append(_MACHO_CPU_TYPES.get(cputype, hex(cputype)))
+    elif magic in (0xFEEDFACF, 0xFEEDFACE):  # Big-endian Mach-O 64/32
+        cputype = struct.unpack_from(">I", header_bytes, 4)[0]
+        archs.append(_MACHO_CPU_TYPES.get(cputype, hex(cputype)))
+
+    return list(dict.fromkeys(archs))
+
+
+def inspect_ipa(ipa_path: str | Path) -> dict[str, Any]:
+    path = Path(ipa_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"IPA file not found: {path}")
+
+    with zipfile.ZipFile(path, "r") as zf:
+        names = zf.namelist()
+        app_dirs = sorted(
+            {
+                "/".join(n.split("/")[:2]) + "/"
+                for n in names
+                if n.startswith("Payload/") and len(n.split("/")) >= 2 and n.split("/")[1].endswith(".app")
+            }
+        )
+        if not app_dirs:
+            raise ValueError("Invalid IPA archive: no Payload/*.app bundle found")
+
+        app_prefix = app_dirs[0]
+        info_plist_member = app_prefix + "Info.plist"
+        if info_plist_member not in names:
+            raise ValueError(f"Missing Info.plist inside {app_prefix}")
+
+        plist = plistlib.loads(zf.read(info_plist_member))
+        executable_name = plist.get("CFBundleExecutable", "")
+        archs: list[str] = []
+        if executable_name and (app_prefix + executable_name) in names:
+            with zf.open(app_prefix + executable_name) as exe_fp:
+                archs = parse_macho_architectures(exe_fp.read(512))
+
+        frameworks = sorted(
+            {
+                n[len(app_prefix + "Frameworks/") :].split("/")[0]
+                for n in names
+                if n.startswith(app_prefix + "Frameworks/") and n != app_prefix + "Frameworks/"
+            }
+        )
+        plugins = sorted(
+            {
+                n[len(app_prefix + "PlugIns/") :].split("/")[0]
+                for n in names
+                if n.startswith(app_prefix + "PlugIns/") and n != app_prefix + "PlugIns/"
+            }
+        )
+        has_watch = any(n.startswith(app_prefix + "Watch/") for n in names)
+
+        # Find highest resolution app icon PNG in root of .app (checking Info.plist CFBundleIcons too)
+        icon_b64: str | None = None
+        plist_icon_prefixes: list[str] = []
+        for icons_key in ("CFBundleIcons", "CFBundleIcons~ipad"):
+            primary = (plist.get(icons_key) or {}).get("CFBundlePrimaryIcon") or {}
+            plist_icon_prefixes.extend(str(x) for x in (primary.get("CFBundleIconFiles") or []))
+            icon_name = primary.get("CFBundleIconName")
+            if icon_name:
+                plist_icon_prefixes.append(str(icon_name))
+
+        icon_candidates = [
+            n
+            for n in names
+            if n.startswith(app_prefix)
+            and "/" not in n[len(app_prefix) :]
+            and n.lower().endswith(".png")
+            and (
+                "icon" in n.lower()
+                or "appicon" in n.lower()
+                or any(n[len(app_prefix) :].startswith(pref) for pref in plist_icon_prefixes if pref)
+            )
+        ]
+        # Prefer @3x, then larger file size
+        icon_candidates.sort(
+            key=lambda n: (
+                1 if "@3x" in n else (0.5 if "@2x" in n else 0),
+                zf.getinfo(n).file_size,
+            ),
+            reverse=True,
+        )
+        if icon_candidates:
+            raw_icon = zf.read(icon_candidates[0])
+            clean_png = uncrush_ios_png(raw_icon)
+            icon_b64 = "data:image/png;base64," + base64.b64encode(clean_png).decode("ascii")
+
+        display_name = (
+            plist.get("CFBundleDisplayName")
+            or plist.get("CFBundleName")
+            or Path(app_prefix.rstrip("/")).stem
+        )
+
+        # Calculate estimated App ID slots required (main app + each .appex plugin)
+        appex_plugins = [p for p in plugins if p.endswith(".appex")]
+
+        return {
+            "file_path": str(path.resolve()),
+            "file_name": path.name,
+            "file_size_bytes": path.stat().st_size,
+            "app_bundle_name": Path(app_prefix.rstrip("/")).name,
+            "display_name": str(display_name),
+            "bundle_id": str(plist.get("CFBundleIdentifier", "")),
+            "version": str(plist.get("CFBundleShortVersionString", "1.0")),
+            "build_number": str(plist.get("CFBundleVersion", "1")),
+            "minimum_os_version": str(plist.get("MinimumOSVersion", "14.0")),
+            "executable": str(executable_name),
+            "architectures": archs,
+            "device_family": list(plist.get("UIDeviceFamily") or []),
+            "file_sharing_enabled": bool(plist.get("UIFileSharingEnabled", False)),
+            "supported_devices": list(plist.get("UISupportedDevices") or []),
+            "frameworks": frameworks,
+            "plugins": plugins,
+            "app_extensions_count": len(appex_plugins),
+            "estimated_app_ids_needed": 1 + len(appex_plugins),
+            "has_watch_app": has_watch,
+            "icon_b64": icon_b64,
+        }
+
+
+def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> list[str]:
+    """Apply user-selected Info.plist & bundle patches inside an unpacked Payload/*.app folder."""
+    if not options:
+        return []
+    app_path = Path(app_dir)
+    info_path = app_path / "Info.plist"
+    if not info_path.is_file():
+        raise FileNotFoundError(f"Info.plist not found in {app_path}")
+
+    applied: list[str] = []
+    plist = plistlib.loads(info_path.read_bytes())
+
+    new_name = (options.get("display_name") or "").strip()
+    if new_name:
+        plist["CFBundleDisplayName"] = new_name
+        plist["CFBundleName"] = new_name
+        applied.append(f"Set display name -> {new_name}")
+
+    new_bundle_id = (options.get("bundle_id") or "").strip()
+    old_bundle_id = str(plist.get("CFBundleIdentifier") or "")
+    if new_bundle_id:
+        plist["CFBundleIdentifier"] = new_bundle_id
+        applied.append(f"Set CFBundleIdentifier -> {new_bundle_id}")
+        # Keep nested .appex plugin bundle IDs prefixed with the new parent bundle ID if not stripped
+        if not options.get("strip_plugins"):
+            plugins_dir = app_path / "PlugIns"
+            if plugins_dir.is_dir():
+                for ext_plist_path in plugins_dir.glob("*.appex/Info.plist"):
+                    try:
+                        ext_plist = plistlib.loads(ext_plist_path.read_bytes())
+                        ext_bid = str(ext_plist.get("CFBundleIdentifier") or "")
+                        if old_bundle_id and ext_bid.startswith(old_bundle_id + "."):
+                            suffix = ext_bid[len(old_bundle_id) :]
+                            ext_plist["CFBundleIdentifier"] = new_bundle_id + suffix
+                            ext_plist_path.write_bytes(plistlib.dumps(ext_plist, fmt=plistlib.FMT_XML))
+                    except Exception:
+                        continue
+
+    new_version = (options.get("version") or "").strip()
+    if new_version:
+        plist["CFBundleShortVersionString"] = new_version
+        applied.append(f"Set version -> {new_version}")
+
+    new_min_os = (options.get("minimum_os_version") or "").strip()
+    if new_min_os:
+        plist["MinimumOSVersion"] = new_min_os
+        applied.append(f"Set MinimumOSVersion -> {new_min_os}")
+
+    if options.get("enable_file_sharing"):
+        plist["UIFileSharingEnabled"] = True
+        plist["UISupportsDocumentBrowser"] = True
+        plist["LSSupportsOpeningDocumentsInPlace"] = True
+        applied.append("Enabled iTunes/Files document sharing")
+
+    if options.get("remove_supported_devices"):
+        if "UISupportedDevices" in plist:
+            plist.pop("UISupportedDevices", None)
+            applied.append("Removed UISupportedDevices hardware restriction")
+
+    if options.get("strip_plugins"):
+        plugins_dir = app_path / "PlugIns"
+        if plugins_dir.exists():
+            shutil.rmtree(plugins_dir)
+            applied.append("Stripped PlugIns/ app extensions (saves weekly App IDs)")
+
+    if options.get("strip_watch"):
+        watch_dir = app_path / "Watch"
+        if watch_dir.exists():
+            shutil.rmtree(watch_dir)
+            applied.append("Stripped Watch/ companion bundle")
+
+    inject_paths = options.get("inject_dylibs") or []
+    if inject_paths:
+        fw_dir = app_path / "Frameworks"
+        fw_dir.mkdir(exist_ok=True)
+        for src_str in inject_paths:
+            src = Path(src_str)
+            if not src.exists():
+                continue
+            dst = fw_dir / src.name
+            if src.is_dir():
+                if dst.exists():
+                    shutil.rmtree(dst)
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
+            applied.append(f"Embedded tweak payload -> Frameworks/{src.name}")
+
+    info_path.write_bytes(plistlib.dumps(plist, fmt=plistlib.FMT_XML))
+    return applied
+
+
+def detect_special_app_in_ipa(ipa_path: str | Path) -> str | None:
+    """Detect SideStore, LiveContainer, or combined LiveContainer+SideStore bundles."""
+    try:
+        with zipfile.ZipFile(ipa_path, "r") as zf:
+            names = zf.namelist()
+            app_dirs = sorted(
+                {
+                    "/".join(n.split("/")[:2]) + "/"
+                    for n in names
+                    if n.startswith("Payload/") and len(n.split("/")) >= 2 and n.split("/")[1].endswith(".app")
+                }
+            )
+            if not app_dirs:
+                return None
+            app_prefix = app_dirs[0]
+            info_member = app_prefix + "Info.plist"
+            if info_member not in names:
+                return None
+            plist = plistlib.loads(zf.read(info_member))
+            bid = str(plist.get("CFBundleIdentifier") or "")
+            if bid == "com.SideStore.SideStore":
+                return "sidestore"
+            # Check for embedded SideStoreApp.framework (combined LiveContainer+SideStore)
+            for member in names:
+                if member.startswith(app_prefix + "Frameworks/") and member.endswith(".framework/Info.plist"):
+                    try:
+                        fw_pl = plistlib.loads(zf.read(member))
+                        if str(fw_pl.get("CFBundleIdentifier") or "") == "com.SideStore.SideStore":
+                            return "sidestore_lc"
+                    except Exception:
+                        continue
+            if bid == "com.kdt.livecontainer":
+                return "livecontainer"
+    except Exception:
+        return None
+    return None

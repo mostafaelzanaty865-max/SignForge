@@ -1,0 +1,36 @@
+# Python / uv / PyInstaller
+backend/.venv/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/*.pyc
+backend/.pytest_cache/
+backend/build/
+backend/dist/
+
+# Frontend / Node / Vite
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Compiled binaries & packaged releases (distributed via GitHub Releases)
+bin/
+release/
+
+# Local OS / editor / temporary files
+.DS_Store
+Thumbs.db
+*.log
+*.ipa
+*.p12
+*.mobileprovision
+*.mobiledevicepairing
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*

@@ -1,0 +1,338 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import plistlib
+import ssl
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import certifi
+import httpx
+import websockets
+
+from .config import (
+    ANISETTE_REGISTRY_URL,
+    APP_DATA_DIR,
+    APPLE_ROOTS_PEM,
+    DEFAULT_ANISETTE_SERVERS,
+    ensure_app_dirs,
+)
+
+# Verified Apple-ADI Anisette v3 servers supporting mutually-compatible private /v3/provisioning_session + /v3/get_headers
+V3_PROVISION_SERVERS = list(DEFAULT_ANISETTE_SERVERS)
+
+ANISETTE_V3_STATE_PATH = APP_DATA_DIR / "anisette_v3.json"
+_PROVISION_LOCK = asyncio.Lock()
+
+
+def _apple_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    if APPLE_ROOTS_PEM.is_file():
+        ctx.load_verify_locations(cafile=str(APPLE_ROOTS_PEM))
+    return ctx
+
+
+def _utc_client_time() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalize_client_info(raw_ci: str | None) -> str:
+    default_ci = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+    if not raw_ci:
+        return default_ci
+    if "Xcode" in raw_ci and "(" in raw_ci:
+        return raw_ci.split("(", 1)[0] + "(com.apple.akd/1.0)>"
+    return raw_ci
+
+
+def load_private_v3_state() -> dict[str, Any] | None:
+    if not ANISETTE_V3_STATE_PATH.is_file():
+        return None
+    try:
+        data = json.loads(ANISETTE_V3_STATE_PATH.read_text(encoding="utf-8"))
+        if data.get("adi_pb") and data.get("identifier") and data.get("device_id"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _save_private_v3_state(state: dict[str, Any]) -> None:
+    ensure_app_dirs()
+    ANISETTE_V3_STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def get_private_identity_status() -> dict[str, Any]:
+    state = load_private_v3_state()
+    if not state:
+        return {
+            "provisioned": False,
+            "mode": "private_v3",
+            "device_id": None,
+            "server_url": V3_PROVISION_SERVERS[0],
+            "provisioned_at": None,
+        }
+    return {
+        "provisioned": True,
+        "mode": "private_v3",
+        "device_id": state.get("device_id"),
+        "server_url": state.get("server_url"),
+        "client_info": state.get("client_info"),
+        "provisioned_at": state.get("provisioned_at"),
+    }
+
+
+async def provision_private_v3_identity(
+    server_urls: list[str] | None = None,
+    force_reprovision: bool = False,
+) -> dict[str, Any]:
+    """
+    Provision a 100% private, exclusive per-PC Apple ADI identity via Anisette v3.
+    Never shares an adi.pb machine ID with other users on the internet.
+    """
+    async with _PROVISION_LOCK:
+        if not force_reprovision:
+            existing = load_private_v3_state()
+            if existing:
+                return existing
+
+        candidates = list(
+            dict.fromkeys(
+                [u.rstrip("/") for u in V3_PROVISION_SERVERS + (server_urls or []) if u and u.startswith("http")]
+            )
+        )
+        last_error: Exception | None = None
+
+        for base_url in candidates:
+            ws_url = base_url.replace("https://", "wss://").replace("http://", "ws://") + "/v3/provisioning_session"
+            try:
+                async with httpx.AsyncClient(timeout=15.0, verify=_apple_ssl_context()) as client:
+                    ci_resp = await client.get(f"{base_url}/v3/client_info", headers={"User-Agent": "SignForge/1.0"})
+                    ci_resp.raise_for_status()
+                    ci_data = ci_resp.json()
+                    client_info = _normalize_client_info(ci_data.get("client_info"))
+                    user_agent = ci_data.get("user_agent", "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0")
+
+                    identifier_b64 = base64.b64encode(os.urandom(16)).decode("ascii")
+                    device_id = str(uuid.uuid4()).upper()
+                    local_user_id = str(uuid.uuid4()).upper()
+                    local_user_lu = base64.b64encode(local_user_id.encode("utf-8")).decode("ascii")
+
+                    def _apple_prov_headers() -> dict[str, str]:
+                        return {
+                            "User-Agent": user_agent,
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Connection": "keep-alive",
+                            "X-Mme-Device-Id": device_id,
+                            "X-MMe-Client-Info": client_info,
+                            "X-Apple-I-MD-LU": local_user_lu,
+                            "X-Apple-Client-App-Name": "Setup",
+                            "X-Apple-I-Client-Time": _utc_client_time(),
+                        }
+
+                    bag_resp = await client.get(
+                        "https://gsa.apple.com/grandslam/GsService2/lookup",
+                        headers=_apple_prov_headers(),
+                    )
+                    bag_resp.raise_for_status()
+                    urls = plistlib.loads(bag_resp.content)["urls"]
+
+                    start_xml = plistlib.dumps({"Header": {}, "Request": {}}).decode("utf-8")
+                    start_resp = await client.post(
+                        urls["midStartProvisioning"],
+                        content=start_xml,
+                        headers=_apple_prov_headers(),
+                    )
+                    start_resp.raise_for_status()
+                    spim = plistlib.loads(start_resp.content)["Response"]["spim"]
+
+                    async with websockets.connect(ws_url, open_timeout=10, close_timeout=5) as ws:
+                        msg1 = json.loads(await ws.recv())
+                        if msg1.get("result") != "GiveIdentifier":
+                            raise RuntimeError(f"Unexpected v3 handshake step 1: {msg1}")
+                        await ws.send(json.dumps({"identifier": identifier_b64}))
+
+                        msg2 = json.loads(await ws.recv())
+                        if msg2.get("result") != "GiveStartProvisioningData":
+                            raise RuntimeError(f"Unexpected v3 handshake step 2: {msg2}")
+                        await ws.send(json.dumps({"spim": spim}))
+
+                        msg3 = json.loads(await ws.recv())
+                        if msg3.get("result") != "GiveEndProvisioningData":
+                            raise RuntimeError(f"Unexpected v3 handshake step 3: {msg3}")
+                        cpim = msg3["cpim"]
+
+                        end_xml = plistlib.dumps({"Header": {}, "Request": {"cpim": cpim}}).decode("utf-8")
+                        end_resp = await client.post(
+                            urls["midFinishProvisioning"],
+                            content=end_xml,
+                            headers=_apple_prov_headers(),
+                        )
+                        end_resp.raise_for_status()
+                        end_body = plistlib.loads(end_resp.content)["Response"]
+                        if "ptm" not in end_body or "tk" not in end_body:
+                            raise RuntimeError(f"Apple midFinishProvisioning rejected: {end_body.get('Status')}")
+
+                        await ws.send(json.dumps({"ptm": end_body["ptm"], "tk": end_body["tk"]}))
+                        msg4 = json.loads(await ws.recv())
+                        if msg4.get("result") != "ProvisioningSuccess" or not msg4.get("adi_pb"):
+                            raise RuntimeError(f"v3 provisioning failed: {msg4}")
+
+                        state = {
+                            "mode": "private_v3",
+                            "server_url": base_url,
+                            "identifier": identifier_b64,
+                            "device_id": device_id,
+                            "local_user_id": local_user_id,
+                            "local_user_lu": local_user_lu,
+                            "adi_pb": msg4["adi_pb"],
+                            "rinfo": str(end_body.get("X-Apple-I-MD-RINFO", "17106176")),
+                            "client_info": client_info,
+                            "user_agent": user_agent,
+                            "provisioned_at": _utc_client_time(),
+                        }
+                        _save_private_v3_state(state)
+                        return state
+            except Exception as exc:
+                last_error = exc
+                continue
+
+        raise RuntimeError(f"Private Anisette v3 provisioning failed across all endpoints: {last_error}")
+
+
+async def fetch_anisette_headers(
+    server_urls: list[str] | None = None,
+    timeout: float = 12.0,
+) -> tuple[dict[str, str], str]:
+    """
+    Generate fresh Anisette headers for THIS PC's private, persistent Anisette v3 identity.
+    Never falls back to shared public v1 identities (which risk Apple account lockouts).
+    """
+    state = await provision_private_v3_identity(server_urls)
+    base_url = state["server_url"].rstrip("/")
+    # Prioritize THIS identity's provisioning server and mutually-compatible Apple-ADI v3 mirrors
+    fallback_urls = list(
+        dict.fromkeys(
+            [base_url]
+            + [u.rstrip("/") for u in V3_PROVISION_SERVERS if u]
+            + [u.rstrip("/") for u in (server_urls or []) if u and u.startswith("http")]
+        )
+    )
+
+    last_error: Exception | None = None
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        for url in fallback_urls:
+            try:
+                resp = await client.post(
+                    f"{url}/v3/get_headers",
+                    json={"identifier": state["identifier"], "adi_pb": state["adi_pb"]},
+                    headers={"User-Agent": "SignForge/1.0"},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                if data.get("result") != "Headers" or not data.get("X-Apple-I-MD") or not data.get("X-Apple-I-MD-M"):
+                    raise ValueError(f"v3 get_headers rejected at {url}: {data}")
+
+                headers = {
+                    "X-Apple-I-Client-Time": _utc_client_time(),
+                    "X-Apple-I-TimeZone": "UTC",
+                    "loc": "en_US",
+                    "X-Apple-Locale": "en_US",
+                    "X-Apple-I-MD": data["X-Apple-I-MD"],
+                    "X-Apple-I-MD-M": data["X-Apple-I-MD-M"],
+                    "X-Apple-I-MD-RINFO": str(data.get("X-Apple-I-MD-RINFO") or state.get("rinfo") or "17106176"),
+                    "X-Apple-I-MD-LU": state["local_user_lu"],
+                    "X-Mme-Device-Id": state["device_id"],
+                    "X-Apple-I-SRL-NO": "0",
+                    "X-MMe-Client-Info": _normalize_client_info(state.get("client_info")),
+                }
+                return headers, f"{url} (Private v3)"
+            except Exception as exc:
+                last_error = exc
+                continue
+
+    raise RuntimeError(f"Private Anisette v3 /v3/get_headers failed: {last_error}")
+
+
+async def discover_anisette_servers(
+    extra_urls: list[str] | None = None,
+    limit: int = 8,
+) -> list[str]:
+    """List Anisette v3 servers from official SideStore registry, prioritizing verified v3 endpoints."""
+    urls: list[str] = []
+    for preferred in V3_PROVISION_SERVERS:
+        clean = preferred.rstrip("/")
+        if clean not in urls:
+            urls.append(clean)
+
+    for u in extra_urls or []:
+        clean = u.rstrip("/")
+        if clean and clean not in urls:
+            urls.append(clean)
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+            resp = await client.get(ANISETTE_REGISTRY_URL, headers={"User-Agent": "SignForge/1.0"})
+            if resp.status_code == 200:
+                raw_servers = list(resp.json().get("servers") or [])
+                raw_servers.sort(key=lambda s: int(s.get("kind", 0)), reverse=True)
+                for srv in raw_servers:
+                    addr = str(srv.get("address") or "").rstrip("/")
+                    if addr.startswith("https://") and addr not in urls:
+                        urls.append(addr)
+    except Exception:
+        pass
+
+    return urls[:limit]
+
+
+async def probe_anisette_servers(
+    server_urls: list[str] | None = None,
+    timeout: float = 10.0,
+) -> list[dict[str, Any]]:
+    """Measure true Apple-ADI Anisette v3 (/v3/client_info) availability and latency."""
+    urls = list(
+        dict.fromkeys(
+            [u.rstrip("/") for u in V3_PROVISION_SERVERS + (server_urls or []) if u and u.startswith("http")]
+        )
+    )
+
+    async def _probe_one(url: str) -> dict[str, Any]:
+        started = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                resp = await client.get(f"{url}/v3/client_info", headers={"User-Agent": "SignForge/1.0"})
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    if payload.get("client_info"):
+                        return {
+                            "url": url,
+                            "status": "online",
+                            "latency_ms": elapsed_ms,
+                            "detail": "Anisette v3 private provisioning ready",
+                        }
+                return {
+                    "url": url,
+                    "status": "offline",
+                    "latency_ms": elapsed_ms,
+                    "detail": f"v3 unavailable (HTTP {resp.status_code})",
+                }
+        except Exception as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            return {
+                "url": url,
+                "status": "offline",
+                "latency_ms": elapsed_ms,
+                "detail": str(exc)[:100],
+            }
+
+    results = await asyncio.gather(*(_probe_one(u) for u in urls))
+    results.sort(key=lambda r: (0 if r["status"] == "online" else 1, r["latency_ms"]))
+    return results

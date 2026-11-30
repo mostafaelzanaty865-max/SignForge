@@ -1,0 +1,643 @@
+from __future__ import annotations
+
+import asyncio
+import shutil
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
+
+from core.anisette import (
+    get_private_identity_status,
+    probe_anisette_servers,
+    provision_private_v3_identity,
+)
+from core.apple_gsa import (
+    AppleAuthError,
+    AppleSession,
+    AppleSessionExpiredError,
+    AppleTwoFactorInvalidCodeError,
+    AppleTwoFactorRequired,
+    dump_session_json,
+)
+from core.auto_refresh import shield_daemon
+from core.cert_manager import parse_mobileprovision, parse_p12, verify_p12_matches_profile
+from core.config import CERTS_DIR, IPA_VAULT_DIR, PROFILES_DIR, TEMP_DIR, ensure_app_dirs, find_signer_binary
+from core.db import db
+from core.device_manager import (
+    enable_wifi_sync,
+    export_pairing_file,
+    get_installed_apps_and_profiles,
+    list_devices,
+    uninstall_app,
+)
+from core.doctor import run_diagnostics
+from core.ipa_studio import inspect_ipa
+from core.live_container import download_ecosystem_ipa, generate_device_pairing, get_zeropc_status
+from core.pipeline import ensure_fresh_apple_session, event_bus, pipeline
+from core.vault import protect_secret, unprotect_secret
+
+router = APIRouter()
+
+# In-memory transient 2FA challenge sessions keyed by challenge_id (10-minute TTL)
+_PENDING_2FA: dict[str, dict[str, Any]] = {}
+_PENDING_2FA_TTL_SECONDS = 600.0
+
+
+def _prune_pending_2fa() -> None:
+    now = time.monotonic()
+    expired = [k for k, v in _PENDING_2FA.items() if now - float(v.get("created_at", 0.0)) > _PENDING_2FA_TTL_SECONDS]
+    for k in expired:
+        _PENDING_2FA.pop(k, None)
+
+
+def _prune_old_temp_uploads(max_age_seconds: float = 86400.0) -> None:
+    now = time.time()
+    try:
+        for p in TEMP_DIR.glob("upload_*.ipa"):
+            if p.is_file() and (now - p.stat().st_mtime) > max_age_seconds:
+                p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+class InspectPathRequest(BaseModel):
+    ipa_path: str
+
+
+class SideloadRequest(BaseModel):
+    ipa_path: str
+    device_udid: str
+    device_name: str | None = None
+    signing_mode: str = "apple_id"  # 'apple_id' or 'certificate'
+    account_id: str | None = None
+    cert_id: str | None = None
+    auto_refresh: bool = True
+    patch_options: dict[str, Any] = {}
+
+
+class AccountLoginRequest(BaseModel):
+    email: str
+    password: str
+    save_password_for_auto_refresh: bool = True
+
+
+class Account2FARequest(BaseModel):
+    challenge_id: str
+    code: str
+    mode: str | None = None  # 'trusted_device' or 'sms'
+    phone_id: int | None = None
+
+
+class Account2FAResendRequest(BaseModel):
+    challenge_id: str
+    phone_id: int | None = None
+
+
+class UninstallRequest(BaseModel):
+    bundle_id: str
+
+
+class WifiSyncRequest(BaseModel):
+    enabled: bool = True
+
+
+class ShieldAppPatchRequest(BaseModel):
+    auto_refresh: bool | None = None
+    refresh_threshold_hours: int | None = None
+
+
+class DownloadEcosystemRequest(BaseModel):
+    url: str
+    filename: str
+
+
+# --- Health ---
+@router.get("/api/health")
+async def health() -> dict[str, Any]:
+    kind, path = find_signer_binary()
+    return {
+        "status": "ok",
+        "app": "SignForge",
+        "version": "1.0.0",
+        "signer": kind,
+        "signer_ready": bool(path),
+        "shield_daemon_running": shield_daemon.is_running,
+    }
+
+
+# --- Devices ---
+@router.get("/api/devices")
+async def api_list_devices() -> dict[str, Any]:
+    devices = await list_devices()
+    return {"devices": devices}
+
+
+@router.get("/api/devices/{udid}/apps")
+async def api_device_apps(udid: str) -> dict[str, Any]:
+    try:
+        return await get_installed_apps_and_profiles(udid)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/devices/{udid}/uninstall")
+async def api_device_uninstall(udid: str, body: UninstallRequest) -> dict[str, Any]:
+    try:
+        await uninstall_app(udid, body.bundle_id)
+        return {"ok": True, "bundle_id": body.bundle_id}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/devices/{udid}/wifi-sync")
+async def api_device_wifi_sync(udid: str, body: WifiSyncRequest) -> dict[str, Any]:
+    try:
+        state = await enable_wifi_sync(udid, body.enabled)
+        return {"ok": True, "wifi_sync_enabled": state}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/devices/{udid}/pairing-file")
+async def api_export_pairing(udid: str) -> dict[str, Any]:
+    try:
+        return await export_pairing_file(udid)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- IPA Inspector ---
+@router.post("/api/ipa/inspect-path")
+async def api_inspect_ipa_path(body: InspectPathRequest) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(inspect_ipa, body.ipa_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/ipa/inspect-upload")
+async def api_inspect_ipa_upload(file: UploadFile = File(...)) -> dict[str, Any]:
+    ensure_app_dirs()
+    _prune_old_temp_uploads()
+    if not (file.filename or "").lower().endswith(".ipa"):
+        raise HTTPException(status_code=400, detail="Only .ipa files are supported")
+    safe_name = f"upload_{uuid.uuid4().hex[:8]}_{Path(file.filename).name}"
+    dest = TEMP_DIR / safe_name
+    try:
+        with dest.open("wb") as fp:
+            shutil.copyfileobj(file.file, fp)
+        return await asyncio.to_thread(inspect_ipa, dest)
+    except Exception as exc:
+        if dest.exists():
+            dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- Jobs & Sideloading Pipeline ---
+@router.post("/api/jobs/sideload")
+async def api_start_sideload(body: SideloadRequest) -> dict[str, Any]:
+    if not Path(body.ipa_path).is_file():
+        raise HTTPException(status_code=404, detail=f"IPA file not found: {body.ipa_path}")
+    job = await pipeline.start_sideload_job(body.model_dump())
+    return {"job": job}
+
+
+@router.get("/api/jobs")
+async def api_list_jobs(limit: int = 25) -> dict[str, Any]:
+    return {"jobs": db.list_jobs(limit=limit)}
+
+
+@router.get("/api/jobs/{job_id}")
+async def api_get_job(job_id: str) -> dict[str, Any]:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"job": job}
+
+
+# --- Apple ID Accounts ---
+@router.get("/api/accounts")
+async def api_list_accounts() -> dict[str, Any]:
+    return {"accounts": db.list_accounts()}
+
+
+@router.post("/api/accounts/login")
+async def api_account_login(body: AccountLoginRequest) -> dict[str, Any]:
+    _prune_pending_2fa()
+    settings = db.get_settings()
+    servers = settings.get("anisette_servers") or []
+    preferred = settings.get("anisette_url")
+    if preferred and preferred not in servers:
+        servers = [preferred] + list(servers)
+
+    apple = AppleSession(email=body.email.strip(), anisette_servers=servers)
+    try:
+        session = await apple.login(body.password)
+    except AppleTwoFactorRequired as tfa:
+        challenge_id = str(uuid.uuid4())
+        _PENDING_2FA[challenge_id] = {
+            "pending": tfa.pending_session,
+            "encrypted_password": protect_secret(body.password),
+            "save_password": body.save_password_for_auto_refresh,
+            "servers": servers,
+            "created_at": time.monotonic(),
+        }
+        return {
+            "status": "2fa_required",
+            "challenge_id": challenge_id,
+            "auth_mode": tfa.pending_session.get("auth_mode", "trusted_device"),
+            "trusted_phones": tfa.pending_session.get("trusted_phones", []),
+            "phone_id": tfa.pending_session.get("phone_id"),
+            "message": str(tfa),
+        }
+    except (AppleAuthError, Exception) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    return await _finalize_apple_account(
+        apple=apple,
+        session=session,
+        encrypted_password=protect_secret(body.password) if body.save_password_for_auto_refresh else None,
+    )
+
+
+@router.post("/api/accounts/2fa/resend")
+async def api_account_2fa_resend(body: Account2FAResendRequest) -> dict[str, Any]:
+    _prune_pending_2fa()
+    entry = _PENDING_2FA.get(body.challenge_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="2FA challenge expired or not found")
+
+    pending = entry["pending"]
+    apple = AppleSession(email=pending["email"], anisette_servers=entry["servers"])
+    try:
+        if pending.get("auth_mode") == "sms" or body.phone_id is not None:
+            phone_id = int(body.phone_id or pending.get("phone_id") or 1)
+            await apple.request_sms_2fa(str(pending["adsid"]), str(pending["idms_token"]), phone_id=phone_id)
+        else:
+            await apple.request_2fa_push(str(pending["adsid"]), str(pending["idms_token"]))
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/accounts/2fa/sms-send")
+async def api_account_2fa_sms_send(body: Account2FAResendRequest) -> dict[str, Any]:
+    _prune_pending_2fa()
+    entry = _PENDING_2FA.get(body.challenge_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="2FA challenge expired or not found")
+
+    pending = entry["pending"]
+    apple = AppleSession(email=pending["email"], anisette_servers=entry["servers"])
+    try:
+        phones = pending.get("trusted_phones") or await apple.get_trusted_phone_numbers(
+            str(pending["adsid"]), str(pending["idms_token"])
+        )
+        phone_id = int(body.phone_id or (phones[0]["id"] if phones else 1))
+        await apple.request_sms_2fa(str(pending["adsid"]), str(pending["idms_token"]), phone_id=phone_id)
+        pending["auth_mode"] = "sms"
+        pending["trusted_phones"] = phones
+        pending["phone_id"] = phone_id
+        return {"ok": True, "auth_mode": "sms", "phone_id": phone_id, "trusted_phones": phones}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/accounts/2fa")
+async def api_account_2fa(body: Account2FARequest) -> dict[str, Any]:
+    _prune_pending_2fa()
+    entry = _PENDING_2FA.get(body.challenge_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="2FA challenge expired or not found")
+
+    pending = entry["pending"]
+    password = unprotect_secret(entry["encrypted_password"])
+    apple = AppleSession(email=pending["email"], anisette_servers=entry["servers"])
+    mode = body.mode or pending.get("auth_mode") or "trusted_device"
+    try:
+        if mode == "sms":
+            phone_id = int(body.phone_id or pending.get("phone_id") or 1)
+            session = await apple.submit_sms_2fa_code(pending, body.code, phone_id, password)
+        else:
+            session = await apple.submit_2fa_code(pending, body.code, password)
+        _PENDING_2FA.pop(body.challenge_id, None)
+    except AppleTwoFactorInvalidCodeError as exc:
+        # Wrong 6-digit code (-21669): keep challenge open so the user can fix the typo
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        _PENDING_2FA.pop(body.challenge_id, None)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    return await _finalize_apple_account(
+        apple=apple,
+        session=session,
+        encrypted_password=entry["encrypted_password"] if entry["save_password"] else None,
+    )
+
+
+@router.post("/api/accounts/{account_id}/sync")
+async def api_sync_account(account_id: str) -> dict[str, Any]:
+    acc = db.get_account(account_id)
+    if not acc:
+        raise HTTPException(status_code=404, detail="Account not found")
+    settings = db.get_settings()
+    try:
+        apple = await ensure_fresh_apple_session(acc, settings, force_reauth=False)
+        try:
+            teams = await apple.list_teams()
+        except AppleSessionExpiredError:
+            apple = await ensure_fresh_apple_session(acc, settings, force_reauth=True)
+            teams = await apple.list_teams()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    session_data = {
+        "email": apple.email,
+        "adsid": apple.adsid,
+        "token": apple.token,
+        "expiry": apple.expiry,
+    }
+    return await _finalize_apple_account(
+        apple=apple,
+        session=session_data,
+        encrypted_password=acc.get("encrypted_secret_blob"),
+        prefetched_teams=teams,
+    )
+
+
+async def _finalize_apple_account(
+    *,
+    apple: AppleSession,
+    session: dict[str, Any],
+    encrypted_password: str | None,
+    prefetched_teams: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    team_id = None
+    team_name = None
+    account_type = "free"
+    app_ids_used = 0
+    app_ids_max = 10
+    portal_warning: str | None = None
+    try:
+        teams = prefetched_teams if prefetched_teams is not None else await apple.list_teams()
+        if teams:
+            t0 = teams[0]
+            team_id = t0.get("teamId")
+            team_name = t0.get("name")
+            t_type = str(t0.get("type", "")).lower()
+            if "individual" in t_type or "company" in t_type or "enterprise" in t_type:
+                memberships = t0.get("memberships") or []
+                is_free = any("free" in str(m.get("name", "")).lower() for m in memberships)
+                account_type = "free" if is_free else "developer"
+                if account_type == "developer":
+                    app_ids_max = 999
+            if team_id:
+                app_id_info = await apple.list_app_ids(team_id)
+                app_ids_used = app_id_info["used"]
+                if account_type != "developer":
+                    app_ids_max = app_id_info.get("max_quantity", 10)
+    except Exception as exc:
+        portal_warning = str(exc)
+
+    account = db.upsert_account(
+        email=apple.email,
+        team_id=team_id,
+        team_name=team_name,
+        account_type=account_type,
+        encrypted_secret_blob=encrypted_password,
+        session_json=dump_session_json(session),
+        app_ids_used=app_ids_used,
+        app_ids_max=app_ids_max,
+    )
+    out: dict[str, Any] = {"status": "authenticated", "account": account}
+    if portal_warning:
+        out["warning"] = portal_warning
+    return out
+
+
+@router.delete("/api/accounts/{account_id}")
+async def api_delete_account(account_id: str) -> dict[str, Any]:
+    deleted = db.delete_account(account_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Account not found")
+    # Pause auto-refresh for apps tied to the removed account so the daemon won't error-loop
+    for app in db.list_tracked_apps():
+        if app.get("account_id") == account_id and app.get("auto_refresh"):
+            db.update_tracked_app_fields(
+                app["id"],
+                {"auto_refresh": False, "last_error": "Linked Apple ID was removed"},
+            )
+    return {"ok": True}
+
+
+# --- 1-Year / Custom Certificates (.p12 + .mobileprovision) ---
+@router.get("/api/certificates")
+async def api_list_certificates() -> dict[str, Any]:
+    return {"certificates": db.list_certificates()}
+
+
+@router.post("/api/certificates/import")
+async def api_import_certificate(
+    name: str = Form(...),
+    p12_password: str = Form(""),
+    p12_file: UploadFile = File(...),
+    profile_file: UploadFile = File(...),
+) -> dict[str, Any]:
+    ensure_app_dirs()
+    p12_bytes = await p12_file.read()
+    profile_bytes = await profile_file.read()
+
+    try:
+        p12_meta = parse_p12(p12_bytes, p12_password)
+        prof_meta = parse_mobileprovision(profile_bytes)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid certificate or provisioning profile: {exc}")
+
+    if not verify_p12_matches_profile(p12_meta, prof_meta):
+        raise HTTPException(
+            status_code=400,
+            detail="The selected .p12 certificate does not match any DeveloperCertificate inside the .mobileprovision profile.",
+        )
+
+    uid = uuid.uuid4().hex[:10]
+    p12_dest = CERTS_DIR / f"cert_{uid}.p12"
+    prof_dest = PROFILES_DIR / f"prof_{uid}.mobileprovision"
+    p12_dest.write_bytes(p12_bytes)
+    prof_dest.write_bytes(profile_bytes)
+
+    cert_record = db.insert_certificate(
+        {
+            "name": name.strip() or prof_meta["name"],
+            "team_id": prof_meta.get("team_id") or p12_meta.get("team_id"),
+            "common_name": p12_meta.get("common_name"),
+            "p12_path": str(p12_dest.resolve()),
+            "encrypted_p12_password": protect_secret(p12_password),
+            "profile_path": str(prof_dest.resolve()),
+            "bundle_id_pattern": prof_meta.get("bundle_id_pattern"),
+            "expires_at": prof_meta.get("expiration_date") or p12_meta.get("not_after"),
+            "is_free_7day": prof_meta.get("is_free_7day", False),
+            "udids": prof_meta.get("provisioned_devices", []),
+            "entitlements": prof_meta.get("entitlements", {}),
+        }
+    )
+    return {"certificate": cert_record, "p12": p12_meta, "profile": prof_meta}
+
+
+@router.delete("/api/certificates/{cert_id}")
+async def api_delete_certificate(cert_id: str) -> dict[str, Any]:
+    cert = db.get_certificate(cert_id)
+    if not cert:
+        raise HTTPException(status_code=404, detail="Certificate not found")
+    for p in (cert.get("p12_path"), cert.get("profile_path")):
+        if p:
+            Path(p).unlink(missing_ok=True)
+    db.delete_certificate(cert_id)
+    return {"ok": True}
+
+
+# --- 7-Day Renewal Shield ---
+@router.get("/api/shield/apps")
+async def api_shield_apps() -> dict[str, Any]:
+    return await shield_daemon.get_unified_shield_view()
+
+
+@router.post("/api/shield/refresh-all")
+async def api_shield_refresh_all() -> dict[str, Any]:
+    return await shield_daemon.scan_and_refresh_due(trigger_auto=True, manual=True)
+
+
+@router.post("/api/shield/refresh/{app_id}")
+async def api_shield_refresh_one(app_id: str) -> dict[str, Any]:
+    job = await shield_daemon.refresh_single_app(app_id)
+    if not job:
+        raise HTTPException(status_code=400, detail="App cannot be refreshed (not tracked by SignForge or cached IPA missing)")
+    return {"job": job}
+
+
+@router.patch("/api/shield/apps/{app_id}")
+async def api_shield_patch_app(app_id: str, body: ShieldAppPatchRequest) -> dict[str, Any]:
+    updated = db.update_tracked_app_fields(app_id, body.model_dump(exclude_none=True))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Tracked app not found")
+    return {"app": updated}
+
+
+@router.delete("/api/shield/apps/{app_id}")
+async def api_shield_delete_app(app_id: str) -> dict[str, Any]:
+    app = db.get_tracked_app(app_id)
+    if not app:
+        raise HTTPException(status_code=404, detail="Tracked app not found")
+    ok = db.delete_tracked_app(app_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Tracked app not found")
+
+    # Remove cached IPA from vault if no other tracked app references it
+    vault_path_str = app.get("ipa_vault_path")
+    if vault_path_str:
+        remaining = db.list_tracked_apps()
+        still_used = any(r.get("ipa_vault_path") == vault_path_str for r in remaining)
+        if not still_used:
+            try:
+                vp = Path(vault_path_str).resolve()
+                if vp.parent == IPA_VAULT_DIR.resolve() and vp.is_file():
+                    vp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return {"ok": True}
+
+
+@router.get("/api/shield/settings")
+async def api_get_settings() -> dict[str, Any]:
+    return {"settings": db.get_settings()}
+
+
+@router.patch("/api/shield/settings")
+async def api_patch_settings(patch: dict[str, Any]) -> dict[str, Any]:
+    return {"settings": db.update_settings(patch)}
+
+
+# --- Zero-PC Mode (SideStore + LiveContainer + Pairing Files) ---
+@router.get("/api/zeropc/status")
+async def api_zeropc_status() -> dict[str, Any]:
+    return await get_zeropc_status()
+
+
+@router.post("/api/zeropc/export-pairing/{udid}")
+async def api_zeropc_export_pairing(udid: str) -> dict[str, Any]:
+    try:
+        return await generate_device_pairing(udid)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/zeropc/download-ipa")
+async def api_zeropc_download_ipa(body: DownloadEcosystemRequest) -> dict[str, Any]:
+    try:
+        res = await download_ecosystem_ipa(body.url, body.filename)
+        meta = await asyncio.to_thread(inspect_ipa, res["file_path"])
+        return {"download": res, "ipa": meta}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- System Doctor & Anisette ---
+@router.get("/api/doctor/run")
+async def api_doctor_run() -> dict[str, Any]:
+    return await run_diagnostics()
+
+
+@router.get("/api/anisette/probe")
+async def api_anisette_probe() -> dict[str, Any]:
+    settings = db.get_settings()
+    servers = settings.get("anisette_servers") or []
+    return {"servers": await probe_anisette_servers(servers)}
+
+
+@router.get("/api/anisette/identity")
+async def api_anisette_identity() -> dict[str, Any]:
+    return get_private_identity_status()
+
+
+@router.post("/api/anisette/provision")
+async def api_anisette_provision(force: bool = False) -> dict[str, Any]:
+    try:
+        await provision_private_v3_identity(force_reprovision=force)
+        return get_private_identity_status()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- Live WebSocket Event Stream ---
+@router.websocket("/ws/events")
+async def ws_events(ws: WebSocket) -> None:
+    origin = ws.headers.get("origin")
+    if origin and not (
+        origin.startswith("http://127.0.0.1")
+        or origin.startswith("http://localhost")
+        or origin in ("http://tauri.localhost", "https://tauri.localhost", "tauri://localhost")
+    ):
+        await ws.close(code=1008)
+        return
+    await event_bus.connect(ws)
+    try:
+        await ws.send_json(
+            {
+                "type": "connected",
+                "data": {"shield_running": shield_daemon.is_running},
+            }
+        )
+        while True:
+            msg = await ws.receive_text()
+            if msg == "ping":
+                await ws.send_json({"type": "pong"})
+    except WebSocketDisconnect:
+        event_bus.disconnect(ws)
+    except Exception:
+        event_bus.disconnect(ws)

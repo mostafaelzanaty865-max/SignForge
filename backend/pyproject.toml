@@ -1,0 +1,31 @@
+[project]
+name = "signforge-backend"
+version = "1.0.0"
+description = "SignForge iOS sideloading, code-signing, and 7-day auto-renewal engine"
+authors = [{ name = "Mostafa Elzanaty" }]
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=13.0",
+    "python-multipart>=0.0.12",
+    "pymobiledevice3>=4.14.0",
+    "cryptography>=43.0.0",
+    "httpx>=0.27.2",
+    "srp>=1.0.21",
+    "aiofiles>=24.1.0",
+    "pytest>=8.3.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["core", "api"]
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+]

@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+from .config import IPA_VAULT_DIR, PAIRINGS_DIR, ensure_app_dirs
+from .device_manager import export_pairing_file
+
+_ALLOWED_DOWNLOAD_HOSTS = {
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+}
+
+RECOMMENDED_ECOSYSTEM = [
+    {
+        "id": "sidestore",
+        "name": "SideStore",
+        "repo": "SideStore/SideStore",
+        "summary_en": "On-device IPA installer & automatic 7-day refresher over local WireGuard loopback — no PC required after initial setup.",
+        "summary_ar": "مثبّت ومجدّد تطبيقات ذاتي على الآيفون عبر VPN محلي — ينهي الحاجة للكمبيوتر تماماً بعد أول مرة.",
+        "release_url": "https://github.com/SideStore/SideStore/releases/latest",
+        "default_ipa_name": "SideStore.ipa",
+        "default_ipa_url": "https://github.com/SideStore/SideStore/releases/latest/download/SideStore.ipa",
+    },
+    {
+        "id": "livecontainer",
+        "name": "LiveContainer + SideStore",
+        "repo": "LiveContainer/LiveContainer",
+        "summary_en": "Runs unlimited iOS apps inside a single sideloaded container slot with built-in SideStore — eliminates Apple's 3-app free cap.",
+        "summary_ar": "يشغّل عدداً غير محدود من التطبيقات داخل خانة تطبيق واحدة مع SideStore مدمج — يكسر قيد الـ 3 تطبيقات للحساب المجاني.",
+        "release_url": "https://github.com/LiveContainer/LiveContainer/releases/latest",
+        "default_ipa_name": "LiveContainer+SideStore.ipa",
+        "default_ipa_url": "https://github.com/LiveContainer/LiveContainer/releases/latest/download/LiveContainer+SideStore.ipa",
+    },
+]
+
+
+async def get_zeropc_status() -> dict[str, Any]:
+    ensure_app_dirs()
+    pairings = sorted(
+        PAIRINGS_DIR.glob("*.mobiledevicepairing"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    exported_files = [
+        {
+            "file_name": p.name,
+            "file_path": str(p.resolve()),
+            "size_bytes": p.stat().st_size,
+        }
+        for p in pairings[:10]
+    ]
+
+    latest_releases: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        for item in RECOMMENDED_ECOSYSTEM:
+            entry = dict(item)
+            entry["ipa_name"] = item.get("default_ipa_name")
+            entry["ipa_download_url"] = item.get("default_ipa_url")
+            try:
+                r = await client.get(
+                    f"https://api.github.com/repos/{item['repo']}/releases/latest",
+                    headers={"Accept": "application/vnd.github+json", "User-Agent": "SignForge/1.0"},
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    entry["latest_tag"] = data.get("tag_name")
+                    assets = [
+                        a for a in (data.get("assets") or []) if str(a.get("name", "")).lower().endswith(".ipa")
+                    ]
+                    ipa_asset = None
+                    if item["id"] == "livecontainer":
+                        # Prefer combined LiveContainer+SideStore IPA when published (1 slot for both!)
+                        ipa_asset = next((a for a in assets if "sidestore" in str(a.get("name", "")).lower()), None)
+                    if not ipa_asset and assets:
+                        ipa_asset = assets[0]
+                    if ipa_asset:
+                        entry["ipa_name"] = ipa_asset.get("name")
+                        entry["ipa_download_url"] = ipa_asset.get("browser_download_url")
+                        entry["ipa_size_bytes"] = ipa_asset.get("size")
+            except Exception:
+                pass
+            latest_releases.append(entry)
+
+    return {
+        "exported_pairings": exported_files,
+        "ecosystem": latest_releases,
+    }
+
+
+async def download_ecosystem_ipa(url: str, filename: str) -> dict[str, Any]:
+    ensure_app_dirs()
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in _ALLOWED_DOWNLOAD_HOSTS:
+        raise ValueError("Ecosystem IPA downloads are restricted to official GitHub release URLs")
+    safe_name = Path(filename).name
+    if not safe_name.lower().endswith(".ipa"):
+        safe_name += ".ipa"
+    dest = IPA_VAULT_DIR / safe_name
+
+    async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
+        async with client.stream("GET", url, headers={"User-Agent": "SignForge/1.0"}) as resp:
+            resp.raise_for_status()
+            with dest.open("wb") as fp:
+                async for chunk in resp.aiter_bytes(chunk_size=131072):
+                    fp.write(chunk)
+
+    return {
+        "file_name": dest.name,
+        "file_path": str(dest.resolve()),
+        "size_bytes": dest.stat().st_size,
+    }
+
+
+async def generate_device_pairing(udid: str) -> dict[str, Any]:
+    return await export_pairing_file(udid, PAIRINGS_DIR)

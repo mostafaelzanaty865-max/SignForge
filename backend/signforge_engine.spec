@@ -1,0 +1,94 @@
+# -*- mode: python ; coding: utf-8 -*-
+import importlib.metadata
+from pathlib import Path
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
+
+root = Path(SPECPATH)
+frontend_dist = (root.parent / "frontend" / "dist").resolve()
+
+datas = [
+    (str(root / "core" / "certs" / "apple_roots.pem"), "core/certs"),
+    (str(root / "core" / "certs" / "apple_wwdr_g3.pem"), "core/certs"),
+]
+if frontend_dist.is_dir():
+    datas.append((str(frontend_dist), "frontend_dist"))
+
+datas += collect_data_files("certifi")
+datas += collect_data_files("pymobiledevice3")
+
+_SKIP_META = {"pyinstaller", "pyinstaller-hooks-contrib", "pytest", "ipython", "jedi", "av"}
+for _dist in importlib.metadata.distributions():
+    _name = _dist.metadata["Name"]
+    if _name and _name.lower() not in _SKIP_META:
+        try:
+            datas += copy_metadata(_name)
+        except Exception:
+            pass
+
+hiddenimports = (
+    collect_submodules("uvicorn")
+    + collect_submodules("fastapi")
+    + collect_submodules("starlette")
+    + collect_submodules("websockets")
+    + collect_submodules(
+        "pymobiledevice3",
+        filter=lambda name: (
+            not name.startswith("pymobiledevice3.cli")
+            and "vnc_server" not in name
+            and "restore" not in name
+        ),
+    )
+    + collect_submodules("srp")
+    + ["cryptography", "httpx", "anyio", "h11", "multipart", "python_multipart"]
+)
+
+binaries = []
+for pkg in ("cryptography", "pytun_pmd3", "srp"):
+    d, b, h = collect_all(pkg)
+    datas += d
+    binaries += b
+    hiddenimports += h
+
+a = Analysis(
+    ["main.py"],
+    pathex=[str(root)],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=list(dict.fromkeys(hiddenimports)),
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        "tkinter",
+        "matplotlib",
+        "PIL.ImageTk",
+        "av",
+        "IPython",
+        "jedi",
+        "parso",
+        "pymobiledevice3.cli",
+        "pymobiledevice3.remote.core_device.vnc_server",
+    ],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="signforge-engine",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+)
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    name="signforge-engine",
+)
