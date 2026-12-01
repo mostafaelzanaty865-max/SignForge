@@ -147,15 +147,68 @@ class Database:
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v)
                 )
-            # Upgrade legacy dead default anisette_url to verified Apple-ADI v3 server
-            conn.execute(
-                "UPDATE settings SET value = ? WHERE key = 'anisette_url' AND value IN ('https://ani.sidestore.io', '')",
-                (DEFAULT_ANISETTE_SERVERS[0],),
-            )
-            conn.execute(
-                "UPDATE settings SET value = ? WHERE key = 'anisette_servers' AND value LIKE '%ani.sidestore.io%'",
-                (json.dumps(DEFAULT_ANISETTE_SERVERS),),
-            )
+            # Upgrade legacy dead default anisette_url / anisette_servers without clobbering custom mirrors
+            self._ensure_columns(conn)
+            cur_url_row = conn.execute("SELECT value FROM settings WHERE key = 'anisette_url'").fetchone()
+            if cur_url_row and str(cur_url_row["value"]).strip().rstrip("/") in ("https://ani.sidestore.io", ""):
+                conn.execute(
+                    "UPDATE settings SET value = ? WHERE key = 'anisette_url'",
+                    (DEFAULT_ANISETTE_SERVERS[0],),
+                )
+            cur_srv_row = conn.execute("SELECT value FROM settings WHERE key = 'anisette_servers'").fetchone()
+            if cur_srv_row:
+                raw_srvs = _safe_json_loads(cur_srv_row["value"], [])
+                if raw_srvs:
+                    changed = False
+                    migrated: list[str] = []
+                    for item in raw_srvs:
+                        if not isinstance(item, str):
+                            changed = True
+                            continue
+                        cleaned = item.strip().rstrip("/")
+                        if cleaned == "https://ani.sidestore.io":
+                            cleaned = DEFAULT_ANISETTE_SERVERS[0]
+                            changed = True
+                        if cleaned and cleaned not in migrated:
+                            migrated.append(cleaned)
+                    if changed:
+                        conn.execute(
+                            "UPDATE settings SET value = ? WHERE key = 'anisette_servers'",
+                            (json.dumps(migrated or list(DEFAULT_ANISETTE_SERVERS)),),
+                        )
+
+    @staticmethod
+    def _ensure_columns(conn: sqlite3.Connection) -> None:
+        """Idempotently add any missing columns on legacy SignForge SQLite databases."""
+        expected: dict[str, list[tuple[str, str]]] = {
+            "accounts": [
+                ("session_json", "TEXT"),
+                ("app_ids_used", "INTEGER DEFAULT 0"),
+                ("app_ids_max", "INTEGER DEFAULT 10"),
+                ("last_auth_at", "TEXT"),
+            ],
+            "certificates": [
+                ("is_free_7day", "INTEGER DEFAULT 0"),
+                ("udids_json", "TEXT DEFAULT '[]'"),
+                ("entitlements_json", "TEXT DEFAULT '{}'"),
+            ],
+            "tracked_apps": [
+                ("original_bundle_id", "TEXT"),
+                ("icon_b64", "TEXT"),
+                ("patch_options_json", "TEXT DEFAULT '{}'"),
+                ("refresh_threshold_hours", "INTEGER DEFAULT 48"),
+                ("last_refresh_status", "TEXT DEFAULT 'active'"),
+                ("last_error", "TEXT"),
+            ],
+        }
+        for table, cols in expected.items():
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, col_def in cols:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
     # --- Settings ---
     def get_settings(self) -> dict[str, Any]:
@@ -172,10 +225,8 @@ class Database:
                 except ValueError:
                     out[k] = v
             elif k == "anisette_servers":
-                try:
-                    out[k] = json.loads(v)
-                except json.JSONDecodeError:
-                    out[k] = DEFAULT_ANISETTE_SERVERS
+                parsed = _safe_json_loads(v, list(DEFAULT_ANISETTE_SERVERS))
+                out[k] = [s for s in parsed if isinstance(s, str) and s.strip()] or list(DEFAULT_ANISETTE_SERVERS)
             else:
                 out[k] = v
         return out
@@ -222,13 +273,18 @@ class Database:
         email: str,
         team_id: str | None = None,
         team_name: str | None = None,
-        account_type: str = "free",
+        account_type: str | None = None,
         encrypted_secret_blob: str | None = None,
         session_json: str | None = None,
-        app_ids_used: int = 0,
-        app_ids_max: int = 10,
+        app_ids_used: int | None = None,
+        app_ids_max: int | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
+        norm_team_id = team_id or None
+        norm_team_name = team_name or None
+        norm_account_type = account_type or None
+        norm_secret = encrypted_secret_blob or None
+        norm_session = session_json or None
         with _LOCK, self._connect() as conn:
             existing = conn.execute(
                 "SELECT id FROM accounts WHERE lower(email) = lower(?)",
@@ -241,20 +297,20 @@ class Database:
                     UPDATE accounts
                     SET team_id = COALESCE(?, team_id),
                         team_name = COALESCE(?, team_name),
-                        account_type = ?,
+                        account_type = COALESCE(?, account_type),
                         encrypted_secret_blob = COALESCE(?, encrypted_secret_blob),
                         session_json = COALESCE(?, session_json),
-                        app_ids_used = ?,
-                        app_ids_max = ?,
+                        app_ids_used = COALESCE(?, app_ids_used),
+                        app_ids_max = COALESCE(?, app_ids_max),
                         last_auth_at = ?
                     WHERE id = ?
                     """,
                     (
-                        team_id,
-                        team_name,
-                        account_type,
-                        encrypted_secret_blob,
-                        session_json,
+                        norm_team_id,
+                        norm_team_name,
+                        norm_account_type,
+                        norm_secret,
+                        norm_session,
                         app_ids_used,
                         app_ids_max,
                         now,
@@ -271,13 +327,13 @@ class Database:
                     (
                         acc_id,
                         email,
-                        team_id,
-                        team_name,
-                        account_type,
-                        encrypted_secret_blob,
-                        session_json,
-                        app_ids_used,
-                        app_ids_max,
+                        norm_team_id,
+                        norm_team_name,
+                        norm_account_type or "free",
+                        norm_secret,
+                        norm_session,
+                        0 if app_ids_used is None else app_ids_used,
+                        10 if app_ids_max is None else app_ids_max,
                         now,
                         now,
                     ),
@@ -291,7 +347,19 @@ class Database:
     def delete_account(self, account_id: str) -> bool:
         with _LOCK, self._connect() as conn:
             cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                conn.execute(
+                    """
+                    UPDATE tracked_apps
+                    SET auto_refresh = 0,
+                        last_error = 'Associated Apple ID account was removed from vault',
+                        updated_at = ?
+                    WHERE account_id = ?
+                    """,
+                    (utc_now_iso(), account_id),
+                )
+                return True
+            return False
 
     # --- Certificates ---
     def list_certificates(self) -> list[dict[str, Any]]:
@@ -354,13 +422,25 @@ class Database:
     def delete_certificate(self, cert_id: str) -> bool:
         with _LOCK, self._connect() as conn:
             cur = conn.execute("DELETE FROM certificates WHERE id = ?", (cert_id,))
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                conn.execute(
+                    """
+                    UPDATE tracked_apps
+                    SET auto_refresh = 0,
+                        last_error = 'Associated signing certificate was deleted from vault',
+                        updated_at = ?
+                    WHERE cert_id = ?
+                    """,
+                    (utc_now_iso(), cert_id),
+                )
+                return True
+            return False
 
     # --- Tracked Apps (7-Day Shield) ---
     def list_tracked_apps(self) -> list[dict[str, Any]]:
         with _LOCK, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM tracked_apps ORDER BY expires_at ASC, updated_at DESC"
+                "SELECT * FROM tracked_apps ORDER BY (expires_at IS NULL) ASC, expires_at ASC, updated_at DESC"
             ).fetchall()
         out = []
         for r in rows:
@@ -591,13 +671,15 @@ class Database:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 return None
-            # Guard against late async log/progress updates reverting terminal job status/stage
+            # Guard against late async log/progress updates reverting terminal job status/stage/result/error
             current_status = row["status"]
             if current_status in ("completed", "failed"):
                 status = None
                 stage = None
                 progress = None
-            logs = json.loads(row["logs_json"] or "[]")
+                result = None
+                error = None
+            logs = _safe_json_loads(row["logs_json"], [])
             if log_line is not None:
                 logs.append({"ts": utc_now_iso(), "msg": log_line})
             conn.execute(

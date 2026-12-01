@@ -77,13 +77,13 @@ flowchart LR
 ## Quick Start
 
 ### Option 1: Portable Windows x64 Release (No Python or Rust Required)
-1. Install Apple's direct 64-bit iTunes drivers from [apple.com/itunes/download/win64](https://www.apple.com/itunes/download/win64) *(recommended — installs Apple Mobile Device + Bonjour services for automatic Wi-Fi discovery and renewal; Microsoft Store iTunes only works while open over USB)*.
-2. Download `SignForge-v1.0.5-Windows-x64-Portable.zip` from [**GitHub Releases**](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest) and extract it.
-3. Run `SignForge.exe`. *(If Windows SmartScreen appears on first launch because the binary is community open-source without a paid EV certificate, click **More info → Run anyway**).*
+1. Install Apple's direct 64-bit iTunes drivers from [apple.com/itunes/download/win64](https://www.apple.com/itunes/download/win64) *(recommended — installs Apple Mobile Device + Bonjour services for automatic Wi-Fi discovery and renewal; Windows 11 Microsoft Store **Apple Devices** also works over USB and LAN Wi-Fi)*.
+2. Download `SignForge-v1.0.6-Windows-x64-Portable.zip` from [**GitHub Releases**](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest) and extract it.
+3. Run `SignForge.exe`. *(Windows 11 includes WebView2 out of the box; on older Windows 10 builds without Edge WebView2, install the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/). If Windows SmartScreen appears on first launch because the binary is community open-source without a paid EV certificate, click **More info → Run anyway**).*
 
 ### Option 2: Build & Run From Source (Developers)
 
-**Prerequisites (Windows 10/11):** Python 3.12+ (`uv`), Node.js 20+, Rust (`cargo`), and Apple Mobile Device drivers.
+**Prerequisites (Windows 10/11):** Python 3.12+ (`uv`), Node.js 20+, Rust (`cargo`) with Visual Studio C++ Build Tools (MSVC linker), and Apple Mobile Device drivers.
 
 ```powershell
 # One-command developer setup (backend deps, frontend build, rcodesign.exe)
@@ -96,7 +96,7 @@ flowchart LR
 To build the self-contained portable Windows release ZIP locally:
 
 ```powershell
-.\scripts\build-release.ps1 -Version 1.0.5
+.\scripts\build-release.ps1 -Version 1.0.6
 ```
 
 ---

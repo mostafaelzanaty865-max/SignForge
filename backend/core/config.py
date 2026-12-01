@@ -90,7 +90,7 @@ def ensure_app_dirs() -> None:
 
 
 def find_signer_binary() -> tuple[str | None, str | None]:
-    """Return (kind, path) for the preferred available native signer binary."""
+    """Return (kind, path) for the preferred available native signer binary (rcodesign preferred over zsign)."""
     search_roots = [
         EXE_DIR,
         EXE_DIR.parent,
@@ -98,23 +98,21 @@ def find_signer_binary() -> tuple[str | None, str | None]:
         BIN_DIR,
         PROJECT_ROOT / "bin",
     ]
-    seen: set[Path] = set()
-    for root in search_roots:
-        for kind, rel in (
-            ("rcodesign", Path("bin") / "rcodesign.exe"),
-            ("rcodesign", Path("rcodesign.exe")),
-            ("zsign", Path("bin") / "zsign.exe"),
-            ("zsign", Path("zsign.exe")),
-        ):
-            candidate = (root / rel).resolve()
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            if candidate.is_file():
-                return kind, str(candidate)
-
-    for kind, name in (("rcodesign", "rcodesign"), ("zsign", "zsign")):
-        found = shutil.which(name)
+    # Always prefer rcodesign across ALL search roots before falling back to zsign
+    for kind, rel_paths in (
+        ("rcodesign", (Path("bin") / "rcodesign.exe", Path("rcodesign.exe"))),
+        ("zsign", (Path("bin") / "zsign.exe", Path("zsign.exe"))),
+    ):
+        seen: set[Path] = set()
+        for root in search_roots:
+            for rel in rel_paths:
+                candidate = (root / rel).resolve()
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                if candidate.is_file():
+                    return kind, str(candidate)
+        found = shutil.which(kind)
         if found:
             return kind, found
 

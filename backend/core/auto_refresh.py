@@ -8,13 +8,18 @@ from pathlib import Path
 from typing import Any
 
 from .db import db, utc_now_iso
-from .device_manager import get_installed_apps_and_profiles, list_devices
+from .device_manager import get_installed_apps_and_profiles, list_devices, norm_udid
 from .pipeline import event_bus, pipeline
 
 _FAILURE_BACKOFF_SECONDS = 1800.0  # 30 minutes backoff after an auto-refresh error
 
 
-def compute_expiry_stats(expires_at_iso: str | None) -> dict[str, Any]:
+def compute_expiry_stats(
+    expires_at_iso: str | None,
+    *,
+    signed_at_iso: str | None = None,
+    is_free_7day: bool | None = None,
+) -> dict[str, Any]:
     if not expires_at_iso:
         return {
             "remaining_seconds": None,
@@ -26,7 +31,7 @@ def compute_expiry_stats(expires_at_iso: str | None) -> dict[str, Any]:
         dt = datetime.fromisoformat(expires_at_iso.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-    except ValueError:
+    except (ValueError, TypeError):
         return {
             "remaining_seconds": None,
             "remaining_hours": None,
@@ -37,8 +42,27 @@ def compute_expiry_stats(expires_at_iso: str | None) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     rem_sec = max(0, int((dt - now).total_seconds()))
     rem_hours = round(rem_sec / 3600.0, 2)
-    # Use 7-day scale (168h) for personal certs, or 365-day scale for long-lived certs
-    total_hours = 168.0 if rem_hours <= 240.0 else 8760.0
+
+    # Derive true lifetime from signed_at -> expires_at when available (avoids 240h cliff on 1-year certs!)
+    total_hours: float | None = None
+    if signed_at_iso:
+        try:
+            start_dt = datetime.fromisoformat(signed_at_iso.replace("Z", "+00:00"))
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=timezone.utc)
+            span_h = (dt - start_dt).total_seconds() / 3600.0
+            if span_h >= 1.0:
+                total_hours = span_h
+        except (ValueError, TypeError):
+            pass
+    if total_hours is None:
+        if is_free_7day is True:
+            total_hours = 168.0
+        elif is_free_7day is False:
+            total_hours = 8760.0
+        else:
+            total_hours = 168.0 if rem_hours <= 168.0 else 8760.0
+
     pct = min(100, max(0, int((rem_hours / total_hours) * 100)))
 
     if rem_sec == 0:
@@ -151,24 +175,45 @@ class AutoRefreshDaemon:
         notify_enabled = bool(settings.get("notify_on_refresh", True))
         wifi_allowed = bool(settings.get("wifi_silent_refresh", True))
 
-        connected = await list_devices()
-        connected_by_udid = {
-            d["udid"].replace("-", "").upper(): d
-            for d in connected
-            if d.get("paired") and (wifi_allowed or d.get("connection_type") == "USB")
-        }
-
         tracked = db.list_tracked_apps()
         refreshed_jobs: list[str] = []
         due_unreachable: list[str] = []
         now_mono = time.monotonic()
+
+        # On automatic background ticks, avoid waking Wi-Fi iPhones if zero Apple ID apps are due!
+        due_apple_ids = False
+        for app in tracked:
+            if app.get("last_refresh_status") == "refreshing":
+                continue
+            if app.get("signing_mode") != "apple_id" or not app.get("auto_refresh"):
+                continue
+            st = compute_expiry_stats(app.get("expires_at"), signed_at_iso=app.get("signed_at"))
+            if st["remaining_hours"] is None:
+                continue
+            if st["remaining_hours"] <= int(app.get("refresh_threshold_hours") or threshold_hours):
+                if not manual and app.get("last_refresh_status") == "error":
+                    until = self._failure_backoff.get(app["id"])
+                    if until is not None and now_mono < until:
+                        continue
+                due_apple_ids = True
+                break
+
+        if manual or (trigger_auto and due_apple_ids):
+            connected = await list_devices()
+        else:
+            connected = []
+        connected_by_udid = {
+            norm_udid(d["udid"]): d
+            for d in connected
+            if d.get("paired") and (wifi_allowed or d.get("connection_type") == "USB")
+        }
 
         for app in tracked:
             # Skip apps already being refreshed
             if app.get("last_refresh_status") == "refreshing":
                 continue
 
-            stats = compute_expiry_stats(app.get("expires_at"))
+            stats = compute_expiry_stats(app.get("expires_at"), signed_at_iso=app.get("signed_at"))
             rem_h = stats["remaining_hours"]
             if rem_h is None:
                 continue
@@ -259,6 +304,8 @@ class AutoRefreshDaemon:
         app = db.get_tracked_app(app_id)
         if not app:
             return None
+        if app.get("last_refresh_status") == "refreshing":
+            return None
         ipa_path = app.get("ipa_vault_path")
         if not ipa_path or not Path(ipa_path).is_file():
             db.update_tracked_app_fields(
@@ -269,36 +316,45 @@ class AutoRefreshDaemon:
 
         self._failure_backoff.pop(app_id, None)
         db.update_tracked_app_fields(app_id, {"last_refresh_status": "refreshing", "last_error": None})
-        return await pipeline.start_sideload_job(
-            {
-                "tracked_app_id": app_id,
-                "ipa_path": ipa_path,
-                "device_udid": app["device_udid"],
-                "device_name": app.get("device_name") or "iPhone",
-                "signing_mode": app["signing_mode"],
-                "account_id": app.get("account_id"),
-                "cert_id": app.get("cert_id"),
-                "patch_options": app.get("patch_options") or {},
-                "auto_refresh": app.get("auto_refresh", True),
-            }
-        )
+        try:
+            return await pipeline.start_sideload_job(
+                {
+                    "tracked_app_id": app_id,
+                    "ipa_path": ipa_path,
+                    "device_udid": app["device_udid"],
+                    "device_name": app.get("device_name") or "iPhone",
+                    "signing_mode": app["signing_mode"],
+                    "account_id": app.get("account_id"),
+                    "cert_id": app.get("cert_id"),
+                    "patch_options": app.get("patch_options") or {},
+                    "auto_refresh": app.get("auto_refresh", True),
+                }
+            )
+        except Exception as exc:
+            db.update_tracked_app_fields(
+                app_id,
+                {"last_refresh_status": "error", "last_error": str(exc)},
+            )
+            raise
 
     async def get_unified_shield_view(self) -> dict[str, Any]:
         """Merge SignForge tracked apps with live on-device sideloaded apps from misagent."""
         tracked = db.list_tracked_apps()
         connected = await list_devices()
+        paired_norms = {norm_udid(d["udid"]) for d in connected if d.get("paired")}
 
         merged: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
 
         for app in tracked:
-            stats = compute_expiry_stats(app.get("expires_at"))
-            seen_keys.add((app["device_udid"], app["bundle_id"]))
+            stats = compute_expiry_stats(app.get("expires_at"), signed_at_iso=app.get("signed_at"))
+            app_norm = norm_udid(app["device_udid"])
+            seen_keys.add((app_norm, app["bundle_id"]))
             merged.append(
                 {
                     **app,
                     "source": "signforge",
-                    "device_online": any(d["udid"] == app["device_udid"] and d.get("paired") for d in connected),
+                    "device_online": app_norm in paired_norms,
                     **stats,
                 }
             )
@@ -307,21 +363,32 @@ class AutoRefreshDaemon:
         for dev in connected:
             if not dev.get("paired"):
                 continue
+            dev_norm = norm_udid(dev["udid"])
             try:
                 dev_info = await get_installed_apps_and_profiles(dev["udid"])
                 for dapp in dev_info["apps"]:
                     if not dapp.get("is_sideloaded"):
                         continue
-                    key = (dev["udid"], dapp["bundle_id"])
+                    key = (dev_norm, dapp["bundle_id"])
                     if key in seen_keys:
                         for item in merged:
-                            if item["device_udid"] == dev["udid"] and item["bundle_id"] == dapp["bundle_id"]:
+                            if norm_udid(item["device_udid"]) == dev_norm and item["bundle_id"] == dapp["bundle_id"]:
                                 if dapp.get("expiration_date"):
                                     item["expires_at"] = dapp["expiration_date"]
-                                    item.update(compute_expiry_stats(dapp["expiration_date"]))
+                                    item.update(
+                                        compute_expiry_stats(
+                                            dapp["expiration_date"],
+                                            signed_at_iso=dapp.get("creation_date") or item.get("signed_at"),
+                                            is_free_7day=dapp.get("is_free_7day"),
+                                        )
+                                    )
                         continue
 
-                    stats = compute_expiry_stats(dapp.get("expiration_date"))
+                    stats = compute_expiry_stats(
+                        dapp.get("expiration_date"),
+                        signed_at_iso=dapp.get("creation_date"),
+                        is_free_7day=dapp.get("is_free_7day"),
+                    )
                     merged.append(
                         {
                             "id": f"live:{dev['udid']}:{dapp['bundle_id']}",

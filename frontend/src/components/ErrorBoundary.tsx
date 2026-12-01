@@ -24,14 +24,26 @@ export class ErrorBoundary extends Component<Props, State> {
     if (!this.state.hasError) {
       return this.props.children
     }
-    const isAr = typeof document !== 'undefined' && document.documentElement.lang === 'ar'
+    const savedLang =
+      typeof window !== 'undefined' ? window.localStorage.getItem('signforge_lang') : null
+    const isAr =
+      savedLang === 'ar' ||
+      (savedLang === null &&
+        typeof document !== 'undefined' &&
+        document.documentElement.lang !== 'en')
     return (
-      <div className="min-h-screen bg-[#141415] text-[#ededed] flex items-center justify-center p-6">
+      <div
+        dir={isAr ? 'rtl' : 'ltr'}
+        className="min-h-screen bg-[#141415] text-[#ededed] flex items-center justify-center p-6"
+      >
         <div className="max-w-md w-full bg-[#1a1a1c] border border-[#2a2a2e] rounded-xl p-6 space-y-4">
           <div className="text-base font-semibold">
             {isAr ? 'حدث خطأ غير متوقع في الواجهة' : 'Unexpected UI Error'}
           </div>
-          <p className="text-xs text-[#a1a1aa] font-mono break-words bg-[#111113] border border-[#27272a] rounded-lg p-3">
+          <p
+            dir="ltr"
+            className="text-xs text-[#a1a1aa] font-mono break-words text-start bg-[#111113] border border-[#27272a] rounded-lg p-3"
+          >
             {this.state.message}
           </p>
           <button

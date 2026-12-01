@@ -72,7 +72,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="SignForge Engine",
-    version="1.0.5",
+    version="1.0.6",
     lifespan=lifespan,
 )
 
@@ -98,7 +98,7 @@ async def enforce_local_origin(request: Request, call_next):
 
 app.include_router(router)
 
-if FRONTEND_DIST.is_dir():
+if (FRONTEND_DIST / "index.html").is_file():
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")

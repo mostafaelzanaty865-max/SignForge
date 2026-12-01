@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, ExternalLink, RefreshCw, XCircle } from 'lucide-react'
 import { api } from '../api'
 import { getCopy } from '../i18n'
@@ -6,18 +6,19 @@ import type { DoctorReport, Lang } from '../types'
 
 interface DoctorViewProps {
   lang: Lang
+  engineOnline: boolean
   currentAnisetteUrl: string
   onAnisetteChanged: () => Promise<void>
 }
 
-export function DoctorView({ lang, currentAnisetteUrl, onAnisetteChanged }: DoctorViewProps) {
+export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteChanged }: DoctorViewProps) {
   const t = getCopy(lang)
   const [report, setReport] = useState<DoctorReport | null>(null)
   const [running, setRunning] = useState(false)
   const [selectingUrl, setSelectingUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
-  async function runCheck() {
+  const runCheck = useCallback(async () => {
     setRunning(true)
     setError(null)
     try {
@@ -28,11 +29,11 @@ export function DoctorView({ lang, currentAnisetteUrl, onAnisetteChanged }: Doct
     } finally {
       setRunning(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
     runCheck()
-  }, [])
+  }, [runCheck, engineOnline])
 
   async function handleSelectAnisette(url: string) {
     setSelectingUrl(url)
@@ -167,17 +168,26 @@ export function DoctorView({ lang, currentAnisetteUrl, onAnisetteChanged }: Doct
                         <span
                           className="w-1.5 h-1.5 rounded-full"
                           style={{
-                            backgroundColor: srv.status === 'online' ? '#4cc38a' : '#e5484d',
+                            backgroundColor:
+                              srv.status === 'online'
+                                ? '#4cc38a'
+                                : srv.status === 'degraded'
+                                  ? '#e0a243'
+                                  : '#e5484d',
                           }}
                         />
                         <span className="text-[#a1a1a6]">
-                          {srv.status === 'online' ? t.statusOnline : t.statusOffline}
+                          {srv.status === 'online'
+                            ? t.statusOnline
+                            : srv.status === 'degraded'
+                              ? t.statusDegraded
+                              : t.statusOffline}
                         </span>
                       </span>
                     </td>
                     <td className="py-3 px-4 font-mono-tabular text-[13px] text-[#ededed] text-start">
                       <span dir="ltr" className="inline-block">
-                        {srv.latency_ms} ms
+                        {srv.status === 'offline' || !srv.latency_ms ? '—' : `${srv.latency_ms} ms`}
                       </span>
                     </td>
                     <td className="py-3 px-4 text-[12px] text-[#85858b] text-start">
@@ -193,7 +203,7 @@ export function DoctorView({ lang, currentAnisetteUrl, onAnisetteChanged }: Doct
                       ) : (
                         <button
                           type="button"
-                          disabled={srv.status !== 'online' || selectingUrl !== null}
+                          disabled={srv.status === 'offline' || selectingUrl !== null}
                           onClick={() => handleSelectAnisette(srv.url)}
                           className="sf-btn-secondary h-7 px-2.5 text-[12px] cursor-pointer"
                         >

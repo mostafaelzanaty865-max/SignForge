@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import binascii
 import ctypes
 import ctypes.wintypes as wintypes
 import base64
@@ -14,10 +15,46 @@ class DATA_BLOB(ctypes.Structure):
 
 
 _PREFIX = "dpapi:"
+_CRYPT32 = None
+_KERNEL32 = None
 
 
 def _dpapi_available() -> bool:
     return os.name == "nt" and hasattr(ctypes, "windll")
+
+
+def _get_win32_dpapi():
+    global _CRYPT32, _KERNEL32
+    if _CRYPT32 is None or _KERNEL32 is None:
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        _CRYPT32 = crypt32
+        _KERNEL32 = kernel32
+    return _CRYPT32, _KERNEL32
 
 
 def protect_secret(plaintext: str) -> str:
@@ -28,8 +65,7 @@ def protect_secret(plaintext: str) -> str:
     if not _dpapi_available():
         return "plain:" + base64.b64encode(raw).decode("ascii")
 
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    crypt32, kernel32 = _get_win32_dpapi()
 
     buf = ctypes.create_string_buffer(raw, len(raw))
     in_blob = DATA_BLOB(len(raw), buf)
@@ -62,15 +98,27 @@ def unprotect_secret(blob: str) -> str:
     if not blob:
         return ""
     if blob.startswith("plain:"):
-        return base64.b64decode(blob[6:]).decode("utf-8")
+        try:
+            raw = base64.b64decode(blob[6:], validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Corrupted vault secret encoding") from exc
+        return raw.decode("utf-8")
     if not blob.startswith(_PREFIX):
         return blob
     if not _dpapi_available():
         raise RuntimeError("Cannot decrypt Windows DPAPI secret on non-Windows platform")
 
-    encrypted = base64.b64decode(blob[len(_PREFIX) :])
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    raw_b64 = blob[len(_PREFIX) :]
+    if not raw_b64:
+        raise ValueError("Empty Windows DPAPI vault secret")
+    try:
+        encrypted = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Corrupted Windows DPAPI vault secret encoding") from exc
+    if not encrypted:
+        raise ValueError("Empty Windows DPAPI vault secret payload")
+
+    crypt32, kernel32 = _get_win32_dpapi()
 
     buf = ctypes.create_string_buffer(encrypted, len(encrypted))
     in_blob = DATA_BLOB(len(encrypted), buf)
@@ -87,7 +135,10 @@ def unprotect_secret(blob: str) -> str:
     )
     if not ok:
         err = ctypes.get_last_error()
-        raise OSError(f"Windows DPAPI CryptUnprotectData failed (Win32 error {err})")
+        raise OSError(
+            f"Windows DPAPI could not decrypt this saved secret (Win32 error {err}). "
+            "If this database was copied from another PC or Windows user profile, remove and re-add the account/certificate."
+        )
 
     try:
         decrypted = ctypes.string_at(out_blob.pbData, out_blob.cbData)

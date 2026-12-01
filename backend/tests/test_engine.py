@@ -1050,3 +1050,490 @@ def test_install_signed_ipa_single_heartbeat_resumable_and_ignores_cleanup_disco
     assert "send_package:Install:pkg=Developer" in events
     # Verify final assembled bytes on iOS equal exact source IPA bytes
     assert any(bytes(v) == payload_bytes for v in remote_store.values())
+
+
+def test_v106_db_migration_preserves_custom_anisette_partial_upsert_and_atomic_delete():
+    import sqlite3
+
+    with tempfile.TemporaryDirectory() as td:
+        db_file = Path(td) / "v106.db"
+        # 1. Seed a custom anisette_servers list containing new.ani.sidestore.io + custom server
+        test_db = Database(db_file)
+        custom_servers = ["https://my-private.example.com", "https://new.ani.sidestore.io"]
+        test_db.update_settings({"anisette_servers": custom_servers})
+        # Re-open Database (triggers _init_schema migration); custom list MUST NOT be clobbered!
+        test_db2 = Database(db_file)
+        assert test_db2.get_settings()["anisette_servers"] == custom_servers
+
+        # Legacy dead exact host https://ani.sidestore.io IS migrated while keeping custom mirror
+        test_db2.update_settings({"anisette_servers": ["https://ani.sidestore.io", "https://custom.example.org"]})
+        test_db3 = Database(db_file)
+        migrated = test_db3.get_settings()["anisette_servers"]
+        assert "https://ani.sidestore.io" not in migrated
+        assert "https://custom.example.org" in migrated
+
+        # 2. Partial/empty upsert_account MUST preserve DPAPI blob, session_json, developer type, and quota
+        acc = test_db3.upsert_account(
+            email="paid@example.com",
+            team_id="TEAMPAID99",
+            team_name="Paid Org",
+            account_type="developer",
+            encrypted_secret_blob="dpapi:FAKEBLOB",
+            session_json="dpapi:FAKESESS",
+            app_ids_used=4,
+            app_ids_max=999,
+        )
+        test_db3.upsert_account(
+            email="paid@example.com",
+            team_id="",
+            encrypted_secret_blob="",
+            session_json="",
+        )
+        raw_acc = test_db3.get_account(acc["id"])
+        assert raw_acc is not None
+        assert raw_acc["team_id"] == "TEAMPAID99"
+        assert raw_acc["account_type"] == "developer"
+        assert raw_acc["encrypted_secret_blob"] == "dpapi:FAKEBLOB"
+        assert raw_acc["session_json"] == "dpapi:FAKESESS"
+        assert raw_acc["app_ids_max"] == 999
+
+        # 3. list_tracked_apps puts NULL expires_at LAST, and delete_account atomically pauses auto_refresh
+        soon_iso = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=2)).isoformat()
+        app_null = test_db3.upsert_tracked_app(
+            {
+                "device_udid": SAMPLE_UDID,
+                "bundle_id": "com.example.nullexp",
+                "display_name": "NullExp",
+                "signing_mode": "apple_id",
+                "account_id": acc["id"],
+                "auto_refresh": True,
+                "expires_at": None,
+            }
+        )
+        app_soon = test_db3.upsert_tracked_app(
+            {
+                "device_udid": SAMPLE_UDID,
+                "bundle_id": "com.example.soon",
+                "display_name": "SoonExp",
+                "signing_mode": "apple_id",
+                "account_id": acc["id"],
+                "auto_refresh": True,
+                "expires_at": soon_iso,
+            }
+        )
+        ordered = test_db3.list_tracked_apps()
+        assert [a["id"] for a in ordered] == [app_soon["id"], app_null["id"]]
+
+        assert test_db3.delete_account(acc["id"]) is True
+        assert test_db3.get_tracked_app(app_soon["id"])["auto_refresh"] is False
+        assert test_db3.get_tracked_app(app_null["id"])["auto_refresh"] is False
+
+        # 4. Terminal job cannot have result/error overwritten by late updates
+        job = test_db3.create_job("sideload", {})
+        test_db3.update_job(job["id"], status="completed", stage="done", progress=100, result={"ok": True})
+        test_db3.update_job(job["id"], status="failed", error="late error", result={"ok": False})
+        final_job = test_db3.get_job(job["id"])
+        assert final_job is not None
+        assert final_job["status"] == "completed"
+        assert final_job["result"] == {"ok": True}
+        assert final_job["error"] is None
+        assert sqlite3.connect(str(db_file)).close() is None
+
+
+def test_v106_apple_gsa_long_email_csr_lockout_persistence_and_4th_2fa_guard():
+    import core.apple_gsa as gsa
+
+    # 1. Non-dict plist raises AppleAuthError cleanly
+    try:
+        gsa._load_apple_plist(b"<array><string>bad</string></array>", "test")
+        assert False, "Expected AppleAuthError for array plist"
+    except gsa.AppleAuthError:
+        pass
+
+    # 2. 60+ char Apple ID email CSR must truncate CN <= 64 chars (RFC 5280) and succeed
+    long_email = "very.long.developer.account.name.with.sixty.plus.chars@example.com"
+    assert len(f"SignForge ({long_email})") > 64
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        orig_app_dir = gsa.APP_DATA_DIR
+        gsa.APP_DATA_DIR = tmp
+        try:
+            # Build a real dummy X.509 DER cert returned by mocked submitDevelopmentCSR
+            from cryptography.hazmat.primitives.asymmetric import rsa as _rsa
+            from cryptography import x509 as _x509
+            from cryptography.x509.oid import NameOID as _NameOID
+            from cryptography.hazmat.primitives import hashes as _hashes, serialization as _ser
+
+            seen_csr_cn: list[str] = []
+
+            async def _fake_portal(self, endpoint, extra=None):
+                assert endpoint == "ios/submitDevelopmentCSR.action"
+                csr_obj = _x509.load_pem_x509_csr(extra["csrContent"].encode("ascii"))
+                cn = csr_obj.subject.get_attributes_for_oid(_NameOID.COMMON_NAME)[0].value
+                seen_csr_cn.append(str(cn))
+                # Sign a valid cert matching the CSR public key
+                ca_key = _rsa.generate_private_key(65537, 2048)
+                now = dt.datetime.now(dt.timezone.utc)
+                cert = (
+                    _x509.CertificateBuilder()
+                    .subject_name(csr_obj.subject)
+                    .issuer_name(_x509.Name([_x509.NameAttribute(_NameOID.COMMON_NAME, "Mock CA")]))
+                    .public_key(csr_obj.public_key())
+                    .serial_number(_x509.random_serial_number())
+                    .not_valid_before(now - dt.timedelta(minutes=5))
+                    .not_valid_after(now + dt.timedelta(days=7))
+                    .sign(ca_key, _hashes.SHA256())
+                )
+                return {"certRequest": {"certContent": cert.public_bytes(_ser.Encoding.DER)}}
+
+            sess = gsa.AppleSession(long_email, adsid="A", token="T")
+            orig_pr = gsa.AppleSession._portal_request
+            gsa.AppleSession._portal_request = _fake_portal  # type: ignore[assignment]
+            try:
+                out_p12 = asyncio.run(sess.create_dev_certificate_p12("TEAM01", tmp / "dev.p12", "pw123"))
+                assert out_p12.is_file()
+                assert seen_csr_cn and len(seen_csr_cn[0]) <= 64
+            finally:
+                gsa.AppleSession._portal_request = orig_pr
+
+            # 3. LockoutGuard persists to disk across in-memory cache wipe
+            guard_email = "persist.guard@example.com"
+            gsa._clear_lockout_guard(guard_email)
+            gsa._trip_lockout_guard(guard_email, -22421)
+            gsa._COOLDOWN_UNTIL.clear()
+            assert (tmp / "lockout_guard.json").is_file()
+            try:
+                gsa._check_lockout_guard(guard_email)
+                assert False, "Expected persisted LockoutGuard block"
+            except gsa.AppleAuthError as exc:
+                assert "Lockout protection active" in str(exc)
+            gsa._clear_lockout_guard(guard_email)
+            gsa._check_lockout_guard(guard_email)
+
+            # 4. 4th consecutive -21669 wrong 2FA code trips LockoutGuard
+            tfa_email = "wrong2fa@example.com"
+            gsa._clear_lockout_guard(tfa_email)
+            assert gsa._record_wrong_2fa_attempt(tfa_email) is False
+            assert gsa._record_wrong_2fa_attempt(tfa_email) is False
+            assert gsa._record_wrong_2fa_attempt(tfa_email) is False
+            assert gsa._record_wrong_2fa_attempt(tfa_email) is True
+            try:
+                gsa._check_lockout_guard(tfa_email)
+                assert False, "Expected LockoutGuard after 4th wrong 2FA code"
+            except gsa.AppleAuthError:
+                pass
+            gsa._clear_lockout_guard(tfa_email)
+        finally:
+            gsa.APP_DATA_DIR = orig_app_dir
+
+
+def test_v106_cert_manager_prefix_wildcard_lc_guard_and_bundle_mismatch():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        p12_path, _ = _make_test_p12_and_profile(tmp, wildcard=True, match_cert=True)
+
+        # Prefix wildcard profile for com.company.* (NOT full wildcard TEAM123456.*)
+        prefix_plist = {
+            "Name": "Company Prefix Profile",
+            "UUID": "PREFIX-UUID",
+            "TeamIdentifier": ["TEAM123456"],
+            "ApplicationIdentifierPrefix": ["TEAM123456"],
+            "TimeToLive": 7,
+            "ExpirationDate": dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=7),
+            "Entitlements": {
+                "application-identifier": "TEAM123456.com.company.*",
+                "com.apple.developer.team-identifier": "TEAM123456",
+                "keychain-access-groups": ["TEAM123456.com.company.*"],
+            },
+        }
+        prefix_mp = tmp / "prefix.mobileprovision"
+        prefix_mp.write_bytes(b"FAKECMS" + plistlib.dumps(prefix_plist, fmt=plistlib.FMT_XML))
+
+        # Missing CreationDate falls back to TimeToLive <= 10 -> is_free_7day=True
+        meta = parse_mobileprovision(prefix_mp.read_bytes())
+        assert meta["is_free_7day"] is True
+        p12_meta = parse_p12(p12_path.read_bytes(), "testpass123")
+        assert p12_meta["is_not_yet_valid"] is False
+
+        # Matching bundle ID expands cleanly AND does NOT inject 128 LiveContainer groups
+        out_ok = tmp / "ent_ok.plist"
+        extract_entitlements_xml(
+            prefix_mp, out_ok, bundle_id="com.company.app", livecontainer_keychain_groups=True
+        )
+        ent_ok = plistlib.loads(out_ok.read_bytes())
+        assert ent_ok["application-identifier"] == "TEAM123456.com.company.app"
+        assert ent_ok["keychain-access-groups"] == ["TEAM123456.com.company.app"]
+
+        # Mismatched bundle ID MUST raise ValueError
+        try:
+            extract_entitlements_xml(prefix_mp, tmp / "ent_bad.plist", bundle_id="com.other.app")
+            assert False, "Expected ValueError on mismatched prefix-wildcard bundle ID"
+        except ValueError:
+            pass
+
+        # Explicit profile mismatch MUST raise ValueError
+        _, explicit_mp = _make_test_p12_and_profile(tmp, wildcard=False, match_cert=True)
+        try:
+            extract_entitlements_xml(explicit_mp, tmp / "ent_exp_bad.plist", bundle_id="com.wrong.clone")
+            assert False, "Expected ValueError on mismatched explicit bundle ID"
+        except ValueError:
+            pass
+
+        # Empty new_password refused unless allow_unencrypted=True
+        try:
+            repack_p12_with_password(p12_path, "testpass123", "")
+            assert False, "Expected ValueError when repacking unencrypted P12 by default"
+        except ValueError:
+            pass
+
+
+def test_v106_ipa_studio_resilience_bplist_fat64_arm64e_and_watch_slots():
+    from core.ipa_studio import dump_plist_preserving_format, parse_macho_architectures, patch_app_bundle
+
+    # 1. FAT64 (0xCAFEBABF, 32-byte records) with arm64e (subtype 2) + arm64_32
+    fat64 = struct.pack(">II", 0xCAFEBABF, 2)
+    fat64 += struct.pack(">IIQQII", 0x0100000C, 2, 0, 0, 0, 0)
+    fat64 += struct.pack(">IIQQII", 0x0200000C, 1, 0, 0, 0, 0)
+    assert parse_macho_architectures(fat64) == ["arm64e", "arm64_32"]
+
+    # 2. Binary plist preservation & XML-disallowed control char fallback
+    raw_bplist = plistlib.dumps({"CFBundleIdentifier": "com.example.bin"}, fmt=plistlib.FMT_BINARY)
+    out_bin = dump_plist_preserving_format(raw_bplist, {"CFBundleIdentifier": "com.example.bin2"})
+    assert out_bin.startswith(b"bplist00")
+    out_ctrl = dump_plist_preserving_format(b"<?xml", {"Ctrl": "hello\x07world"})
+    assert plistlib.loads(out_ctrl)["Ctrl"] == "hello\x07world"
+
+    # 3. inspect_ipa tolerates scalar UIDeviceFamily, non-dict CFBundleIcons, and counts Watch + Watch PlugIns
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        ipa = tmp / "weird.ipa"
+        weird_info = {
+            "CFBundleIdentifier": "com.example.weird",
+            "CFBundleDisplayName": "WeirdApp",
+            "CFBundleExecutable": "WeirdApp",
+            "UIDeviceFamily": 1,
+            "UISupportedDevices": "iPhone17,1",
+            "CFBundleIcons": "not-a-dict",
+        }
+        with zipfile.ZipFile(ipa, "w") as zf:
+            zf.writestr("Payload/WeirdApp.app/Info.plist", plistlib.dumps(weird_info, fmt=plistlib.FMT_BINARY))
+            # Little-endian 64-bit Mach-O magic is 0xFEEDFACF in host LE (bytes CF FA ED FE)
+            zf.writestr("Payload/WeirdApp.app/WeirdApp", struct.pack("<IIII", 0xFEEDFACF, 0x0100000C, 2, 0))
+            zf.writestr("Payload/WeirdApp.app/PlugIns/Widget.appex/Info.plist", b"x")
+            zf.writestr("Payload/WeirdApp.app/Watch/Companion.app/Info.plist", b"x")
+            zf.writestr("Payload/WeirdApp.app/Watch/Companion.app/PlugIns/WatchExt.appex/Info.plist", b"x")
+
+        meta = inspect_ipa(ipa)
+        assert meta["architectures"] == ["arm64e"]
+        assert meta["device_family"] == [1]
+        assert meta["supported_devices"] == ["iPhone17,1"]
+        assert meta["has_watch_app"] is True
+        assert meta["watch_bundles_count"] == 2
+        assert meta["estimated_app_ids_needed"] == 4  # 1 main + 1 plugin + 1 watch app + 1 watch ext
+
+        # 4. patch_app_bundle rejects invalid/missing inject_dylibs
+        app_dir = tmp / "WeirdApp.app"
+        app_dir.mkdir()
+        (app_dir / "Info.plist").write_bytes(raw_bplist)
+        try:
+            patch_app_bundle(app_dir, {"inject_dylibs": [str(tmp / "missing.dylib")]})
+            assert False, "Expected FileNotFoundError for missing dylib"
+        except FileNotFoundError:
+            pass
+        bad_txt = tmp / "bad.txt"
+        bad_txt.write_text("nope", encoding="utf-8")
+        try:
+            patch_app_bundle(app_dir, {"inject_dylibs": [str(bad_txt)]})
+            assert False, "Expected ValueError for non-dylib file"
+        except ValueError:
+            pass
+
+
+def test_v106_signer_ads_and_actual_zip_bomb_guard():
+    from core.signer import SigningError, _safe_extract_zip
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        # 1. NTFS Alternate Data Stream blocked in nested path segment
+        ads_zip = tmp / "ads.ipa"
+        with zipfile.ZipFile(ads_zip, "w") as zf:
+            zf.writestr("Payload/App.app/evil:ads.txt", b"stream")
+        with zipfile.ZipFile(ads_zip, "r") as zf:
+            try:
+                _safe_extract_zip(zf, tmp / "out1")
+                assert False, "Expected SigningError for NTFS ADS path"
+            except SigningError:
+                pass
+
+        # 2. Actual decompressed byte cap enforced even when ZIP header file_size is spoofed small
+        import io
+
+        class _SpoofedZip:
+            def __init__(self):
+                self._info = zipfile.ZipInfo("Payload/App.app/big.bin")
+                self._info.file_size = 1  # Spoofed tiny declared size!
+
+            def infolist(self):
+                return [self._info]
+
+            def open(self, info, mode="r"):
+                return io.BytesIO(b"\x00" * 65536)
+
+        try:
+            _safe_extract_zip(_SpoofedZip(), tmp / "out2", max_total_bytes=4096)  # type: ignore[arg-type]
+            assert False, "Expected SigningError on actual decompressed bytes exceeding cap"
+        except SigningError:
+            pass
+
+
+def test_v106_device_compat_canonical_udid_1yr_expiry_and_package_type_fallback():
+    import core.device_manager as dm
+    from pymobiledevice3.exceptions import AppInstallError
+
+    # 1. Canonical UDID & extended iOS 14-27 device catalog
+    assert dm.canonical_udid("000081200000000000000001") == "00008120-0000000000000001"
+    assert dm.canonical_udid("ABCDEF0123456789ABCDEF0123456789ABCDEF01") == "abcdef0123456789abcdef0123456789abcdef01"
+    assert dm._parse_ios_version_tuple("27.2.1") == (27, 2, 1)
+    assert friendly_model_name("iPhone8,1") == "iPhone 6s"
+    assert friendly_model_name("iPhone18,5") == "iPhone 17e"
+    assert friendly_model_name("iPad17,3") == "iPad Pro 13-inch (M5)"
+
+    # 2. 1-year cert at 200 hours remaining MUST NOT jump to 100% (eliminates 240h cliff!)
+    exp_200h = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=200)).isoformat()
+    stats_1yr = compute_expiry_stats(exp_200h, is_free_7day=False)
+    assert 1.0 <= stats_1yr["percent_remaining"] <= 5.0
+
+    # 3. install_signed_ipa falls back from PackageType=Developer to {} on AppInstallError
+    tried_opts: list[dict] = []
+
+    class _DummyClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _DummyAfc:
+        def __init__(self, client):
+            self._sizes: dict[str, int] = {}
+            self._cur = ""
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def makedirs(self, path: str):
+            pass
+
+        async def listdir(self, path: str):
+            return []
+
+        async def stat(self, path: str):
+            if path not in self._sizes:
+                raise FileNotFoundError(path)
+            return {"st_size": self._sizes[path]}
+
+        async def fopen(self, path: str, mode: str):
+            self._cur = path
+            if mode == "w":
+                self._sizes[path] = 0
+            else:
+                self._sizes.setdefault(path, 0)
+            return 1
+
+        async def fwrite(self, handle: int, chunk: bytes, chunk_size: int = 0):
+            self._sizes[self._cur] = self._sizes.get(self._cur, 0) + len(chunk)
+
+        async def fclose(self, handle: int):
+            pass
+
+        async def rm_single(self, remote_path: str, force: bool = True):
+            self._sizes.pop(remote_path, None)
+
+    class _DummyInst:
+        def __init__(self, client):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def send_package(self, cmd, options, handler, remote_path):
+            tried_opts.append(dict(options))
+            if options.get("PackageType") == "Developer":
+                raise AppInstallError("Developer PackageType unsupported on legacy/enterprise profile")
+            if handler:
+                handler(100)
+
+    async def _dummy_connect(udid=None, connection_type=None, *, autopair=False, timeout=8.0):
+        return _DummyClient()
+
+    orig_c, orig_a, orig_i = dm._connect_lockdown, dm.AfcService, dm.InstallationProxyService
+    dm._connect_lockdown, dm.AfcService, dm.InstallationProxyService = _dummy_connect, _DummyAfc, _DummyInst  # type: ignore[assignment]
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            ipa = Path(td) / "ent.ipa"
+            ipa.write_bytes(b"PK\x03\x04dummy")
+            asyncio.run(dm.install_signed_ipa(SAMPLE_UDID, ipa, package_type="Developer"))
+    finally:
+        dm._connect_lockdown, dm.AfcService, dm.InstallationProxyService = orig_c, orig_a, orig_i
+
+    assert tried_opts == [{"PackageType": "Developer"}, {}]
+    assert dm._norm_udid(SAMPLE_UDID) not in dm._ACTIVE_WIFI_OPS
+
+
+def test_v106_config_rcodesign_priority_vault_validation_and_api_bounds():
+    import core.config as cfg
+
+    # 1. rcodesign in a later root MUST beat zsign in an earlier root
+    with tempfile.TemporaryDirectory() as td:
+        r1 = Path(td) / "root1"
+        r2 = Path(td) / "root2"
+        (r1 / "bin").mkdir(parents=True)
+        (r2 / "bin").mkdir(parents=True)
+        (r1 / "bin" / "zsign.exe").write_bytes(b"z")
+        (r2 / "bin" / "rcodesign.exe").write_bytes(b"r")
+
+        orig_exe, orig_bundle, orig_bin, orig_proj = cfg.EXE_DIR, cfg.BUNDLE_DIR, cfg.BIN_DIR, cfg.PROJECT_ROOT
+        try:
+            cfg.EXE_DIR = r1
+            cfg.BUNDLE_DIR = r1
+            cfg.BIN_DIR = r2
+            cfg.PROJECT_ROOT = r2
+            kind, path = cfg.find_signer_binary()
+            assert kind == "rcodesign"
+            assert path is not None and path.endswith("rcodesign.exe")
+        finally:
+            cfg.EXE_DIR, cfg.BUNDLE_DIR, cfg.BIN_DIR, cfg.PROJECT_ROOT = orig_exe, orig_bundle, orig_bin, orig_proj
+
+    # 2. Vault rejects malformed base64 & empty DPAPI payload cleanly
+    for bad in ("dpapi:", "dpapi:!!!not-base64!!!", "plain:!!!not-base64!!!"):
+        try:
+            unprotect_secret(bad)
+            assert False, f"Expected ValueError for {bad}"
+        except ValueError:
+            pass
+
+    # 3. API input bounds and 1.0.6 version check
+    with TestClient(app) as client:
+        h = client.get("/api/health").json()
+        assert h["version"] == "1.0.6"
+        assert client.get("/api/jobs?limit=0").status_code == 422
+        assert client.get("/api/jobs?limit=999").status_code == 422
+        assert client.post(
+            "/api/jobs/sideload",
+            json={"ipa_path": "a.ipa", "device_udid": "u", "signing_mode": "invalid_mode"},
+        ).status_code == 422
+        assert client.patch(
+            "/api/shield/apps/fake-id",
+            json={"refresh_threshold_hours": 0},
+        ).status_code == 422
+        assert client.post(
+            "/api/accounts/login",
+            json={"email": "not-an-email", "password": "secret"},
+        ).status_code == 422

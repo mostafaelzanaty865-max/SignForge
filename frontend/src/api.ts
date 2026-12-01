@@ -192,7 +192,7 @@ export const api = {
   },
 
   deleteCertificate: (id: string) =>
-    req<{ ok: boolean }>(`/api/certificates/${id}`, { method: 'DELETE' }),
+    req<{ ok: boolean }>(`/api/certificates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   shieldStatus: () => req<ShieldResponse>('/api/shield/apps'),
 

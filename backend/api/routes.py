@@ -5,11 +5,11 @@ import ipaddress
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field, field_validator
 
 from core.anisette import (
@@ -105,40 +105,48 @@ def _prune_old_temp_uploads(max_age_seconds: float = 86400.0) -> None:
 
 
 class InspectPathRequest(BaseModel):
-    ipa_path: str
+    ipa_path: str = Field(min_length=1)
 
 
 class SideloadRequest(BaseModel):
-    ipa_path: str
-    device_udid: str
+    ipa_path: str = Field(min_length=1)
+    device_udid: str = Field(min_length=1)
     device_name: str | None = None
-    signing_mode: str = "apple_id"  # 'apple_id' or 'certificate'
+    signing_mode: Literal["apple_id", "certificate"] = "apple_id"
     account_id: str | None = None
     cert_id: str | None = None
     auto_refresh: bool = True
-    patch_options: dict[str, Any] = {}
+    patch_options: dict[str, Any] = Field(default_factory=dict)
 
 
 class AccountLoginRequest(BaseModel):
-    email: str
-    password: str
+    email: str = Field(min_length=3)
+    password: str = Field(min_length=1)
     save_password_for_auto_refresh: bool = True
+
+    @field_validator("email")
+    @classmethod
+    def _val_email(cls, v: str) -> str:
+        clean = v.strip()
+        if not clean or "@" not in clean:
+            raise ValueError("A valid Apple ID email address is required")
+        return clean
 
 
 class Account2FARequest(BaseModel):
-    challenge_id: str
-    code: str
-    mode: str | None = None  # 'trusted_device' or 'sms'
+    challenge_id: str = Field(min_length=1)
+    code: str = Field(min_length=1)
+    mode: Literal["trusted_device", "sms"] | None = None
     phone_id: int | None = None
 
 
 class Account2FAResendRequest(BaseModel):
-    challenge_id: str
+    challenge_id: str = Field(min_length=1)
     phone_id: int | None = None
 
 
 class UninstallRequest(BaseModel):
-    bundle_id: str
+    bundle_id: str = Field(min_length=1)
 
 
 class WifiSyncRequest(BaseModel):
@@ -147,12 +155,12 @@ class WifiSyncRequest(BaseModel):
 
 class ShieldAppPatchRequest(BaseModel):
     auto_refresh: bool | None = None
-    refresh_threshold_hours: int | None = None
+    refresh_threshold_hours: int | None = Field(default=None, ge=1, le=168)
 
 
 class DownloadEcosystemRequest(BaseModel):
-    url: str
-    filename: str
+    url: str = Field(min_length=1)
+    filename: str = Field(min_length=1)
 
 
 class SettingsPatchRequest(BaseModel):
@@ -193,7 +201,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "app": "SignForge",
-        "version": "1.0.5",
+        "version": "1.0.6",
         "signer": kind,
         "signer_ready": bool(path),
         "shield_daemon_running": shield_daemon.is_running,
@@ -203,8 +211,11 @@ async def health() -> dict[str, Any]:
 # --- Devices ---
 @router.get("/api/devices")
 async def api_list_devices() -> dict[str, Any]:
-    devices = await list_devices()
-    return {"devices": devices}
+    try:
+        devices = await list_devices()
+        return {"devices": devices}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to discover connected devices: {exc}")
 
 
 @router.post("/api/devices/{udid}/pair")
@@ -291,12 +302,15 @@ async def api_inspect_ipa_upload(file: UploadFile = File(...)) -> dict[str, Any]
 async def api_start_sideload(body: SideloadRequest) -> dict[str, Any]:
     if not Path(body.ipa_path).is_file():
         raise HTTPException(status_code=404, detail=f"IPA file not found: {body.ipa_path}")
-    job = await pipeline.start_sideload_job(body.model_dump())
-    return {"job": job}
+    try:
+        job = await pipeline.start_sideload_job(body.model_dump())
+        return {"job": job}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.get("/api/jobs")
-async def api_list_jobs(limit: int = 25) -> dict[str, Any]:
+async def api_list_jobs(limit: int = Query(default=25, ge=1, le=200)) -> dict[str, Any]:
     return {"jobs": db.list_jobs(limit=limit)}
 
 
@@ -327,10 +341,14 @@ async def api_account_login(body: AccountLoginRequest) -> dict[str, Any]:
     try:
         session = await apple.login(body.password)
     except AppleTwoFactorRequired as tfa:
+        try:
+            enc_pw = protect_secret(body.password)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to protect credentials in Windows vault: {exc}")
         challenge_id = str(uuid.uuid4())
         _PENDING_2FA[challenge_id] = {
             "pending": tfa.pending_session,
-            "encrypted_password": protect_secret(body.password),
+            "encrypted_password": enc_pw,
             "save_password": body.save_password_for_auto_refresh,
             "servers": servers,
             "created_at": time.monotonic(),
@@ -347,11 +365,15 @@ async def api_account_login(body: AccountLoginRequest) -> dict[str, Any]:
     except (AppleAuthError, Exception) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    return await _finalize_apple_account(
-        apple=apple,
-        session=session,
-        encrypted_password=protect_secret(body.password) if body.save_password_for_auto_refresh else None,
-    )
+    try:
+        enc_pw = protect_secret(body.password) if body.save_password_for_auto_refresh else None
+        return await _finalize_apple_account(
+            apple=apple,
+            session=session,
+            encrypted_password=enc_pw,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to save Apple ID session: {exc}")
 
 
 @router.post("/api/accounts/2fa/resend")
@@ -423,7 +445,11 @@ async def api_account_2fa(body: Account2FARequest) -> dict[str, Any]:
         if body.challenge_id not in _PENDING_2FA:
             raise HTTPException(status_code=404, detail="2FA challenge expired or not found")
         pending = entry["pending"]
-        password = unprotect_secret(entry["encrypted_password"])
+        try:
+            password = unprotect_secret(entry["encrypted_password"])
+        except Exception as exc:
+            _PENDING_2FA.pop(body.challenge_id, None)
+            raise HTTPException(status_code=400, detail=f"Could not unlock temporary 2FA session: {exc}")
         apple = AppleSession(email=pending["email"], anisette_servers=entry["servers"])
         mode = body.mode or pending.get("auth_mode") or "trusted_device"
         try:
@@ -443,11 +469,14 @@ async def api_account_2fa(body: Account2FARequest) -> dict[str, Any]:
             _PENDING_2FA.pop(body.challenge_id, None)
             raise HTTPException(status_code=400, detail=str(exc))
 
-    return await _finalize_apple_account(
-        apple=apple,
-        session=session,
-        encrypted_password=entry["encrypted_password"] if entry["save_password"] else None,
-    )
+    try:
+        return await _finalize_apple_account(
+            apple=apple,
+            session=session,
+            encrypted_password=entry["encrypted_password"] if entry["save_password"] else None,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to save Apple ID session: {exc}")
 
 
 @router.post("/api/accounts/{account_id}/sync")
@@ -472,12 +501,15 @@ async def api_sync_account(account_id: str) -> dict[str, Any]:
         "token": apple.token,
         "expiry": apple.expiry,
     }
-    return await _finalize_apple_account(
-        apple=apple,
-        session=session_data,
-        encrypted_password=acc.get("encrypted_secret_blob"),
-        prefetched_teams=teams,
-    )
+    try:
+        return await _finalize_apple_account(
+            apple=apple,
+            session=session_data,
+            encrypted_password=acc.get("encrypted_secret_blob"),
+            prefetched_teams=teams,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to save synced account metadata: {exc}")
 
 
 async def _finalize_apple_account(
@@ -525,16 +557,10 @@ async def _finalize_apple_account(
 
 @router.delete("/api/accounts/{account_id}")
 async def api_delete_account(account_id: str) -> dict[str, Any]:
+    # Atomically deletes account and pauses auto-refresh on tracked apps in one SQLite transaction
     deleted = db.delete_account(account_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Account not found")
-    # Pause auto-refresh for apps tied to the removed account so the daemon won't error-loop
-    for app in db.list_tracked_apps():
-        if app.get("account_id") == account_id and app.get("auto_refresh"):
-            db.update_tracked_app_fields(
-                app["id"],
-                {"auto_refresh": False, "last_error": "Linked Apple ID was removed"},
-            )
     return {"ok": True}
 
 
@@ -621,19 +647,28 @@ async def api_delete_certificate(cert_id: str) -> dict[str, Any]:
 # --- 7-Day Renewal Shield ---
 @router.get("/api/shield/apps")
 async def api_shield_apps() -> dict[str, Any]:
-    return await shield_daemon.get_unified_shield_view()
+    try:
+        return await shield_daemon.get_unified_shield_view()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load 7-Day Shield status: {exc}")
 
 
 @router.post("/api/shield/refresh-all")
 async def api_shield_refresh_all() -> dict[str, Any]:
-    return await shield_daemon.scan_and_refresh_due(trigger_auto=True, manual=True)
+    try:
+        return await shield_daemon.scan_and_refresh_due(trigger_auto=True, manual=True)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Shield scan failed: {exc}")
 
 
 @router.post("/api/shield/refresh/{app_id}")
 async def api_shield_refresh_one(app_id: str) -> dict[str, Any]:
-    job = await shield_daemon.refresh_single_app(app_id)
+    try:
+        job = await shield_daemon.refresh_single_app(app_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if not job:
-        raise HTTPException(status_code=400, detail="App cannot be refreshed (not tracked by SignForge or cached IPA missing)")
+        raise HTTPException(status_code=400, detail="App cannot be refreshed (already refreshing, not tracked by SignForge, or cached IPA missing)")
     return {"job": job}
 
 
@@ -683,7 +718,10 @@ async def api_patch_settings(body: SettingsPatchRequest) -> dict[str, Any]:
 # --- Zero-PC Mode (SideStore + LiveContainer + Pairing Files) ---
 @router.get("/api/zeropc/status")
 async def api_zeropc_status() -> dict[str, Any]:
-    return await get_zeropc_status()
+    try:
+        return await get_zeropc_status()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load Zero-PC status: {exc}")
 
 
 @router.post("/api/zeropc/export-pairing/{udid}")
@@ -707,14 +745,20 @@ async def api_zeropc_download_ipa(body: DownloadEcosystemRequest) -> dict[str, A
 # --- System Doctor & Anisette ---
 @router.get("/api/doctor/run")
 async def api_doctor_run() -> dict[str, Any]:
-    return await run_diagnostics()
+    try:
+        return await run_diagnostics()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Diagnostics failed: {exc}")
 
 
 @router.get("/api/anisette/probe")
 async def api_anisette_probe() -> dict[str, Any]:
-    settings = db.get_settings()
-    servers = settings.get("anisette_servers") or []
-    return {"servers": await probe_anisette_servers(servers)}
+    try:
+        settings = db.get_settings()
+        servers = settings.get("anisette_servers") or []
+        return {"servers": await probe_anisette_servers(servers)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Anisette probe failed: {exc}")
 
 
 @router.get("/api/anisette/identity")
@@ -754,6 +798,8 @@ async def ws_events(ws: WebSocket) -> None:
             except asyncio.TimeoutError:
                 await asyncio.wait_for(ws.send_json({"type": "ping"}), timeout=5.0)
     except WebSocketDisconnect:
-        event_bus.disconnect(ws)
+        pass
     except Exception:
+        pass
+    finally:
         event_bus.disconnect(ws)

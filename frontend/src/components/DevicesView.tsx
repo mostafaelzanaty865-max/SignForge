@@ -142,10 +142,34 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
     }
   }
 
-  function handleCopyUdid(udid: string) {
-    navigator.clipboard.writeText(udid).catch(() => {})
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 1800)
+  async function handleCopyUdid(udid: string) {
+    let ok = false
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(udid)
+        ok = true
+      }
+    } catch {
+      ok = false
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea')
+        ta.value = udid
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        ok = document.execCommand('copy')
+        document.body.removeChild(ta)
+      } catch {
+        ok = false
+      }
+    }
+    if (ok) {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    }
   }
 
   const visibleApps = (appsData?.apps || []).filter((a) =>

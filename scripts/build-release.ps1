@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.0"
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,6 +9,15 @@ $BackendDir = Join-Path $Root "backend"
 $TauriDir = Join-Path $Root "src-tauri"
 $ReleaseRoot = Join-Path $Root "release"
 $BundleDir = Join-Path $ReleaseRoot "SignForge-Windows-x64"
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $tauriConf = Get-Content (Join-Path $TauriDir "tauri.conf.json") -Raw | ConvertFrom-Json
+    $Version = [string]$tauriConf.version
+}
+$Version = $Version.Trim().TrimStart("v")
+if ($Version -notmatch '^\d+\.\d+\.\d+([-\.][0-9A-Za-z\.]+)?$') {
+    throw "Invalid release version '$Version'. Expected semver such as 1.0.6."
+}
 $ZipOut = Join-Path $ReleaseRoot "SignForge-v$Version-Windows-x64-Portable.zip"
 
 function Invoke-Native {
@@ -31,11 +40,12 @@ function Invoke-Native {
     return $code
 }
 
-Write-Host "[1/4] Building React + TypeScript frontend..." -ForegroundColor Cyan
+Write-Host "[1/4] Building React + TypeScript frontend (v$Version)..." -ForegroundColor Cyan
 Push-Location $FrontendDir
 try {
     $ciCode = Invoke-Native -FilePath "npm" -Arguments @("ci", "--no-audit", "--no-fund") -AllowFailure
     if ($ciCode -ne 0) {
+        Write-Warning "npm ci failed (exit $ciCode); falling back to npm install."
         Invoke-Native -FilePath "npm" -Arguments @("install", "--no-audit", "--no-fund") | Out-Null
     }
     Invoke-Native -FilePath "npm" -Arguments @("run", "build") | Out-Null
@@ -46,6 +56,7 @@ try {
 Write-Host "[2/4] Bundling standalone Python engine with PyInstaller..." -ForegroundColor Cyan
 Push-Location $BackendDir
 try {
+    Invoke-Native -FilePath "uv" -Arguments @("sync", "--dev", "--locked") | Out-Null
     Invoke-Native -FilePath "uv" -Arguments @("run", "pyinstaller", "--clean", "--noconfirm", "signforge_engine.spec") | Out-Null
 } finally {
     Pop-Location
@@ -66,11 +77,13 @@ New-Item -ItemType Directory -Path (Join-Path $BundleDir "bin") -Force | Out-Nul
 
 Copy-Item (Join-Path $TauriDir "target\release\signforge.exe") (Join-Path $BundleDir "signforge.exe")
 Copy-Item -Recurse (Join-Path $BackendDir "dist\signforge-engine") (Join-Path $BundleDir "engine")
-if (Test-Path (Join-Path $Root "LICENSE")) {
-    Copy-Item (Join-Path $Root "LICENSE") (Join-Path $BundleDir "LICENSE")
-}
-if (Test-Path (Join-Path $Root "README.md")) {
-    Copy-Item (Join-Path $Root "README.md") (Join-Path $BundleDir "README.md")
+
+foreach ($docFile in @("LICENSE", "README.md")) {
+    $docSrc = Join-Path $Root $docFile
+    if (-not (Test-Path $docSrc)) {
+        throw "Required release file missing: $docSrc"
+    }
+    Copy-Item $docSrc (Join-Path $BundleDir $docFile)
 }
 
 $RcodesignCandidates = @(
@@ -81,15 +94,24 @@ $Rcodesign = $RcodesignCandidates | Where-Object { Test-Path $_ } | Select-Objec
 if (-not $Rcodesign) {
     throw "rcodesign.exe not found in bin/. Install via: cargo install apple-codesign --root bin"
 }
-Copy-Item $Rcodesign (Join-Path $BundleDir "bin\rcodesign.exe")
+$BundleRcodesign = Join-Path $BundleDir "bin\rcodesign.exe"
+Copy-Item $Rcodesign $BundleRcodesign
 
 # Bundle MSVC runtime DLLs beside rcodesign.exe so clean Windows 10/11 PCs without VC++ Redist can sign!
 foreach ($dllName in @("VCRUNTIME140.dll", "VCRUNTIME140_1.dll")) {
-    $dllSrc = Join-Path $BundleDir "engine\_internal\$dllName"
-    if (Test-Path $dllSrc) {
+    $dllCandidates = @(
+        (Join-Path $BundleDir "engine\_internal\$dllName"),
+        (Join-Path $env:SystemRoot "System32\$dllName")
+    )
+    $dllSrc = $dllCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($dllSrc) {
         Copy-Item $dllSrc (Join-Path $BundleDir "bin\$dllName") -Force
     }
 }
+if (-not (Test-Path (Join-Path $BundleDir "bin\VCRUNTIME140.dll"))) {
+    throw "Required runtime DLL missing from bundle: bin\VCRUNTIME140.dll"
+}
+Invoke-Native -FilePath $BundleRcodesign -Arguments @("--version") | Out-Null
 
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 Add-Type -AssemblyName System.IO.Compression.FileSystem

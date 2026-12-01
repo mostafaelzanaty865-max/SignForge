@@ -51,8 +51,11 @@ export default function App() {
   const [refreshingDevices, setRefreshingDevices] = useState(false)
 
   const activeJobRef = useRef<SideloadJob | null>(null)
-  activeJobRef.current = activeJob
   const wsOpenRef = useRef(false)
+
+  useEffect(() => {
+    activeJobRef.current = activeJob
+  }, [activeJob])
 
   const isJobActive =
     activeJob?.status === 'running' || activeJob?.status === 'queued'
@@ -83,16 +86,25 @@ export default function App() {
   const handleSetSigningMode = useCallback(
     (nextMode: 'apple_id' | 'certificate') => {
       setSigningMode(nextMode)
-      if (activeIpa && nextMode === 'apple_id') {
+      if (activeIpa) {
         setPatch((prev) => ({
           ...prev,
-          strip_plugins: prev.strip_plugins || activeIpa.app_extensions_count > 0,
-          strip_watch: prev.strip_watch || activeIpa.has_watch_app,
+          strip_plugins: nextMode === 'apple_id' ? activeIpa.app_extensions_count > 0 : false,
+          strip_watch: nextMode === 'apple_id' ? activeIpa.has_watch_app : false,
         }))
       }
     },
     [activeIpa],
   )
+
+  const reloadShield = useCallback(async () => {
+    try {
+      const res = await api.shieldStatus()
+      setShield(res)
+    } catch {
+      // ignore transient shield polling errors
+    }
+  }, [])
 
   const loadDevices = useCallback(async () => {
     setRefreshingDevices(true)
@@ -268,7 +280,7 @@ export default function App() {
               <span className="sf-keycap hidden sm:inline-block" dir="ltr">
                 {primaryDevice.model_name}
                 {primaryDevice.ios_version ? ` · iOS ${primaryDevice.ios_version}` : ''}
-                {!primaryDevice.paired ? ' · Untrusted' : ''}
+                {!primaryDevice.paired ? ` · ${t.untrustedLabel}` : ''}
               </span>
             )}
           </div>
@@ -340,7 +352,7 @@ export default function App() {
             )}
 
             {activeTab === 'shield' && (
-              <ShieldView lang={lang} shield={shield} onReload={loadCoreState} />
+              <ShieldView lang={lang} shield={shield} onReload={reloadShield} />
             )}
 
             {activeTab === 'devices' && (
@@ -372,8 +384,9 @@ export default function App() {
             {activeTab === 'doctor' && (
               <DoctorView
                 lang={lang}
+                engineOnline={engineOnline}
                 currentAnisetteUrl={shield?.settings.anisette_url || 'https://ani.jkcoxson.com'}
-                onAnisetteChanged={loadCoreState}
+                onAnisetteChanged={reloadShield}
               />
             )}
           </div>

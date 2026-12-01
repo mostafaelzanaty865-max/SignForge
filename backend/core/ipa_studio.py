@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import os
 import plistlib
 import shutil
+import stat
 import struct
 import zipfile
 import zlib
@@ -13,10 +15,55 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 _MACHO_CPU_TYPES = {
     0x0100000C: "arm64",
+    0x0200000C: "arm64_32",
     0x0000000C: "armv7",
     0x01000007: "x86_64",
     0x00000007: "i386",
 }
+
+
+def _as_list(val: Any) -> list[Any]:
+    if isinstance(val, (list, tuple)):
+        return list(val)
+    return [val] if val is not None else []
+
+
+def _format_macho_cpu(cputype: int, cpusubtype: int = 0) -> str:
+    if cputype == 0x0100000C and (cpusubtype & 0x00FFFFFF) == 2:
+        return "arm64e"
+    return _MACHO_CPU_TYPES.get(cputype, hex(cputype))
+
+
+def dump_plist_preserving_format(raw_bytes: bytes, data: dict[str, Any]) -> bytes:
+    """Serialize plist preserving bplist00 format and safely falling back to binary if XML fails."""
+    if raw_bytes.startswith(b"bplist00"):
+        return plistlib.dumps(data, fmt=plistlib.FMT_BINARY)
+    try:
+        return plistlib.dumps(data, fmt=plistlib.FMT_XML)
+    except (ValueError, TypeError):
+        return plistlib.dumps(data, fmt=plistlib.FMT_BINARY)
+
+
+def _remove_path(target: Path) -> None:
+    """Remove a file, symlink, or directory tree safely on Windows (including read-only entries)."""
+    if not target.exists() and not target.is_symlink():
+        return
+    if target.is_symlink() or target.is_file():
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        target.unlink(missing_ok=True)
+        return
+
+    def _on_rm_error(func: Any, path_str: str, _exc: Any) -> None:
+        try:
+            os.chmod(path_str, stat.S_IWRITE | stat.S_IREAD)
+            func(path_str)
+        except OSError:
+            pass
+
+    shutil.rmtree(target, onerror=_on_rm_error)
 
 
 def _paeth(a: int, b: int, c: int) -> int:
@@ -165,26 +212,28 @@ def parse_macho_architectures(header_bytes: bytes) -> list[str]:
     magic = struct.unpack_from(">I", header_bytes, 0)[0]
     archs: list[str] = []
 
-    if magic == 0xCAFEBABE:  # Universal FAT (big-endian)
-        nfat = struct.unpack_from(">I", header_bytes, 4)[0]
-        for i in range(min(nfat, 8)):
+    if magic in (0xCAFEBABE, 0xBEBAFECA):  # Universal FAT32 (big / little endian, 20-byte records)
+        endian = ">" if magic == 0xCAFEBABE else "<"
+        nfat = struct.unpack_from(f"{endian}I", header_bytes, 4)[0]
+        for i in range(min(nfat, 16)):
             off = 8 + i * 20
             if off + 8 <= len(header_bytes):
-                cputype = struct.unpack_from(">I", header_bytes, off)[0]
-                archs.append(_MACHO_CPU_TYPES.get(cputype, hex(cputype)))
-    elif magic == 0xBEBAFECA:  # Universal FAT (little-endian)
-        nfat = struct.unpack_from("<I", header_bytes, 4)[0]
-        for i in range(min(nfat, 8)):
-            off = 8 + i * 20
+                cputype, cpusubtype = struct.unpack_from(f"{endian}II", header_bytes, off)
+                archs.append(_format_macho_cpu(cputype, cpusubtype))
+    elif magic in (0xCAFEBABF, 0xBFBAFECA):  # Universal FAT64 (big / little endian, 32-byte records)
+        endian = ">" if magic == 0xCAFEBABF else "<"
+        nfat = struct.unpack_from(f"{endian}I", header_bytes, 4)[0]
+        for i in range(min(nfat, 16)):
+            off = 8 + i * 32
             if off + 8 <= len(header_bytes):
-                cputype = struct.unpack_from("<I", header_bytes, off)[0]
-                archs.append(_MACHO_CPU_TYPES.get(cputype, hex(cputype)))
+                cputype, cpusubtype = struct.unpack_from(f"{endian}II", header_bytes, off)
+                archs.append(_format_macho_cpu(cputype, cpusubtype))
     elif magic in (0xCFFAEDFE, 0xCEFAEDFE):  # Little-endian Mach-O 64/32
-        cputype = struct.unpack_from("<I", header_bytes, 4)[0]
-        archs.append(_MACHO_CPU_TYPES.get(cputype, hex(cputype)))
+        cputype, cpusubtype = struct.unpack_from("<II", header_bytes, 4)
+        archs.append(_format_macho_cpu(cputype, cpusubtype))
     elif magic in (0xFEEDFACF, 0xFEEDFACE):  # Big-endian Mach-O 64/32
-        cputype = struct.unpack_from(">I", header_bytes, 4)[0]
-        archs.append(_MACHO_CPU_TYPES.get(cputype, hex(cputype)))
+        cputype, cpusubtype = struct.unpack_from(">II", header_bytes, 4)
+        archs.append(_format_macho_cpu(cputype, cpusubtype))
 
     return list(dict.fromkeys(archs))
 
@@ -217,9 +266,11 @@ def inspect_ipa(ipa_path: str | Path) -> dict[str, Any]:
             raise ValueError(f"Missing Info.plist inside {app_prefix}")
 
         plist = plistlib.loads(zf.read(info_plist_member))
-        executable_name = plist.get("CFBundleExecutable", "")
+        if not isinstance(plist, dict):
+            raise ValueError(f"Invalid Info.plist inside {app_prefix}: root element is not a dictionary")
+        executable_name = str(plist.get("CFBundleExecutable") or "")
         archs: list[str] = []
-        if executable_name and (app_prefix + executable_name) in names:
+        if executable_name and (app_prefix + executable_name) in names_set:
             with zf.open(app_prefix + executable_name) as exe_fp:
                 archs = parse_macho_architectures(exe_fp.read(512))
 
@@ -237,17 +288,46 @@ def inspect_ipa(ipa_path: str | Path) -> dict[str, Any]:
                 if n.startswith(app_prefix + "PlugIns/") and n != app_prefix + "PlugIns/"
             }
         )
-        has_watch = any(n.startswith(app_prefix + "Watch/") for n in names)
+        watch_prefix = app_prefix + "Watch/"
+        watch_apps = sorted(
+            {
+                n[len(watch_prefix) :].split("/")[0]
+                for n in names
+                if n.startswith(watch_prefix)
+                and n[len(watch_prefix) :].split("/")[0].endswith(".app")
+                and not n[len(watch_prefix) :].split("/")[0].startswith("._")
+            }
+        )
+        watch_appex = sorted(
+            {
+                "/".join(n[len(watch_prefix) :].split("/")[:3])
+                for n in names
+                if n.startswith(watch_prefix)
+                and len(n[len(watch_prefix) :].split("/")) >= 3
+                and n[len(watch_prefix) :].split("/")[1] == "PlugIns"
+                and n[len(watch_prefix) :].split("/")[2].endswith(".appex")
+            }
+        )
+        has_watch = bool(watch_apps) or any(n.startswith(watch_prefix) for n in names)
 
         # Find highest resolution app icon PNG in root of .app (checking Info.plist CFBundleIcons too)
         icon_b64: str | None = None
         plist_icon_prefixes: list[str] = []
         for icons_key in ("CFBundleIcons", "CFBundleIcons~ipad"):
-            primary = (plist.get(icons_key) or {}).get("CFBundlePrimaryIcon") or {}
-            plist_icon_prefixes.extend(str(x) for x in (primary.get("CFBundleIconFiles") or []))
+            icons_dict = plist.get(icons_key)
+            if not isinstance(icons_dict, dict):
+                continue
+            primary = icons_dict.get("CFBundlePrimaryIcon")
+            if not isinstance(primary, dict):
+                continue
+            raw_files = primary.get("CFBundleIconFiles")
+            if isinstance(raw_files, str) and raw_files.strip():
+                plist_icon_prefixes.append(raw_files.strip())
+            elif isinstance(raw_files, (list, tuple)):
+                plist_icon_prefixes.extend(str(x) for x in raw_files if x)
             icon_name = primary.get("CFBundleIconName")
-            if icon_name:
-                plist_icon_prefixes.append(str(icon_name))
+            if isinstance(icon_name, str) and icon_name.strip():
+                plist_icon_prefixes.append(icon_name.strip())
 
         icon_candidates = [
             n
@@ -283,8 +363,9 @@ def inspect_ipa(ipa_path: str | Path) -> dict[str, Any]:
             or Path(app_prefix.rstrip("/")).stem
         )
 
-        # Calculate estimated App ID slots required (main app + each .appex plugin)
+        # Calculate estimated App ID slots required (main app + each .appex plugin + Watch app/extensions)
         appex_plugins = [p for p in plugins if p.endswith(".appex")]
+        watch_slot_count = len(watch_apps) + len(watch_appex)
 
         return {
             "file_path": str(path.resolve()),
@@ -298,13 +379,14 @@ def inspect_ipa(ipa_path: str | Path) -> dict[str, Any]:
             "minimum_os_version": str(plist.get("MinimumOSVersion", "14.0")),
             "executable": str(executable_name),
             "architectures": archs,
-            "device_family": list(plist.get("UIDeviceFamily") or []),
+            "device_family": _as_list(plist.get("UIDeviceFamily")),
             "file_sharing_enabled": bool(plist.get("UIFileSharingEnabled", False)),
-            "supported_devices": list(plist.get("UISupportedDevices") or []),
+            "supported_devices": _as_list(plist.get("UISupportedDevices")),
             "frameworks": frameworks,
             "plugins": plugins,
             "app_extensions_count": len(appex_plugins),
-            "estimated_app_ids_needed": 1 + len(appex_plugins),
+            "watch_bundles_count": watch_slot_count,
+            "estimated_app_ids_needed": 1 + len(appex_plugins) + watch_slot_count,
             "has_watch_app": has_watch,
             "icon_b64": icon_b64,
         }
@@ -320,7 +402,10 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
         raise FileNotFoundError(f"Info.plist not found in {app_path}")
 
     applied: list[str] = []
-    plist = plistlib.loads(info_path.read_bytes())
+    raw_info_bytes = info_path.read_bytes()
+    plist = plistlib.loads(raw_info_bytes)
+    if not isinstance(plist, dict):
+        raise ValueError(f"Invalid Info.plist in {app_path}: root element is not a dictionary")
 
     new_name = (options.get("display_name") or "").strip()
     if new_name:
@@ -339,12 +424,15 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
             if plugins_dir.is_dir():
                 for ext_plist_path in plugins_dir.glob("*.appex/Info.plist"):
                     try:
-                        ext_plist = plistlib.loads(ext_plist_path.read_bytes())
+                        ext_raw = ext_plist_path.read_bytes()
+                        ext_plist = plistlib.loads(ext_raw)
+                        if not isinstance(ext_plist, dict):
+                            continue
                         ext_bid = str(ext_plist.get("CFBundleIdentifier") or "")
                         if old_bundle_id and ext_bid.lower().startswith(old_bundle_id.lower() + "."):
                             suffix = ext_bid[len(old_bundle_id) :]
                             ext_plist["CFBundleIdentifier"] = new_bundle_id + suffix
-                            ext_plist_path.write_bytes(plistlib.dumps(ext_plist, fmt=plistlib.FMT_XML))
+                            ext_plist_path.write_bytes(dump_plist_preserving_format(ext_raw, ext_plist))
                     except Exception:
                         continue
         if not options.get("strip_watch"):
@@ -352,13 +440,16 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
             if watch_dir.is_dir():
                 for w_plist_path in watch_dir.glob("*.app/Info.plist"):
                     try:
-                        w_plist = plistlib.loads(w_plist_path.read_bytes())
+                        w_raw = w_plist_path.read_bytes()
+                        w_plist = plistlib.loads(w_raw)
+                        if not isinstance(w_plist, dict):
+                            continue
                         if "WKCompanionAppBundleIdentifier" in w_plist:
                             w_plist["WKCompanionAppBundleIdentifier"] = new_bundle_id
                         w_bid = str(w_plist.get("CFBundleIdentifier") or "")
                         if old_bundle_id and w_bid.lower().startswith(old_bundle_id.lower() + "."):
                             w_plist["CFBundleIdentifier"] = new_bundle_id + w_bid[len(old_bundle_id) :]
-                        w_plist_path.write_bytes(plistlib.dumps(w_plist, fmt=plistlib.FMT_XML))
+                        w_plist_path.write_bytes(dump_plist_preserving_format(w_raw, w_plist))
                     except Exception:
                         continue
 
@@ -385,14 +476,14 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
 
     if options.get("strip_plugins"):
         plugins_dir = app_path / "PlugIns"
-        if plugins_dir.exists():
-            shutil.rmtree(plugins_dir)
+        if plugins_dir.exists() or plugins_dir.is_symlink():
+            _remove_path(plugins_dir)
             applied.append("Stripped PlugIns/ app extensions (saves weekly App IDs)")
 
     if options.get("strip_watch"):
         watch_dir = app_path / "Watch"
-        if watch_dir.exists():
-            shutil.rmtree(watch_dir)
+        if watch_dir.exists() or watch_dir.is_symlink():
+            _remove_path(watch_dir)
             applied.append("Stripped Watch/ companion bundle")
 
     inject_paths = options.get("inject_dylibs") or []
@@ -400,19 +491,39 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
         fw_dir = app_path / "Frameworks"
         fw_dir.mkdir(exist_ok=True)
         for src_str in inject_paths:
-            src = Path(src_str)
-            if not src.exists():
+            if not isinstance(src_str, str) or not src_str.strip():
                 continue
-            dst = fw_dir / src.name
+            src = Path(src_str.strip())
+            if not src.exists():
+                raise FileNotFoundError(f"Inject payload not found: {src}")
+            low_name = src.name.lower()
             if src.is_dir():
-                if dst.exists():
-                    shutil.rmtree(dst)
+                if not low_name.endswith(".framework"):
+                    raise ValueError(f"Unsupported directory inject payload (expected .framework): {src.name}")
+            else:
+                if not low_name.endswith(".dylib"):
+                    raise ValueError(f"Unsupported file inject payload (expected .dylib): {src.name}")
+            dst = fw_dir / src.name
+            if dst.exists() or dst.is_symlink():
+                _remove_path(dst)
+            if src.is_dir():
                 shutil.copytree(src, dst)
+                for item in dst.rglob("*"):
+                    try:
+                        os.chmod(item, 0o777 if item.is_dir() else 0o666)
+                    except OSError:
+                        pass
             else:
                 shutil.copy2(src, dst)
-            applied.append(f"Embedded tweak payload -> Frameworks/{src.name}")
+                try:
+                    os.chmod(dst, 0o666)
+                except OSError:
+                    pass
+            applied.append(
+                f"Copied payload into Frameworks/{src.name} (embedded for signing; requires LC_LOAD_DYLIB or host loader)"
+            )
 
-    info_path.write_bytes(plistlib.dumps(plist, fmt=plistlib.FMT_XML))
+    info_path.write_bytes(dump_plist_preserving_format(raw_info_bytes, plist))
     return applied
 
 

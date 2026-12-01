@@ -39,8 +39,20 @@ hiddenimports = (
             and "restore" not in name
         ),
     )
-    + collect_submodules("srp")
-    + ["cryptography", "httpx", "anyio", "h11", "multipart", "python_multipart"]
+    + collect_submodules("srp", filter=lambda name: "test" not in name)
+    + [
+        "cryptography",
+        "httpx",
+        "httpcore",
+        "certifi",
+        "pydantic",
+        "pydantic_core",
+        "anyio",
+        "anyio._backends._asyncio",
+        "h11",
+        "multipart",
+        "python_multipart",
+    ]
 )
 
 binaries = []
@@ -48,7 +60,7 @@ for pkg in ("cryptography", "pytun_pmd3", "srp"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
-    hiddenimports += h
+    hiddenimports += [m for m in h if m != "srp.test_srp"]
 
 a = Analysis(
     ["main.py"],
@@ -67,6 +79,8 @@ a = Analysis(
         "IPython",
         "jedi",
         "parso",
+        "pytest",
+        "srp.test_srp",
         "pymobiledevice3.cli",
         "pymobiledevice3.remote.core_device.vnc_server",
     ],

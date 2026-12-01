@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,7 @@ use tauri::{
 struct BackendState {
     child: Mutex<Option<Child>>,
     port: u16,
+    backend_ready: AtomicBool,
     #[cfg(target_os = "windows")]
     _job_handle: isize,
 }
@@ -165,12 +167,19 @@ fn check_signforge_health(port: u16) -> bool {
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
-    let mut buf = [0u8; 1024];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return false,
-    };
-    let text = String::from_utf8_lossy(&buf[..n]);
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => break,
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf[..total]);
     text.contains("200 OK") && text.contains("SignForge")
 }
 
@@ -233,10 +242,10 @@ fn find_dev_backend_dir() -> Option<PathBuf> {
     None
 }
 
-fn spawn_backend_if_needed() -> (Option<Child>, u16, isize) {
+fn spawn_backend_if_needed() -> (Option<Child>, u16, isize, Result<(), String>) {
     let (port, already_running) = pick_available_port();
     if already_running {
-        return (None, port, 0);
+        return (None, port, 0, Ok(()));
     }
 
     let port_str = port.to_string();
@@ -271,7 +280,12 @@ fn spawn_backend_if_needed() -> (Option<Child>, u16, isize) {
         c.current_dir(&backend_dir);
         c
     } else {
-        return (None, port, 0);
+        return (
+            None,
+            port,
+            0,
+            Err("SignForge Engine executable (engine/signforge-engine.exe) was not found next to SignForge.exe.".to_string()),
+        );
     };
 
     #[cfg(target_os = "windows")]
@@ -279,7 +293,14 @@ fn spawn_backend_if_needed() -> (Option<Child>, u16, isize) {
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(_) => return (None, port, 0),
+        Err(e) => {
+            return (
+                None,
+                port,
+                0,
+                Err(format!("Could not launch SignForge Engine process: {}", e)),
+            );
+        }
     };
 
     #[cfg(target_os = "windows")]
@@ -287,19 +308,72 @@ fn spawn_backend_if_needed() -> (Option<Child>, u16, isize) {
     #[cfg(not(target_os = "windows"))]
     let job_handle: isize = 0;
 
+    let mut healthy = false;
+    let mut exit_reason: Option<String> = None;
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if check_signforge_health(port) {
+            healthy = true;
             break;
         }
         // Fail fast if engine exited unexpectedly instead of stalling 30s with no UI
-        if let Ok(Some(_)) = child.try_wait() {
+        if let Ok(Some(status)) = child.try_wait() {
+            exit_reason = Some(format!(
+                "SignForge Engine exited unexpectedly before becoming ready ({}).",
+                status
+            ));
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    (Some(child), port, job_handle)
+    if healthy {
+        (Some(child), port, job_handle, Ok(()))
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let reason = exit_reason.unwrap_or_else(|| {
+            format!(
+                "SignForge Engine did not respond on 127.0.0.1:{} within 30 seconds.",
+                port
+            )
+        });
+        (None, port, job_handle, Err(reason))
+    }
+}
+
+fn build_startup_error_data_url(reason: &str) -> String {
+    let escaped = reason
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let html = format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>SignForge Startup Error</title>
+<style>body{{margin:0;background:#0d0e11;color:#f3f4f6;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;box-sizing:border-box}}
+.card{{max-width:560px;width:100%;background:#16181d;border:1px solid #2b2f3a;border-radius:14px;padding:28px}}
+h1{{margin:0 0 10px;font-size:20px;color:#fff}}p{{margin:0 0 12px;color:#a1a7b3;line-height:1.6;font-size:14px}}
+.ar{{direction:rtl;text-align:right;border-top:1px solid #262a34;padding-top:14px;margin-top:16px}}
+code{{display:block;background:#0b0c0f;border:1px solid #262a34;border-radius:8px;padding:10px 12px;color:#fca5a5;font-size:12px;word-break:break-word;margin:10px 0}}</style></head>
+<body><div class="card"><h1>SignForge Engine Failed to Start</h1>
+<p>The local signing engine could not initialize. Close this window, check your antivirus or Windows Defender exclusions, and inspect <b>%LOCALAPPDATA%\SignForge\engine.log</b> for details.</p>
+<code>{escaped}</code>
+<div class="ar"><h1>تعذر تشغيل محرك SignForge</h1>
+<p>لم يتمكن المحرك المحلي من البدء. أغلق هذه النافذة، وتأكد من عدم حظر الملف من برنامج الحماية، وراجع ملف السجل <b>%LOCALAPPDATA%\SignForge\engine.log</b>.</p>
+</div></div></body></html>"#
+    );
+    let mut encoded = String::with_capacity(html.len() * 2);
+    for b in html.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(*b as char);
+            }
+            _ => {
+                encoded.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    format!("data:text/html;charset=utf-8,{}", encoded)
 }
 
 fn trigger_shield_refresh(port: u16) {
@@ -332,18 +406,28 @@ fn main() {
         None => return,
     };
 
-    let (backend_child, active_port, job_handle) = spawn_backend_if_needed();
+    let (backend_child, active_port, job_handle, startup_result) = spawn_backend_if_needed();
+    let is_ready = startup_result.is_ok();
+    let startup_err = startup_result.err();
 
     tauri::Builder::default()
         .manage(BackendState {
             child: Mutex::new(backend_child),
             port: active_port,
+            backend_ready: AtomicBool::new(is_ready),
             #[cfg(target_os = "windows")]
             _job_handle: job_handle,
         })
         .setup(move |app| {
-            // If engine fell back to a non-default port, navigate the main window to it cleanly
-            if active_port != DEFAULT_PORT {
+            if let Some(ref err_msg) = startup_err {
+                if let Some(win) = app.get_webview_window("main") {
+                    let data_url = build_startup_error_data_url(err_msg);
+                    if let Ok(url) = Url::parse(&data_url) {
+                        let _ = win.navigate(url);
+                    }
+                }
+            } else if active_port != DEFAULT_PORT {
+                // If engine fell back to a non-default port, navigate the main window to it cleanly
                 if let Some(win) = app.get_webview_window("main") {
                     if let Ok(url) = Url::parse(&format!("http://127.0.0.1:{}", active_port)) {
                         let _ = win.navigate(url);
@@ -362,8 +446,11 @@ fn main() {
             let quit_i = MenuItem::with_id(app, "quit", "Quit SignForge", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_i, &refresh_i, &quit_i])?;
 
-            let _tray = TrayIconBuilder::new()
-                .icon(app.default_window_icon().unwrap().clone())
+            let mut tray_builder = TrayIconBuilder::new();
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _tray = tray_builder
                 .menu(&menu)
                 .tooltip("SignForge — 7-Day Renewal Shield")
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -375,8 +462,10 @@ fn main() {
                         }
                     }
                     "refresh" => {
-                        let port = app.state::<BackendState>().port;
-                        trigger_shield_refresh(port);
+                        let state = app.state::<BackendState>();
+                        if state.backend_ready.load(Ordering::Relaxed) {
+                            trigger_shield_refresh(state.port);
+                        }
                     }
                     "quit" => {
                         kill_owned_backend(&app.state::<BackendState>());
@@ -404,10 +493,17 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Hide to tray on close so 7-Day Auto-Refresh Shield keeps running
+            // Hide to tray on close only when the engine is actually healthy;
+            // if startup failed, let the user close the diagnostic window normally.
             if let WindowEvent::CloseRequested { api, .. } = event {
-                let _ = window.hide();
-                api.prevent_close();
+                let ready = window
+                    .state::<BackendState>()
+                    .backend_ready
+                    .load(Ordering::Relaxed);
+                if ready {
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
             }
         })
         .build(tauri::generate_context!())

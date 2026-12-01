@@ -173,7 +173,7 @@ export function Sidebar({
                 <span>
                   {primaryDevice.paired
                     ? `iOS ${primaryDevice.ios_version || '—'}`
-                    : 'Untrusted'}
+                    : t.untrustedLabel}
                 </span>
                 <span>
                   {primaryDevice.battery_level !== null ? `${primaryDevice.battery_level}%` : primaryDevice.connection_type}
@@ -197,7 +197,7 @@ export function Sidebar({
             <span>{engineOnline ? t.engineOnline : t.engineOffline}</span>
           </span>
           <span className="font-mono-tabular" dir="ltr">
-            v1.0.5
+            v1.0.6
           </span>
         </div>
       </div>

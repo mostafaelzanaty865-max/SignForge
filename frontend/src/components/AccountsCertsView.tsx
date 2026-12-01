@@ -51,8 +51,9 @@ export function AccountsCertsView({
 
   // Saved account/cert inline action state
   const [syncingId, setSyncingId] = useState<string | null>(null)
-  const [deletingId, setDeletingId] = useState<string | null>(null)
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(() => new Set())
+  const [confirmDeleteAccountId, setConfirmDeleteAccountId] = useState<string | null>(null)
+  const [confirmDeleteCertId, setConfirmDeleteCertId] = useState<string | null>(null)
   const [vaultError, setVaultError] = useState<string | null>(null)
   const [certVaultError, setCertVaultError] = useState<string | null>(null)
 
@@ -211,7 +212,7 @@ export function AccountsCertsView({
     setImportingCert(true)
     try {
       await api.importCertificate(
-        certName.trim() || p12File.name.replace(/\.p12$/i, ''),
+        certName.trim() || p12File.name.replace(/\.(p12|pfx)$/i, ''),
         p12Password,
         p12File,
         profileFile,
@@ -247,30 +248,38 @@ export function AccountsCertsView({
   }
 
   async function handleDeleteAccount(id: string) {
-    setDeletingId(id)
+    setDeletingIds((prev) => new Set(prev).add(id))
     setVaultError(null)
     try {
       await api.deleteAccount(id)
-      setConfirmDeleteId(null)
+      setConfirmDeleteAccountId(null)
       await onReload()
     } catch (err) {
       setVaultError(err instanceof Error ? err.message : String(err))
     } finally {
-      setDeletingId(null)
+      setDeletingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(id)
+        return next
+      })
     }
   }
 
   async function handleDeleteCert(id: string) {
-    setDeletingId(id)
+    setDeletingIds((prev) => new Set(prev).add(id))
     setCertVaultError(null)
     try {
       await api.deleteCertificate(id)
-      setConfirmDeleteId(null)
+      setConfirmDeleteCertId(null)
       await onReload()
     } catch (err) {
       setCertVaultError(err instanceof Error ? err.message : String(err))
     } finally {
-      setDeletingId(null)
+      setDeletingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(id)
+        return next
+      })
     }
   }
 
@@ -434,19 +443,19 @@ export function AccountsCertsView({
                             className={syncingId === acc.id ? 'animate-spin' : ''}
                           />
                         </button>
-                        {confirmDeleteId === acc.id ? (
+                        {confirmDeleteAccountId === acc.id ? (
                           <div className="flex items-center gap-1">
                             <button
                               type="button"
-                              disabled={deletingId === acc.id}
+                              disabled={deletingIds.has(acc.id)}
                               onClick={() => handleDeleteAccount(acc.id)}
                               className="h-6 px-2 rounded-[6px] bg-[#e5484d]/15 border border-[#e5484d]/35 text-[#e5484d] text-[11px] cursor-pointer"
                             >
-                              {deletingId === acc.id ? '...' : t.confirmDelete}
+                              {deletingIds.has(acc.id) ? '...' : t.confirmDelete}
                             </button>
                             <button
                               type="button"
-                              onClick={() => setConfirmDeleteId(null)}
+                              onClick={() => setConfirmDeleteAccountId(null)}
                               className="text-[11px] text-[#85858b] hover:text-[#ededed] px-1 cursor-pointer"
                             >
                               {t.cancel}
@@ -455,7 +464,7 @@ export function AccountsCertsView({
                         ) : (
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteId(acc.id)}
+                            onClick={() => setConfirmDeleteAccountId(acc.id)}
                             className="text-[#85858b] hover:text-[#e5484d] transition-colors p-1.5 cursor-pointer"
                             title={t.deleteBtn}
                           >
@@ -602,19 +611,19 @@ export function AccountsCertsView({
                       )}
                     </div>
                   </div>
-                  {confirmDeleteId === c.id ? (
+                  {confirmDeleteCertId === c.id ? (
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        disabled={deletingId === c.id}
+                        disabled={deletingIds.has(c.id)}
                         onClick={() => handleDeleteCert(c.id)}
                         className="h-6 px-2 rounded-[6px] bg-[#e5484d]/15 border border-[#e5484d]/35 text-[#e5484d] text-[11px] cursor-pointer"
                       >
-                        {deletingId === c.id ? '...' : t.confirmDelete}
+                        {deletingIds.has(c.id) ? '...' : t.confirmDelete}
                       </button>
                       <button
                         type="button"
-                        onClick={() => setConfirmDeleteId(null)}
+                        onClick={() => setConfirmDeleteCertId(null)}
                         className="text-[11px] text-[#85858b] hover:text-[#ededed] px-1 cursor-pointer"
                       >
                         {t.cancel}
@@ -623,7 +632,7 @@ export function AccountsCertsView({
                   ) : (
                     <button
                       type="button"
-                      onClick={() => setConfirmDeleteId(c.id)}
+                      onClick={() => setConfirmDeleteCertId(c.id)}
                       className="text-[#85858b] hover:text-[#e5484d] transition-colors p-1.5 cursor-pointer"
                       title={t.deleteBtn}
                     >

@@ -88,6 +88,25 @@ export function WorkbenchView({
     ? selectedCert
     : certificates[0]?.id || ''
 
+  // Reconcile stale selection state whenever devices/accounts/certificates change
+  useEffect(() => {
+    if (selectedDevice && !devices.some((d) => d.udid === selectedDevice)) {
+      setSelectedDevice(defaultDevice?.udid || '')
+    }
+  }, [devices, selectedDevice, defaultDevice])
+
+  useEffect(() => {
+    if (selectedAccount && !accounts.some((a) => a.id === selectedAccount)) {
+      setSelectedAccount(accounts[0]?.id || '')
+    }
+  }, [accounts, selectedAccount])
+
+  useEffect(() => {
+    if (selectedCert && !certificates.some((c) => c.id === selectedCert)) {
+      setSelectedCert(certificates[0]?.id || '')
+    }
+  }, [certificates, selectedCert])
+
   useEffect(() => {
     if (showLogs && logsEndRef.current) {
       logsEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
@@ -104,6 +123,10 @@ export function WorkbenchView({
 
   async function handleFileSelect(file: File) {
     setInspectError(null)
+    if (!file.name.toLowerCase().endsWith('.ipa')) {
+      setInspectError(t.onlyIpaAllowed)
+      return
+    }
     setInspecting(true)
     try {
       const meta = await api.inspectIpaUpload(file)
@@ -501,7 +524,7 @@ export function WorkbenchView({
                 </div>
                 <div className="flex items-center gap-3">
                   <span className="font-mono-tabular text-[13px] text-[#a1a1a6]" dir="ltr">
-                    {activeJob.progress}%
+                    {Math.max(0, Math.min(100, Number(activeJob.progress) || 0))}%
                   </span>
                   {!isJobActive && (
                     <button
@@ -613,7 +636,7 @@ export function WorkbenchView({
                   <option key={d.udid} value={d.udid}>
                     {d.name}
                     {d.ios_version ? ` (iOS ${d.ios_version})` : ''} — {d.connection_type}
-                    {!d.paired ? ' [Untrusted]' : ''}
+                    {!d.paired ? ` [${t.untrustedLabel}]` : ''}
                   </option>
                 ))
               )}

@@ -136,10 +136,34 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
                     <span className="text-[#85858b]">{formatBytes(p.size_bytes)}</span>
                     <button
                       type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(p.file_path).catch(() => {})
-                        setCopiedPath(p.file_path)
-                        window.setTimeout(() => setCopiedPath(null), 1600)
+                      onClick={async () => {
+                        let ok = false
+                        try {
+                          if (navigator.clipboard?.writeText) {
+                            await navigator.clipboard.writeText(p.file_path)
+                            ok = true
+                          }
+                        } catch {
+                          ok = false
+                        }
+                        if (!ok) {
+                          try {
+                            const ta = document.createElement('textarea')
+                            ta.value = p.file_path
+                            ta.style.position = 'fixed'
+                            ta.style.opacity = '0'
+                            document.body.appendChild(ta)
+                            ta.select()
+                            ok = document.execCommand('copy')
+                            document.body.removeChild(ta)
+                          } catch {
+                            ok = false
+                          }
+                        }
+                        if (ok) {
+                          setCopiedPath(p.file_path)
+                          window.setTimeout(() => setCopiedPath(null), 1600)
+                        }
                       }}
                       className="text-[#85858b] hover:text-[#ededed] transition-colors cursor-pointer"
                       title={t.copyPath}

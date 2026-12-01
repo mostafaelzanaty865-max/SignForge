@@ -13,7 +13,10 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 
 def parse_p12(p12_bytes: bytes, password: str = "") -> dict[str, Any]:
     pwd = password.encode("utf-8") if password else None
-    private_key, cert, additional_certs = pkcs12.load_key_and_certificates(p12_bytes, pwd)
+    try:
+        private_key, cert, additional_certs = pkcs12.load_key_and_certificates(p12_bytes, pwd)
+    except Exception as exc:
+        raise ValueError(f"Invalid PKCS#12 archive or incorrect password: {exc}") from exc
     if cert is None or private_key is None:
         raise ValueError("PKCS#12 archive does not contain both a private key and a certificate")
 
@@ -40,6 +43,7 @@ def parse_p12(p12_bytes: bytes, password: str = "") -> dict[str, Any]:
         "not_before": not_before.isoformat(),
         "not_after": not_after.isoformat(),
         "is_expired": now >= not_after,
+        "is_not_yet_valid": now < not_before,
         "days_remaining": round(remaining_seconds / 86400, 2),
         "chain_length": 1 + len(additional_certs or []),
     }
@@ -53,7 +57,13 @@ def extract_mobileprovision_plist(raw_bytes: bytes) -> dict[str, Any]:
     if end == -1:
         raise ValueError("Invalid .mobileprovision file: XML plist payload not found")
     xml_bytes = raw_bytes[start : end + len(b"</plist>")]
-    return plistlib.loads(xml_bytes)
+    try:
+        parsed = plistlib.loads(xml_bytes)
+    except Exception as exc:
+        raise ValueError(f"Invalid .mobileprovision XML plist payload: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("Invalid .mobileprovision file: root plist element must be a dictionary")
+    return parsed
 
 
 def parse_mobileprovision(raw_bytes: bytes) -> dict[str, Any]:
@@ -74,6 +84,10 @@ def parse_mobileprovision(raw_bytes: bytes) -> dict[str, Any]:
         if creation_dt:
             lifetime_days = (expiry_dt - creation_dt).total_seconds() / 86400.0
             is_free_7day = lifetime_days <= 10.0
+        else:
+            ttl = plist.get("TimeToLive")
+            if isinstance(ttl, (int, float)):
+                is_free_7day = ttl <= 10.0
 
     entitlements = plist.get("Entitlements", {}) or {}
     app_identifier = entitlements.get("application-identifier", "")
@@ -131,6 +145,7 @@ def extract_entitlements_xml(
     """
     Extract Entitlements XML from a .mobileprovision profile and expand any wildcard
     application-identifier / keychain-access-groups entries using the concrete CFBundleIdentifier.
+    Raises ValueError if an explicit or prefix-wildcard application-identifier does not match bundle_id.
     """
     raw = Path(profile_path).read_bytes()
     plist = extract_mobileprovision_plist(raw)
@@ -141,41 +156,66 @@ def extract_entitlements_xml(
     app_id_prefix = str(app_id_prefixes[0]) if app_id_prefixes else team_id
 
     orig_kag = entitlements.get("keychain-access-groups")
-    has_wildcard_kag = (
-        not isinstance(orig_kag, list)
-        or not orig_kag
-        or any(str(entry).endswith(".*") or str(entry) == "*" for entry in orig_kag)
+    lc_prefix = app_id_prefix or team_id
+    lc_shared_target = f"{lc_prefix}.com.kdt.livecontainer.shared" if lc_prefix else ""
+
+    def _kag_pattern_matches(pattern: str, target: str) -> bool:
+        if not target:
+            return False
+        if pattern == "*":
+            return True
+        if pattern.endswith(".*"):
+            return target.startswith(pattern[:-1])
+        return pattern == target
+
+    has_matching_lc_kag = (
+        isinstance(orig_kag, list)
+        and bool(orig_kag)
+        and any(_kag_pattern_matches(str(entry), lc_shared_target) for entry in orig_kag)
     )
 
     clean_bid = (bundle_id or "").strip()
     if clean_bid:
         app_id = str(entitlements.get("application-identifier") or "")
-        if app_id.endswith(".*") or app_id == "*":
-            prefix = app_id_prefix or (app_id.split(".", 1)[0] if "." in app_id else team_id)
-            if prefix:
-                entitlements["application-identifier"] = f"{prefix}.{clean_bid}"
-        elif not app_id and (app_id_prefix or team_id):
-            entitlements["application-identifier"] = f"{app_id_prefix or team_id}.{clean_bid}"
+        prefix = app_id_prefix or (app_id.split(".", 1)[0] if "." in app_id else team_id)
+        expected_full = f"{prefix}.{clean_bid}" if prefix else clean_bid
+
+        if app_id == "*":
+            entitlements["application-identifier"] = expected_full
+        elif app_id.endswith(".*"):
+            wildcard_base = app_id[:-1]  # e.g. "TEAM123." or "TEAM123.com.company."
+            if not expected_full.startswith(wildcard_base):
+                raise ValueError(
+                    f"Provisioning profile pattern '{app_id}' does not match bundle ID '{clean_bid}'"
+                )
+            entitlements["application-identifier"] = expected_full
+        elif app_id:
+            if app_id != expected_full:
+                raise ValueError(
+                    f"Provisioning profile application-identifier '{app_id}' does not match bundle ID '{clean_bid}'"
+                )
+        elif prefix:
+            entitlements["application-identifier"] = expected_full
 
         if isinstance(orig_kag, list):
             expanded_kag: list[str] = []
             for entry in orig_kag:
                 s = str(entry)
                 if s == "*":
-                    prefix = app_id_prefix or team_id
-                    expanded_kag.append(f"{prefix}.{clean_bid}" if prefix else clean_bid)
+                    expanded_kag.append(expected_full)
                 elif s.endswith(".*"):
-                    prefix = app_id_prefix or s.split(".", 1)[0]
-                    expanded_kag.append(f"{prefix}.{clean_bid}")
+                    if expected_full.startswith(s[:-1]):
+                        expanded_kag.append(expected_full)
+                    else:
+                        expanded_kag.append(s)
                 else:
                     expanded_kag.append(s)
             entitlements["keychain-access-groups"] = expanded_kag
 
-    if livecontainer_keychain_groups and (app_id_prefix or team_id) and has_wildcard_kag:
+    if livecontainer_keychain_groups and lc_prefix and has_matching_lc_kag:
         # Match isideload/LiveContainer's 128 isolated guest-app keychain groups
-        lc_prefix = app_id_prefix or team_id
-        lc_groups = [f"{lc_prefix}.com.kdt.livecontainer.shared"] + [
-            f"{lc_prefix}.com.kdt.livecontainer.shared.{n}" for n in range(1, 128)
+        lc_groups = [lc_shared_target] + [
+            f"{lc_shared_target}.{n}" for n in range(1, 128)
         ]
         entitlements["keychain-access-groups"] = lc_groups
 
@@ -187,10 +227,19 @@ def extract_entitlements_xml(
     return out
 
 
-def repack_p12_with_password(p12_path: str | Path, old_password: str, new_password: str) -> bytes:
+def repack_p12_with_password(
+    p12_path: str | Path,
+    old_password: str,
+    new_password: str,
+    *,
+    allow_unencrypted: bool = False,
+) -> bytes:
     """Re-encrypt an existing .p12 with a target password (compatible with iOS 14-27 SecPKCS12Import)."""
     pwd = old_password.encode("utf-8") if old_password else None
-    key, cert, cas = pkcs12.load_key_and_certificates(Path(p12_path).read_bytes(), pwd)
+    try:
+        key, cert, cas = pkcs12.load_key_and_certificates(Path(p12_path).read_bytes(), pwd)
+    except Exception as exc:
+        raise ValueError(f"Could not unlock source PKCS#12 archive: {exc}") from exc
     if key is None or cert is None:
         raise ValueError("Source .p12 missing key or certificate")
     if new_password:
@@ -202,8 +251,10 @@ def repack_p12_with_password(p12_path: str | Path, old_password: str, new_passwo
             .hmac_hash(hashes.SHA1())
             .build(new_password.encode("utf-8"))
         )
-    else:
+    elif allow_unencrypted:
         enc = serialization.NoEncryption()
+    else:
+        raise ValueError("Refusing to repack PKCS#12 without a password unless allow_unencrypted=True")
     return pkcs12.serialize_key_and_certificates(
         name=b"ALTCertificate",
         key=key,

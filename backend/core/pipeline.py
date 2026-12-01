@@ -21,7 +21,13 @@ from .apple_gsa import (
 from .cert_manager import parse_mobileprovision, parse_p12, verify_p12_matches_profile
 from .config import CERTS_DIR, DEFAULT_ANISETTE_SERVERS, IPA_VAULT_DIR, PROFILES_DIR, TEMP_DIR, ensure_app_dirs
 from .db import db, utc_now_iso
-from .device_manager import export_pairing_file, install_signed_ipa, push_file_to_app_documents
+from .device_manager import (
+    canonical_udid,
+    export_pairing_file,
+    install_signed_ipa,
+    norm_udid,
+    push_files_to_app_documents,
+)
 from .ipa_studio import detect_special_app_in_ipa, inspect_ipa
 from .signer import sign_ipa_sync
 from .vault import unprotect_secret
@@ -212,7 +218,8 @@ class SideloadPipeline:
 
             await self._log(job_id, f"Registering UDID {udid} with Apple team {team_id}", stage="provision", progress=34)
             existing_devices = await apple.list_devices(team_id)
-            if not any(d.get("deviceNumber") == udid for d in existing_devices):
+            target_udid_norm = norm_udid(udid)
+            if not any(norm_udid(str(d.get("deviceNumber") or "")) == target_udid_norm for d in existing_devices):
                 await apple.add_device(team_id, udid, device_name)
 
             suffix = team_id.lower()
@@ -286,7 +293,12 @@ class SideloadPipeline:
             profile_path = (PROFILES_DIR / f"{safe_team}_{safe_bid}.mobileprovision").resolve()
             if not profile_path.is_relative_to(PROFILES_DIR.resolve()):
                 raise RuntimeError("Invalid provisioning profile path")
-            await apple.download_provisioning_profile(team_id, app_id_id, profile_path)
+            tmp_profile = profile_path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+            try:
+                await apple.download_provisioning_profile(team_id, app_id_id, tmp_profile)
+                tmp_profile.replace(profile_path)
+            finally:
+                tmp_profile.unlink(missing_ok=True)
 
             # Critical check: ensure our local .p12 certificate was NOT revoked by another tool (Sideloadly/AltStore)
             p12_meta = parse_p12(p12_path.read_bytes(), p12_password)
@@ -299,8 +311,25 @@ class SideloadPipeline:
                     progress=46,
                 )
                 await apple.create_dev_certificate_p12(team_id, p12_path, p12_password)
-                await apple.download_provisioning_profile(team_id, app_id_id, profile_path)
                 p12_meta = parse_p12(p12_path.read_bytes(), p12_password)
+                matched_after_reissue = False
+                for dl_try in range(2):
+                    tmp_profile = profile_path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+                    try:
+                        await apple.download_provisioning_profile(team_id, app_id_id, tmp_profile)
+                        tmp_profile.replace(profile_path)
+                    finally:
+                        tmp_profile.unlink(missing_ok=True)
+                    prof_meta = parse_mobileprovision(profile_path.read_bytes())
+                    if verify_p12_matches_profile(p12_meta, prof_meta):
+                        matched_after_reissue = True
+                        break
+                    if dl_try == 0:
+                        await asyncio.sleep(1.5)
+                if not matched_after_reissue:
+                    raise RuntimeError(
+                        "Apple Portal returned a provisioning profile that does not contain the newly issued signing certificate."
+                    )
 
             special_cfg: dict[str, Any] | None = None
             if special_app:
@@ -345,18 +374,23 @@ class SideloadPipeline:
         tracked_app_id: str | None = payload.get("tracked_app_id")
         try:
             ipa_path = Path(payload["ipa_path"])
-            udid = payload["device_udid"]
-            device_name = payload.get("device_name") or "iPhone"
+            udid = canonical_udid(str(payload["device_udid"]))
+            if not udid:
+                raise RuntimeError("Target device UDID is empty")
+            device_name = str(payload.get("device_name") or "iPhone")
             signing_mode = payload.get("signing_mode", "certificate")  # 'apple_id' or 'certificate'
-            patch_options = dict(payload.get("patch_options") or {})
+            raw_patch = payload.get("patch_options") or {}
+            patch_options = dict(raw_patch) if isinstance(raw_patch, dict) else {}
             # Certificate mode uses a static .mobileprovision that cannot be silently renewed without re-import
             auto_refresh = bool(payload.get("auto_refresh", True)) and signing_mode == "apple_id"
 
             # Stage 1: Inspect IPA
             await self._log(job_id, f"Inspecting IPA: {ipa_path.name}", stage="inspect", progress=10, status="running")
             meta = await asyncio.to_thread(inspect_ipa, ipa_path)
-            target_bundle_id = (patch_options.get("bundle_id") or "").strip() or meta["bundle_id"]
-            target_display_name = (patch_options.get("display_name") or "").strip() or meta["display_name"]
+            target_bundle_id = str(patch_options.get("bundle_id") or "").strip() or str(meta.get("bundle_id") or "").strip()
+            if not target_bundle_id:
+                raise RuntimeError("IPA Info.plist is missing a valid CFBundleIdentifier")
+            target_display_name = str(patch_options.get("display_name") or "").strip() or str(meta.get("display_name") or "App")
             await self._log(
                 job_id,
                 f"Detected {meta['display_name']} v{meta['version']} ({meta['bundle_id']}) [{', '.join(meta['architectures']) or 'unknown'}]",
@@ -392,6 +426,7 @@ class SideloadPipeline:
             profile_path: Path
             account_id: str | None = payload.get("account_id")
             cert_id: str | None = payload.get("cert_id")
+            install_pkg_type: str | None = "Developer"
 
             if signing_mode == "certificate":
                 if not cert_id:
@@ -405,18 +440,27 @@ class SideloadPipeline:
                 if not p12_path.is_file() or not profile_path.is_file():
                     raise RuntimeError("Certificate .p12 or .mobileprovision file is missing from disk — re-import it in Accounts & Certs")
 
-                # Pre-flight validate expiry and target device UDID before spending time signing
+                # Pre-flight validate expiry, distribution type, and target device UDID before signing
                 prof_pre = parse_mobileprovision(profile_path.read_bytes())
                 if prof_pre.get("is_expired"):
                     raise RuntimeError(f"Provisioning profile '{cert['name']}' has expired ({prof_pre.get('expiration_date')})")
                 p12_pre = parse_p12(p12_path.read_bytes(), p12_password)
                 if p12_pre.get("is_expired"):
                     raise RuntimeError(f"Signing certificate '{cert['name']}' has expired ({p12_pre.get('not_after')})")
-                prov_udids = {u.replace("-", "").upper() for u in (prof_pre.get("provisioned_devices") or [])}
-                if not prof_pre.get("provisions_all_devices") and prov_udids and udid.replace("-", "").upper() not in prov_udids:
-                    raise RuntimeError(
-                        f"Target device UDID ({udid}) is not included in provisioning profile '{cert['name']}'."
-                    )
+                prov_udids = {norm_udid(u) for u in (prof_pre.get("provisioned_devices") or [])}
+                if not prof_pre.get("provisions_all_devices"):
+                    if not prov_udids:
+                        raise RuntimeError(
+                            f"Provisioning profile '{cert['name']}' is an App Store profile (no provisioned devices) and cannot be sideloaded directly."
+                        )
+                    if norm_udid(udid) not in prov_udids:
+                        raise RuntimeError(
+                            f"Target device UDID ({udid}) is not included in provisioning profile '{cert['name']}'."
+                        )
+
+                # Use Developer PackageType only for Development certs (get-task-allow=True); use Customer ({}) for Enterprise/Ad-Hoc Distribution
+                prof_ents = prof_pre.get("entitlements") or {}
+                install_pkg_type = "Developer" if prof_ents.get("get-task-allow") else None
 
                 # Align bundle ID automatically if the profile targets a single explicit App ID
                 prof_pattern = (cert.get("bundle_id_pattern") or "").strip()
@@ -430,6 +474,37 @@ class SideloadPipeline:
                             stage="provision",
                             progress=40,
                         )
+
+                # Single-profile signing strips nested mobileprovisions; auto-strip PlugIns/Watch unless explicitly kept on wildcard profile
+                if meta.get("app_extensions_count", 0) > 0 and ("*" not in prof_pattern or "strip_plugins" not in patch_options):
+                    patch_options["strip_plugins"] = True
+                    await self._log(
+                        job_id,
+                        f"Auto-stripping {meta['app_extensions_count']} PlugIns extensions for single-profile certificate compatibility",
+                        stage="provision",
+                        progress=42,
+                    )
+                if meta.get("has_watch_app") and ("*" not in prof_pattern or "strip_watch" not in patch_options):
+                    patch_options["strip_watch"] = True
+                    await self._log(
+                        job_id,
+                        "Auto-stripping Watch/ companion app for single-profile certificate compatibility",
+                        stage="provision",
+                        progress=42,
+                    )
+
+                if special_app in ("sidestore_lc", "sidestore"):
+                    settings_c = db.get_settings()
+                    app_groups = prof_ents.get("com.apple.security.application-groups")
+                    first_group = app_groups[0] if isinstance(app_groups, list) and app_groups else None
+                    special_app_config = {
+                        "special_app": special_app,
+                        "group_identifier": first_group,
+                        "device_udid": udid,
+                        "anisette_url": settings_c.get("anisette_url") or DEFAULT_ANISETTE_SERVERS[0],
+                        "cert_serial": p12_pre.get("serial_number"),
+                        "machine_id": None,
+                    }
 
                 await self._log(
                     job_id,
@@ -445,8 +520,8 @@ class SideloadPipeline:
                     raise RuntimeError("Selected Apple ID account not found")
                 settings = db.get_settings()
 
-                # Free Apple IDs cannot install unsigned .appex extensions or Watch apps without separate profiles
-                if meta.get("app_extensions_count", 0) > 0 and "strip_plugins" not in payload.get("patch_options", {}):
+                # Single-profile Apple ID signing cannot install unprovisioned .appex extensions or Watch apps
+                if meta.get("app_extensions_count", 0) > 0 and not patch_options.get("strip_plugins"):
                     patch_options["strip_plugins"] = True
                     await self._log(
                         job_id,
@@ -454,7 +529,7 @@ class SideloadPipeline:
                         stage="provision",
                         progress=31,
                     )
-                if meta.get("has_watch_app") and "strip_watch" not in payload.get("patch_options", {}):
+                if meta.get("has_watch_app") and not patch_options.get("strip_watch"):
                     patch_options["strip_watch"] = True
                     await self._log(
                         job_id,
@@ -519,43 +594,62 @@ class SideloadPipeline:
                 )
 
             async with _get_device_lock(udid):
-                await install_signed_ipa(udid, signed_out, progress_cb=_install_progress)
+                await install_signed_ipa(
+                    udid,
+                    signed_out,
+                    progress_cb=_install_progress,
+                    package_type=install_pkg_type,
+                )
 
-            # For SideStore / LiveContainer+SideStore, auto-push the combined RPPairing + Lockdown file to the exact SideStore path!
-            if special_app in ("sidestore_lc", "sidestore"):
-                try:
-                    exported_pair = await export_pairing_file(udid)
-                    targets = (
-                        ["SideStore/Documents/ALTPairingFile.mobiledevicepairing", "pairingFile.mobiledevicepairing"]
-                        if special_app == "sidestore_lc"
-                        else ["ALTPairingFile.mobiledevicepairing", "PairingFile_RemoteRP.plist"]
-                    )
-                    for target_rel in targets:
-                        await push_file_to_app_documents(
+                # For SideStore / LiveContainer+SideStore, auto-push pairing file under the same device lock!
+                if special_app in ("sidestore_lc", "sidestore"):
+                    try:
+                        exported_pair = await export_pairing_file(udid)
+                        has_rp = bool(exported_pair.get("has_rppairing"))
+                        if special_app == "sidestore_lc":
+                            targets = ["SideStore/Documents/ALTPairingFile.mobiledevicepairing", "pairingFile.mobiledevicepairing"]
+                        else:
+                            targets = (
+                                ["ALTPairingFile.mobiledevicepairing", "PairingFile_RemoteRP.plist"]
+                                if has_rp
+                                else ["ALTPairingFile.mobiledevicepairing"]
+                            )
+                        await push_files_to_app_documents(
                             udid,
                             target_bundle_id,
                             exported_pair["file_path"],
-                            remote_filename=target_rel,
+                            targets,
                         )
-                    await self._log(
-                        job_id,
-                        f"Delivered combined iOS RemotePairing + Lockdown file directly to {target_bundle_id} (rppairing={exported_pair.get('has_rppairing')})",
-                        stage="install",
-                        progress=99,
-                    )
-                except Exception as p_exc:
-                    await self._log(
-                        job_id,
-                        f"Note: pairing file saved locally (auto-push skipped: {p_exc})",
-                        stage="install",
-                        progress=99,
-                    )
+                        if has_rp:
+                            pair_msg = f"Delivered combined iOS RemotePairing + Lockdown file directly to {target_bundle_id}"
+                        elif exported_pair.get("requires_usb_for_rppairing"):
+                            pair_msg = (
+                                f"Delivered Lockdown pairing file to {target_bundle_id} "
+                                "(connect via USB once in Zero-PC Lab to add iOS 17.4-27 RemotePairing keys)"
+                            )
+                        else:
+                            pair_msg = f"Delivered Lockdown pairing file directly to {target_bundle_id}"
+                        await self._log(job_id, pair_msg, stage="install", progress=99)
+                    except Exception as p_exc:
+                        await self._log(
+                            job_id,
+                            f"Note: pairing file saved locally (auto-push skipped: {p_exc})",
+                            stage="install",
+                            progress=99,
+                        )
 
-            # Stage 6: Track in 7-Day Shield DB
-            prof_meta = parse_mobileprovision(profile_path.read_bytes())
+            # Stage 6: Track in 7-Day Shield DB (use profile metadata from signer result to avoid concurrent overwrite race)
+            prof_meta = sign_result.get("profile") or parse_mobileprovision(profile_path.read_bytes())
             expires_at = prof_meta.get("expiration_date") or (
                 datetime.now(timezone.utc) + timedelta(days=7)
             ).isoformat()
+
+            existing_tracked = db.get_tracked_app(tracked_app_id) if tracked_app_id else None
+            preserved_threshold = (
+                int(existing_tracked["refresh_threshold_hours"])
+                if existing_tracked and existing_tracked.get("refresh_threshold_hours")
+                else int(db.get_settings().get("refresh_threshold_hours", 48))
+            )
 
             tracked = db.upsert_tracked_app(
                 {
@@ -564,7 +658,7 @@ class SideloadPipeline:
                     "bundle_id": target_bundle_id,
                     "original_bundle_id": meta["bundle_id"],
                     "display_name": target_display_name,
-                    "version": (patch_options.get("version") or "").strip() or meta["version"],
+                    "version": str(patch_options.get("version") or "").strip() or str(meta.get("version") or ""),
                     "ipa_vault_path": str(vault_ipa_path.resolve()),
                     "icon_b64": meta.get("icon_b64"),
                     "signing_mode": signing_mode,
@@ -572,7 +666,7 @@ class SideloadPipeline:
                     "cert_id": cert_id,
                     "patch_options": patch_options,
                     "auto_refresh": auto_refresh,
-                    "refresh_threshold_hours": db.get_settings().get("refresh_threshold_hours", 48),
+                    "refresh_threshold_hours": preserved_threshold,
                     "signed_at": utc_now_iso(),
                     "expires_at": expires_at,
                     "last_refresh_status": "active",

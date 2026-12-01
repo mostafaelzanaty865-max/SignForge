@@ -36,7 +36,7 @@ jobs:
 
       - name: Install backend dependencies
         working-directory: backend
-        run: uv sync --dev
+        run: uv sync --dev --locked
 
       - name: Run backend test suite
         working-directory: backend
@@ -95,13 +95,24 @@ jobs:
 
       - name: Install backend dependencies
         working-directory: backend
-        run: uv sync --dev
+        run: uv sync --dev --locked
 
       - name: Build portable Windows x64 release
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}".TrimStart('v')
           .\scripts\build-release.ps1 -Version $tag
+
+      - name: Smoke-check portable release bundle
+        shell: pwsh
+        run: |
+          $bundle = "release/SignForge-Windows-x64"
+          foreach ($req in @("signforge.exe", "LICENSE", "README.md", "bin/rcodesign.exe", "bin/VCRUNTIME140.dll", "engine/signforge-engine.exe")) {
+            $p = Join-Path $bundle $req
+            if (-not (Test-Path $p)) { throw "Missing release artifact: $p" }
+          }
+          & (Join-Path $bundle "bin/rcodesign.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "rcodesign.exe failed smoke check" }
 
       - name: Upload GitHub Release artifact
         uses: softprops/action-gh-release@v2

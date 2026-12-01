@@ -4,8 +4,10 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import plistlib
 import ssl
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -42,16 +44,23 @@ XCODE_VERSION = "27.0 (27A5218g)"
 _LOCKOUT_RISK_CODES = {-22406, -36607, -20101, -22421, -27589, -80045, -80046}
 # Portal resultCodes that indicate the Xcode GS token has expired and needs silent re-auth
 _SESSION_EXPIRED_CODES = {1100, 1101, 1200, 3001, 401}
+_LOCKOUT_LOCK = threading.RLock()
 _COOLDOWN_UNTIL: dict[str, float] = {}
+_WRONG_2FA_COUNTS: dict[str, int] = {}
 _COOLDOWN_SECONDS = 60.0
+_MAX_CONSECUTIVE_WRONG_2FA = 3
+_AUTH_LOG_MAX_BYTES = 1024 * 1024  # 1 MB
 
 
 def _auth_trace(msg: str) -> None:
-    """Append redacted diagnostic trace (never logs passwords or raw tokens)."""
+    """Append redacted diagnostic trace with 1 MB log rotation (never logs passwords or raw tokens)."""
     try:
         ensure_app_dirs()
+        log_path = APP_DATA_DIR / "auth_debug.log"
+        if log_path.is_file() and log_path.stat().st_size >= _AUTH_LOG_MAX_BYTES:
+            os.replace(log_path, APP_DATA_DIR / "auth_debug.log.1")
         ts = datetime.now(timezone.utc).isoformat()
-        with (APP_DATA_DIR / "auth_debug.log").open("a", encoding="utf-8") as fp:
+        with log_path.open("a", encoding="utf-8") as fp:
             fp.write(f"[{ts}] {msg}\n")
     except Exception:
         pass
@@ -83,24 +92,95 @@ def _safe_int(val: Any, default: int) -> int:
         return default
 
 
+def _email_lockout_key(email: str) -> str:
+    return hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
+
+
+def _lockout_guard_path() -> Path:
+    return APP_DATA_DIR / "lockout_guard.json"
+
+
+def _load_persisted_lockouts() -> dict[str, float]:
+    path = _lockout_guard_path()
+    if not path.is_file():
+        return {}
+    now = time.time()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(k): float(v)
+            for k, v in raw.items()
+            if isinstance(v, (int, float)) and float(v) > now
+        }
+    except Exception:
+        return {}
+
+
+def _save_persisted_lockouts(data: dict[str, float]) -> None:
+    try:
+        ensure_app_dirs()
+        now = time.time()
+        pruned = {k: v for k, v in data.items() if v > now}
+        path = _lockout_guard_path()
+        tmp = path.with_name(f".lockout_guard.{uuid.uuid4().hex}.tmp")
+        tmp.write_text(json.dumps(pruned), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 def _check_lockout_guard(email: str) -> None:
-    key = email.strip().lower()
-    until = _COOLDOWN_UNTIL.get(key, 0.0)
-    remaining = int(until - time.monotonic())
-    if remaining > 0:
-        raise AppleAuthError(
-            f"Lockout protection active: wait {remaining}s before retrying sign-in for {email} to protect your Apple Account."
-        )
+    key = _email_lockout_key(email)
+    now = time.time()
+    with _LOCKOUT_LOCK:
+        persisted = _load_persisted_lockouts()
+        until = max(_COOLDOWN_UNTIL.get(key, 0.0), persisted.get(key, 0.0))
+        if until <= now:
+            _COOLDOWN_UNTIL.pop(key, None)
+            return
+        _COOLDOWN_UNTIL[key] = until
+    remaining = max(1, int(until - now))
+    raise AppleAuthError(
+        f"Lockout protection active: wait {remaining}s before retrying sign-in for {email} to protect your Apple Account."
+    )
 
 
-def _trip_lockout_guard(email: str, ec: int) -> None:
-    if ec in _LOCKOUT_RISK_CODES:
-        _COOLDOWN_UNTIL[email.strip().lower()] = time.monotonic() + _COOLDOWN_SECONDS
-        _auth_trace(f"LOCKOUT GUARD tripped for {email} (ec={ec}), cooldown {_COOLDOWN_SECONDS}s")
+def _trip_lockout_guard(email: str, ec: int, *, force: bool = False) -> None:
+    if force or ec in _LOCKOUT_RISK_CODES:
+        key = _email_lockout_key(email)
+        until = time.time() + _COOLDOWN_SECONDS
+        with _LOCKOUT_LOCK:
+            persisted = _load_persisted_lockouts()
+            persisted[key] = until
+            _COOLDOWN_UNTIL[key] = until
+            _save_persisted_lockouts(persisted)
+        _auth_trace(f"LOCKOUT GUARD tripped (ec={ec} force={force}), cooldown {_COOLDOWN_SECONDS}s")
+
+
+def _record_wrong_2fa_attempt(email: str) -> bool:
+    """Track consecutive -21669 wrong 2FA codes; trips LockoutGuard on the 4th consecutive wrong code."""
+    key = _email_lockout_key(email)
+    with _LOCKOUT_LOCK:
+        count = _WRONG_2FA_COUNTS.get(key, 0) + 1
+        if count > _MAX_CONSECUTIVE_WRONG_2FA:
+            _WRONG_2FA_COUNTS[key] = 0
+            _trip_lockout_guard(email, -21669, force=True)
+            return True
+        _WRONG_2FA_COUNTS[key] = count
+        return False
 
 
 def _clear_lockout_guard(email: str) -> None:
-    _COOLDOWN_UNTIL.pop(email.strip().lower(), None)
+    key = _email_lockout_key(email)
+    with _LOCKOUT_LOCK:
+        _COOLDOWN_UNTIL.pop(key, None)
+        _WRONG_2FA_COUNTS.pop(key, None)
+        persisted = _load_persisted_lockouts()
+        if key in persisted:
+            persisted.pop(key, None)
+            _save_persisted_lockouts(persisted)
 
 
 def _encrypt_password_apple(password: str, salt: bytes, iterations: int, protocol: str) -> bytes:
@@ -127,28 +207,39 @@ def _decrypt_cbc(session_key: bytes, data: bytes) -> bytes:
 def _load_apple_plist(raw: bytes, context: str = "plist") -> dict[str, Any]:
     """Parse Apple plist bytes, automatically handling GSA <dict> fragments without outer <plist> tags."""
     stripped = raw.strip()
+    parsed: Any = None
     try:
-        return plistlib.loads(stripped)
-    except plistlib.InvalidFileException:
-        pass
+        parsed = plistlib.loads(stripped)
+    except Exception:
+        parsed = None
 
-    if stripped.startswith(b"<dict") or stripped.startswith(b"<array"):
+    if parsed is None and (stripped.startswith(b"<dict") or stripped.startswith(b"<array")):
         wrapped = (
             b'<?xml version="1.0" encoding="UTF-8"?>'
             b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
             b'"http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
             b'<plist version="1.0">' + stripped + b"</plist>"
         )
-        return plistlib.loads(wrapped)
+        try:
+            parsed = plistlib.loads(wrapped)
+        except Exception:
+            parsed = None
 
-    idx = stripped.find(b"<?xml")
-    if idx != -1:
-        end = stripped.find(b"</plist>", idx)
-        if end != -1:
-            return plistlib.loads(stripped[idx : end + 8])
+    if parsed is None:
+        idx = stripped.find(b"<?xml")
+        if idx != -1:
+            end = stripped.find(b"</plist>", idx)
+            if end != -1:
+                try:
+                    parsed = plistlib.loads(stripped[idx : end + 8])
+                except Exception:
+                    parsed = None
+
+    if isinstance(parsed, dict):
+        return parsed
 
     preview = stripped[:200].decode("utf-8", errors="replace")
-    raise AppleAuthError(f"Unexpected non-plist payload during {context}: {preview}")
+    raise AppleAuthError(f"Unexpected non-dict plist payload during {context}: {preview}")
 
 
 def _gsa_envelope(anisette: dict[str, str], payload: dict[str, Any]) -> bytes:
@@ -290,20 +381,24 @@ class AppleSession:
             )
             r1 = await client.post(GSA_URL, content=init_xml, headers=gsa_headers)
             r1.raise_for_status()
-            resp1 = _load_apple_plist(r1.content, "GSA init").get("Response", {})
-            status1 = resp1.get("Status", {})
-            ec1 = int(status1.get("ec", 0))
+            resp1 = _load_apple_plist(r1.content, "GSA init").get("Response")
+            if not isinstance(resp1, dict):
+                raise AppleAuthError("Apple GSA init returned an unexpected response structure")
+            status1 = resp1.get("Status") if isinstance(resp1.get("Status"), dict) else {}
+            ec1 = _safe_int(status1.get("ec"), 0)
             if ec1 != 0:
                 _trip_lockout_guard(self.email, ec1)
                 raise AppleAuthError(
                     f"Apple GSA init failed ({ec1}): {status1.get('em', 'Unknown error')}"
                 )
 
-            salt = resp1["s"]
-            B = resp1["B"]
-            iterations = int(resp1["i"])
-            protocol = resp1.get("sp", "s2k")
-            c_cookie = resp1["c"]
+            salt = resp1.get("s")
+            B = resp1.get("B")
+            iterations = _safe_int(resp1.get("i"), 0)
+            protocol = str(resp1.get("sp") or "s2k")
+            c_cookie = resp1.get("c")
+            if not isinstance(salt, bytes) or not isinstance(B, bytes) or iterations <= 0 or c_cookie is None:
+                raise AppleAuthError("Apple GSA init response is missing required SRP parameters")
             _auth_trace(f"init ok sp={protocol} iter={iterations}")
 
             usr.p = _encrypt_password_apple(password, salt, iterations, protocol)
@@ -322,10 +417,12 @@ class AppleSession:
             )
             r2 = await client.post(GSA_URL, content=complete_xml, headers=gsa_headers)
             r2.raise_for_status()
-            resp2 = _load_apple_plist(r2.content, "GSA complete").get("Response", {})
-            status2 = resp2.get("Status", {})
-            ec2 = int(status2.get("ec", 0))
-            hsc2 = int(status2.get("hsc", 200)) if status2.get("hsc") is not None else 200
+            resp2 = _load_apple_plist(r2.content, "GSA complete").get("Response")
+            if not isinstance(resp2, dict):
+                raise AppleAuthError("Apple GSA complete returned an unexpected response structure")
+            status2 = resp2.get("Status") if isinstance(resp2.get("Status"), dict) else {}
+            ec2 = _safe_int(status2.get("ec"), 0)
+            hsc2 = _safe_int(status2.get("hsc"), 200)
             _auth_trace(f"complete status ec={ec2} au={status2.get('au')} hsc={hsc2}")
             if ec2 != 0:
                 _trip_lockout_guard(self.email, ec2)
@@ -344,7 +441,10 @@ class AppleSession:
             if not session_key:
                 raise AppleAuthError("SRP-6a session key derivation failed")
 
-            spd_raw = _decrypt_cbc(session_key, resp2["spd"])
+            spd_enc = resp2.get("spd")
+            if not isinstance(spd_enc, bytes):
+                raise AppleAuthError("Apple did not return encrypted session payload (spd)")
+            spd_raw = _decrypt_cbc(session_key, spd_enc)
             spd = _load_apple_plist(spd_raw, "GSA spd")
             _auth_trace(f"spd decrypted keys={sorted(spd.keys())}")
 
@@ -355,6 +455,7 @@ class AppleSession:
             needs_2fa = au in ("trustedDeviceSecondaryAuth", "secondaryAuth") or hsc2 == 409
             if needs_2fa:
                 if _post_2fa:
+                    _trip_lockout_guard(self.email, -22421, force=True)
                     raise AppleAuthError(
                         "Apple still requires 2FA verification after code validation. Wait 60s and sign in again with a fresh code."
                     )
@@ -532,9 +633,12 @@ class AppleSession:
         password: str,
     ) -> dict[str, Any]:
         """Validate a 6-digit SMS 2FA code and complete GrandSlam sign-in."""
-        adsid = str(pending_session["adsid"])
-        idms_token = str(pending_session["idms_token"])
-        headers = await self._build_2fa_headers(adsid, idms_token, json_mode=True)
+        _check_lockout_guard(self.email)
+        adsid = pending_session.get("adsid")
+        idms_token = pending_session.get("idms_token")
+        if not adsid or not idms_token:
+            raise AppleAuthError("2FA session is missing Apple identity tokens; please sign in again.")
+        headers = await self._build_2fa_headers(str(adsid), str(idms_token), json_mode=True)
         payload = {
             "securityCode": {"code": code.strip()},
             "phoneNumber": {"id": int(phone_id)},
@@ -546,12 +650,19 @@ class AppleSession:
             if resp.status_code >= 400:
                 try:
                     body = resp.json()
-                    svc_errors = body.get("serviceErrors") or []
-                    if svc_errors and isinstance(svc_errors, list):
+                    svc_errors = body.get("serviceErrors") if isinstance(body, dict) else []
+                    if svc_errors and isinstance(svc_errors, list) and isinstance(svc_errors[0], dict):
                         first = svc_errors[0]
                         ecode = str(first.get("code", ""))
+                        ec_int = _safe_int(ecode, 0)
                         emsg = str(first.get("message") or first.get("title") or "Invalid code")
+                        if ec_int in _LOCKOUT_RISK_CODES:
+                            _trip_lockout_guard(self.email, ec_int)
                         if ecode == "-21669":
+                            if _record_wrong_2fa_attempt(self.email):
+                                raise AppleAuthError(
+                                    f"Lockout protection active: too many incorrect SMS codes (-21669). Wait {int(_COOLDOWN_SECONDS)}s before retrying."
+                                )
                             raise AppleTwoFactorInvalidCodeError(
                                 f"Incorrect 6-digit SMS code (-21669): {emsg}"
                             )
@@ -562,9 +673,12 @@ class AppleSession:
                     pass
                 raise AppleAuthError(f"SMS 2FA code rejected by Apple (HTTP {resp.status_code})")
 
+        with _LOCKOUT_LOCK:
+            _WRONG_2FA_COUNTS.pop(_email_lockout_key(self.email), None)
         return await self.login(password, skip_guard=True, _post_2fa=True)
 
     async def submit_2fa_code(self, pending_session: dict[str, Any], code: str, password: str) -> dict[str, Any]:
+        _check_lockout_guard(self.email)
         # Fresh private v3 OTP from THIS PC's exact same adi.pb & device_id
         fresh_ani, src = await self._fresh_private_anisette()
         adsid = pending_session.get("adsid")
@@ -595,19 +709,27 @@ class AppleSession:
             try:
                 if content_strip.startswith(b"{"):
                     jdata = resp.json()
-                    ec_val = _safe_int(jdata.get("ec", (jdata.get("Status") or {}).get("ec", 0)), 0)
-                    em_val = str(jdata.get("em", (jdata.get("Status") or {}).get("em", "")))
+                    if isinstance(jdata, dict):
+                        st = jdata.get("Status") if isinstance(jdata.get("Status"), dict) else {}
+                        ec_val = _safe_int(jdata.get("ec", st.get("ec", 0)), 0)
+                        em_val = str(jdata.get("em", st.get("em", "")))
                 elif content_strip and b"<" in content_strip:
                     vplist = _load_apple_plist(content_strip, "2FA validate")
-                    resp_node = vplist.get("Response", vplist)
-                    status_node = resp_node.get("Status", resp_node)
+                    resp_node = vplist.get("Response") if isinstance(vplist.get("Response"), dict) else vplist
+                    status_node = resp_node.get("Status") if isinstance(resp_node.get("Status"), dict) else resp_node
                     ec_val = _safe_int(status_node.get("ec", 0), 0)
                     em_val = str(status_node.get("em", ""))
             except Exception:
                 pass
 
             _auth_trace(f"validate parsed ec={ec_val} em={em_val}")
+            if ec_val in _LOCKOUT_RISK_CODES:
+                _trip_lockout_guard(self.email, ec_val)
             if ec_val == -21669:
+                if _record_wrong_2fa_attempt(self.email):
+                    raise AppleAuthError(
+                        f"Lockout protection active: too many incorrect 2FA codes (-21669). Wait {int(_COOLDOWN_SECONDS)}s before retrying."
+                    )
                 raise AppleTwoFactorInvalidCodeError(
                     f"Incorrect 6-digit verification code (-21669): {em_val or 'Please check the code and try again.'}"
                 )
@@ -616,6 +738,8 @@ class AppleSession:
             if resp.status_code >= 400:
                 raise AppleAuthError(f"2FA code rejected by Apple (HTTP {resp.status_code})")
 
+        with _LOCKOUT_LOCK:
+            _WRONG_2FA_COUNTS.pop(_email_lockout_key(self.email), None)
         # Re-authenticate with fresh OTP from the EXACT SAME private PC identity (now trusted!)
         return await self.login(password, skip_guard=True, _post_2fa=True)
 
@@ -627,9 +751,10 @@ class AppleSession:
         app_name = "com.apple.gs.xcode.auth"
 
         # If Apple already included the xcode token inside spd['t'], use it directly
-        existing_node = (spd.get("t") or {}).get(app_name) or {}
+        t_map = spd.get("t") if isinstance(spd.get("t"), dict) else {}
+        existing_node = t_map.get(app_name) if isinstance(t_map.get(app_name), dict) else {}
         if existing_node.get("token"):
-            self.token = existing_node["token"]
+            self.token = str(existing_node["token"])
             self.expiry = _normalize_expiry_iso(existing_node.get("expiry"))
             _auth_trace("xcode token found directly in spd['t']")
             return {
@@ -639,9 +764,12 @@ class AppleSession:
                 "expiry": self.expiry,
             }
 
-        sk = spd["sk"]
-        c_val = spd["c"]
-        adsid = spd["adsid"]
+        sk = spd.get("sk")
+        c_val = spd.get("c")
+        adsid = spd.get("adsid")
+        idms_tok = spd.get("GsIdmsToken")
+        if not isinstance(sk, bytes) or c_val is None or not adsid or not idms_tok:
+            raise AppleAuthError("Apple GSA session payload is missing required token derivation fields")
 
         fresh_ani, _ = await self._fresh_private_anisette()
         checksum = hmac.new(sk, f"apptokens{adsid}{app_name}".encode("utf-8"), hashlib.sha256).digest()
@@ -662,31 +790,35 @@ class AppleSession:
                 "c": c_val,
                 "checksum": checksum,
                 "o": "apptokens",
-                "t": spd["GsIdmsToken"],
+                "t": idms_tok,
                 "u": adsid,
             },
         )
         r = await client.post(GSA_URL, content=tok_xml, headers=gsa_headers)
         r.raise_for_status()
-        resp = _load_apple_plist(r.content, "GSA apptokens").get("Response", {})
-        status = resp.get("Status", {})
-        ec = int(status.get("ec", 0))
+        resp = _load_apple_plist(r.content, "GSA apptokens").get("Response")
+        if not isinstance(resp, dict):
+            raise AppleAuthError("Apple GSA apptokens returned an unexpected response structure")
+        status = resp.get("Status") if isinstance(resp.get("Status"), dict) else {}
+        ec = _safe_int(status.get("ec"), 0)
         _auth_trace(f"apptokens status ec={ec} has_et={bool(resp.get('et'))}")
         if ec != 0:
+            _trip_lockout_guard(self.email, ec)
             raise AppleAuthError(
                 f"Failed to acquire Xcode app token ({ec}): {status.get('em')}"
             )
 
         et = resp.get("et")
-        if et:
+        if isinstance(et, bytes) and et:
             decrypted = _decrypt_gcm_or_cbc(sk, et)
             tok_plist = _load_apple_plist(decrypted, "GSA decrypted apptokens")
             status_code = tok_plist.get("status-code")
-            if status_code is not None and int(status_code) != 200:
+            if status_code is not None and _safe_int(status_code, 200) != 200:
                 raise AppleAuthError(f"Apple apptokens rejected request (status-code {status_code})")
-            tok_node = (tok_plist.get("t") or {}).get(app_name) or {}
+            dec_t_map = tok_plist.get("t") if isinstance(tok_plist.get("t"), dict) else {}
+            tok_node = dec_t_map.get(app_name) if isinstance(dec_t_map.get(app_name), dict) else {}
             if tok_node.get("token"):
-                self.token = tok_node["token"]
+                self.token = str(tok_node["token"])
                 self.expiry = _normalize_expiry_iso(tok_node.get("expiry"))
 
         if not self.token:
@@ -782,7 +914,8 @@ class AppleSession:
 
     async def list_app_ids(self, team_id: str) -> dict[str, Any]:
         data = await self._portal_request("ios/listAppIds.action", {"teamId": team_id})
-        app_ids = list(data.get("appIds") or [])
+        raw_ids = data.get("appIds")
+        app_ids = [item for item in raw_ids if isinstance(item, dict)] if isinstance(raw_ids, list) else []
         max_qty = _safe_int(data.get("maxQuantity"), 10)
         avail_qty = _safe_int(data.get("availableQuantity"), max(0, max_qty - len(app_ids)))
         return {
@@ -802,31 +935,38 @@ class AppleSession:
         info = await self.list_app_ids(team_id)
         target_lower = bundle_id.lower()
         for item in info["app_ids"]:
-            if str(item.get("identifier") or "").lower() == target_lower:
+            if str(item.get("identifier") or "").lower() == target_lower and item.get("appIdId"):
                 return str(item["appIdId"])
         safe_name = _sanitize_portal_name(app_name, fallback="SignForge App", max_len=40)
         created = await self._portal_request(
             "ios/addAppId.action",
             {"teamId": team_id, "identifier": bundle_id, "name": safe_name},
         )
-        return str(created["appId"]["appIdId"])
+        app_id_node = created.get("appId") if isinstance(created.get("appId"), dict) else {}
+        if not app_id_node.get("appIdId"):
+            raise AppleAuthError("Apple Developer Portal did not return an appIdId when registering App ID")
+        return str(app_id_node["appIdId"])
 
     async def list_app_groups(self, team_id: str) -> list[dict[str, Any]]:
         data = await self._portal_request("ios/listApplicationGroups.action", {"teamId": team_id})
-        return list(data.get("applicationGroupList") or [])
+        raw = data.get("applicationGroupList")
+        return [g for g in raw if isinstance(g, dict)] if isinstance(raw, list) else []
 
     async def ensure_app_group(self, team_id: str, name: str, identifier: str) -> str:
         groups = await self.list_app_groups(team_id)
         target_lower = identifier.lower()
         for g in groups:
-            if str(g.get("identifier") or "").lower() == target_lower:
+            if str(g.get("identifier") or "").lower() == target_lower and g.get("applicationGroup"):
                 return str(g["applicationGroup"])
         safe_name = _sanitize_portal_name(name, fallback="SignForge Group", max_len=40)
         created = await self._portal_request(
             "ios/addApplicationGroup.action",
             {"teamId": team_id, "name": safe_name, "identifier": identifier},
         )
-        return str(created["applicationGroup"]["applicationGroup"])
+        grp_node = created.get("applicationGroup") if isinstance(created.get("applicationGroup"), dict) else {}
+        if not grp_node.get("applicationGroup"):
+            raise AppleAuthError("Apple Developer Portal did not return an applicationGroup ID")
+        return str(grp_node["applicationGroup"])
 
     async def enable_app_groups_on_app_id(self, team_id: str, app_id_id: str) -> None:
         await self._portal_request(
@@ -863,12 +1003,14 @@ class AppleSession:
         self, team_id: str, out_p12_path: Path, p12_password: str = "signforge"
     ) -> Path:
         private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        # RFC 5280 limits X.509 COMMON_NAME (ub-common-name-length) to 64 characters max
+        cn_value = f"SignForge ({self.email[:50]})"
         csr = (
             x509.CertificateSigningRequestBuilder()
             .subject_name(
                 x509.Name(
                     [
-                        x509.NameAttribute(NameOID.COMMON_NAME, f"SignForge ({self.email})"),
+                        x509.NameAttribute(NameOID.COMMON_NAME, cn_value),
                         x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
                     ]
                 )
@@ -977,11 +1119,17 @@ class AppleSession:
             "ios/downloadTeamProvisioningProfile.action",
             {"teamId": team_id, "appIdId": app_id_id},
         )
-        profile_data = resp.get("provisioningProfile", {}).get("encodedProfile")
-        if not profile_data:
+        prof_node = resp.get("provisioningProfile")
+        profile_data = prof_node.get("encodedProfile") if isinstance(prof_node, dict) else None
+        if isinstance(profile_data, str) and profile_data:
+            try:
+                profile_data = base64.b64decode(profile_data)
+            except Exception:
+                profile_data = None
+        if not isinstance(profile_data, (bytes, bytearray)) or not profile_data:
             raise AppleAuthError("Apple did not return encoded provisioning profile")
         out_profile_path.parent.mkdir(parents=True, exist_ok=True)
-        out_profile_path.write_bytes(profile_data)
+        out_profile_path.write_bytes(bytes(profile_data))
         return out_profile_path
 
 

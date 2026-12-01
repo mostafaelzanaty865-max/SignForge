@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import plistlib
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -16,20 +17,45 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 
 from .cert_manager import extract_entitlements_xml, parse_mobileprovision, repack_p12_with_password
 from .config import APPLE_WWDR_G3_PEM, TEMP_DIR, ensure_app_dirs, find_signer_binary
-from .ipa_studio import patch_app_bundle
+from .ipa_studio import dump_plist_preserving_format, patch_app_bundle
 
-_MACHO_MAGICS = {0xFEEDFACE, 0xFEEDFACF, 0xCEFAEDFE, 0xCFFAEDFE, 0xCAFEBABE, 0xBEBAFECA}
+_MACHO_MAGICS = {
+    0xFEEDFACE,
+    0xFEEDFACF,
+    0xCEFAEDFE,
+    0xCFFAEDFE,
+    0xCAFEBABE,
+    0xBEBAFECA,
+    0xCAFEBABF,
+    0xBFBAFECA,
+}
 
 
 class SigningError(RuntimeError):
     pass
 
 
+def _rmtree_force(path: Path) -> None:
+    """Force-remove a directory tree on Windows even with read-only attributes or long paths."""
+    safe_root = _win_long_path(path)
+    if not safe_root.exists():
+        return
+
+    def _on_rm_error(func: Any, target_str: str, _exc: Any) -> None:
+        try:
+            os.chmod(target_str, stat.S_IWRITE | stat.S_IREAD)
+            func(target_str)
+        except OSError:
+            pass
+
+    shutil.rmtree(safe_root, onerror=_on_rm_error)
+
+
 def _strip_code_signatures(root_dir: Path) -> int:
     removed = 0
     for sig_dir in list(root_dir.rglob("_CodeSignature")):
-        if sig_dir.is_dir():
-            shutil.rmtree(sig_dir, ignore_errors=True)
+        if _win_long_path(sig_dir).is_dir():
+            _rmtree_force(sig_dir)
             removed += 1
     return removed
 
@@ -52,7 +78,10 @@ def _export_p12_to_ephemeral_pem(p12_path: Path, p12_password: str, out_pem_path
     Returns (pem_path, already_contains_wwdr_chain).
     """
     pwd = p12_password.encode("utf-8") if p12_password else None
-    private_key, cert, additional_certs = pkcs12.load_key_and_certificates(p12_path.read_bytes(), pwd)
+    try:
+        private_key, cert, additional_certs = pkcs12.load_key_and_certificates(p12_path.read_bytes(), pwd)
+    except Exception as exc:
+        raise SigningError(f"Could not decrypt signing PKCS#12 certificate: {exc}") from exc
     if private_key is None or cert is None:
         raise SigningError("PKCS#12 archive is missing private key or signing certificate")
 
@@ -86,8 +115,9 @@ def _win_long_path(path: Path) -> Path:
 
 def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path, max_total_bytes: int = 8 * 1024 * 1024 * 1024) -> set[str]:
     """
-    Safely extract an IPA archive guarding against Zip Slip path traversal, Windows MAX_PATH
-    overflows, and zip bombs; returns normalized posix paths of any Unix symlink entries.
+    Safely extract an IPA archive guarding against Zip Slip path traversal, Windows NTFS ADS,
+    Windows MAX_PATH overflows, and zip bombs (counting actual decompressed bytes);
+    returns normalized posix paths of any Unix symlink entries.
     """
     dest_root = dest_dir.resolve()
     total_written = 0
@@ -98,7 +128,7 @@ def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path, max_total_bytes: int 
         if not name or name.startswith("/") or name.startswith(".."):
             raise SigningError(f"Unsafe ZIP member path rejected: {info.filename}")
         parts = Path(name).parts
-        if any(part == ".." for part in parts) or (parts and ":" in parts[0]):
+        if any(part == ".." or ":" in part for part in parts):
             raise SigningError(f"Unsafe ZIP member path rejected: {info.filename}")
 
         target = (dest_root / name).resolve()
@@ -114,13 +144,19 @@ def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path, max_total_bytes: int 
             safe_target.mkdir(parents=True, exist_ok=True)
             continue
 
-        total_written += max(0, info.file_size)
-        if total_written > max_total_bytes:
+        if total_written + max(0, info.file_size) > max_total_bytes:
             raise SigningError("IPA uncompressed size exceeds safety limit (8 GB)")
 
         safe_target.parent.mkdir(parents=True, exist_ok=True)
         with zf.open(info, "r") as src, safe_target.open("wb") as dst:
-            shutil.copyfileobj(src, dst, 1024 * 1024)
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > max_total_bytes:
+                    raise SigningError("IPA uncompressed size exceeds safety limit (8 GB)")
+                dst.write(chunk)
 
     return symlinks
 
@@ -138,13 +174,13 @@ def _zip_payload(
     with zipfile.ZipFile(out_ipa_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for file_path in sorted(payload_dir.rglob("*")):
             arcname = file_path.relative_to(payload_parent).as_posix()
-            if file_path.is_dir():
+            safe_fp = _win_long_path(file_path)
+            if safe_fp.is_dir():
                 zi = zipfile.ZipInfo(arcname + "/")
                 zi.create_system = 3  # Unix
                 zi.external_attr = 0o040755 << 16
                 zf.writestr(zi, b"")
             else:
-                safe_fp = _win_long_path(file_path)
                 is_symlink = arcname in symlink_set
                 is_exec = (
                     not is_symlink
@@ -167,18 +203,25 @@ def _zip_payload(
     return out_ipa_path
 
 
-def _verify_rcodesign_signature(binary: str, app_dir: Path, main_executable: str) -> dict[str, bool]:
+def _verify_rcodesign_signature(
+    binary: str, work_dir: Path, app_dir: Path, main_executable: str
+) -> dict[str, bool]:
     """Cryptographically verify the signed main Mach-O contains Slot 5 XML + Slot 7 DER entitlements."""
     target = app_dir / main_executable if main_executable else app_dir
-    proc = subprocess.run(
-        [binary, "print-signature-info", str(target)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    rel_target = target.relative_to(work_dir).as_posix()
+    try:
+        proc = subprocess.run(
+            [binary, "print-signature-info", rel_target],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise SigningError(f"Post-sign rcodesign verification failed to execute: {exc}") from exc
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
     sig_verified = proc.returncode == 0 and ("signature_verifies: false" not in out)
     return {
@@ -211,10 +254,12 @@ def _apply_special_app_patches(
     # Update main app Info.plist ALTAppGroups
     main_info_path = app_dir / "Info.plist"
     if main_info_path.is_file() and group_id:
-        main_pl = plistlib.loads(main_info_path.read_bytes())
-        main_pl["ALTAppGroups"] = [group_id]
-        main_info_path.write_bytes(plistlib.dumps(main_pl, fmt=plistlib.FMT_XML))
-        log_cb(f"Special app ({special}): set main ALTAppGroups -> {group_id}")
+        raw_main = main_info_path.read_bytes()
+        main_pl = plistlib.loads(raw_main)
+        if isinstance(main_pl, dict):
+            main_pl["ALTAppGroups"] = [group_id]
+            main_info_path.write_bytes(dump_plist_preserving_format(raw_main, main_pl))
+            log_cb(f"Special app ({special}): set main ALTAppGroups -> {group_id}")
 
     # Find SideStore target bundle (SideStoreApp.framework for LiveContainer+SideStore, or main app for SideStore)
     target_dir: Path | None = app_dir if special == "sidestore" else None
@@ -226,31 +271,34 @@ def _apply_special_app_patches(
                 if ip.is_file():
                     try:
                         fw_pl = plistlib.loads(ip.read_bytes())
-                        if str(fw_pl.get("CFBundleIdentifier") or "").startswith("com.SideStore.SideStore"):
+                        if isinstance(fw_pl, dict) and str(fw_pl.get("CFBundleIdentifier") or "").startswith("com.SideStore.SideStore"):
                             target_dir = fw
                             break
                     except Exception:
                         continue
 
     if not target_dir:
+        log_cb(f"Special app warning ({special}): SideStore framework target not found inside bundle; skipped SideStore keys")
         return
 
     t_info_path = target_dir / "Info.plist"
     if t_info_path.is_file():
-        t_pl = plistlib.loads(t_info_path.read_bytes())
-        if group_id:
-            t_pl["ALTAppGroups"] = [group_id]
-        if device_udid:
-            t_pl["ALTDeviceID"] = device_udid
-        if anisette_url:
-            t_pl["ALTAnisetteURL"] = anisette_url
-        if cert_serial:
-            t_pl["ALTCertificateID"] = str(cert_serial).lstrip("0").upper()
-        t_info_path.write_bytes(plistlib.dumps(t_pl, fmt=plistlib.FMT_XML))
-        log_cb(
-            f"Special app ({special}): configured {target_dir.name} "
-            f"(ALTDeviceID, ALTAnisetteURL={anisette_url}, ALTCertificateID={t_pl.get('ALTCertificateID')})"
-        )
+        raw_t = t_info_path.read_bytes()
+        t_pl = plistlib.loads(raw_t)
+        if isinstance(t_pl, dict):
+            if group_id:
+                t_pl["ALTAppGroups"] = [group_id]
+            if device_udid:
+                t_pl["ALTDeviceID"] = device_udid
+            if anisette_url:
+                t_pl["ALTAnisetteURL"] = anisette_url
+            if cert_serial:
+                t_pl["ALTCertificateID"] = str(cert_serial).lstrip("0").upper()
+            t_info_path.write_bytes(dump_plist_preserving_format(raw_t, t_pl))
+            log_cb(
+                f"Special app ({special}): configured {target_dir.name} "
+                f"(ALTDeviceID, ALTAnisetteURL={anisette_url}, ALTCertificateID={t_pl.get('ALTCertificateID')})"
+            )
 
     if machine_id:
         try:
@@ -259,6 +307,8 @@ def _apply_special_app_patches(
             log_cb(f"Special app ({special}): embedded ALTCertificate.p12 into {target_dir.name}")
         except Exception as exc:
             log_cb(f"Special app warning: could not embed ALTCertificate.p12: {exc}")
+    else:
+        log_cb(f"Special app note ({special}): Apple machine_id unavailable — ALTCertificate.p12 not embedded (normal in manual P12 mode)")
 
 
 def sign_ipa_sync(
@@ -288,13 +338,21 @@ def sign_ipa_sync(
     if not src_ipa.is_file():
         raise SigningError(f"Source IPA not found: {src_ipa}")
 
-    profile_meta = parse_mobileprovision(Path(profile_path).read_bytes())
+    try:
+        profile_meta = parse_mobileprovision(Path(profile_path).read_bytes())
+    except Exception as exc:
+        raise SigningError(f"Invalid provisioning profile: {exc}") from exc
 
     work_dir = Path(tempfile.mkdtemp(prefix="signforge_", dir=str(TEMP_DIR)))
     try:
         _log(f"Unpacking {src_ipa.name} into temporary workspace")
-        with zipfile.ZipFile(src_ipa, "r") as zf:
-            zip_symlinks = _safe_extract_zip(zf, work_dir)
+        try:
+            with zipfile.ZipFile(src_ipa, "r") as zf:
+                zip_symlinks = _safe_extract_zip(zf, work_dir)
+        except SigningError:
+            raise
+        except (zipfile.BadZipFile, OSError, ValueError) as exc:
+            raise SigningError(f"Could not extract IPA archive '{src_ipa.name}': {exc}") from exc
 
         # Ensure extracted files/dirs are writable on Windows (some macOS-built IPAs carry read-only bits)
         for extracted in work_dir.rglob("*"):
@@ -317,7 +375,10 @@ def sign_ipa_sync(
         app_dir = app_bundles[0]
 
         if patch_options:
-            applied = patch_app_bundle(app_dir, patch_options)
+            try:
+                applied = patch_app_bundle(app_dir, patch_options)
+            except Exception as exc:
+                raise SigningError(f"Failed to patch app bundle: {exc}") from exc
             for item in applied:
                 _log(f"Patch: {item}")
 
@@ -326,7 +387,12 @@ def sign_ipa_sync(
 
         # Read final Info.plist AFTER patching to get concrete CFBundleIdentifier & CFBundleExecutable
         info_plist_path = app_dir / "Info.plist"
-        info_plist = plistlib.loads(info_plist_path.read_bytes()) if info_plist_path.is_file() else {}
+        try:
+            info_plist = plistlib.loads(info_plist_path.read_bytes()) if info_plist_path.is_file() else {}
+        except Exception as exc:
+            raise SigningError(f"App bundle Info.plist is corrupted: {exc}") from exc
+        if not isinstance(info_plist, dict):
+            raise SigningError("App bundle Info.plist root is not a dictionary")
         actual_bundle_id = str(info_plist.get("CFBundleIdentifier") or "").strip()
         main_executable = str(info_plist.get("CFBundleExecutable") or "").strip()
         if not actual_bundle_id:
@@ -342,16 +408,23 @@ def sign_ipa_sync(
         # Embed target mobileprovision & extract concrete entitlements XML (expanding any wildcard .*)
         embedded_mp = app_dir / "embedded.mobileprovision"
         shutil.copy2(profile_path, embedded_mp)
+        try:
+            os.chmod(embedded_mp, 0o666)
+        except OSError:
+            pass
         entitlements_path = work_dir / "entitlements.plist"
         use_lc_keychain = bool(
             special_app_config and special_app_config.get("special_app") in ("sidestore_lc", "livecontainer")
         )
-        extract_entitlements_xml(
-            profile_path,
-            entitlements_path,
-            bundle_id=actual_bundle_id,
-            livecontainer_keychain_groups=use_lc_keychain,
-        )
+        try:
+            extract_entitlements_xml(
+                profile_path,
+                entitlements_path,
+                bundle_id=actual_bundle_id,
+                livecontainer_keychain_groups=use_lc_keychain,
+            )
+        except Exception as exc:
+            raise SigningError(f"Entitlements extraction failed: {exc}") from exc
         team_id = str(profile_meta.get("team_id") or "")
         _log(
             f"Embedded provisioning profile '{profile_meta['name']}' "
@@ -375,8 +448,13 @@ def sign_ipa_sync(
             ]
             # Append Apple WWDR G3 intermediate CA so iOS amfid verifies the complete cert chain
             if not has_wwdr and APPLE_WWDR_G3_PEM.is_file():
-                shutil.copy2(APPLE_WWDR_G3_PEM, work_dir / "wwdr_g3.pem")
-                cmd.extend(["--pem-file", "wwdr_g3.pem"])
+                wwdr_copy = work_dir / "wwdr_g3.pem"
+                shutil.copy2(APPLE_WWDR_G3_PEM, wwdr_copy)
+                try:
+                    os.chmod(wwdr_copy, 0o666)
+                except OSError:
+                    pass
+                cmd.extend(["--pem-file", wwdr_copy.name])
 
             if team_id:
                 cmd.extend(["--team-name", team_id])
@@ -393,31 +471,46 @@ def sign_ipa_sync(
                 ]
             )
         else:
-            Path(output_ipa_path).parent.mkdir(parents=True, exist_ok=True)
+            # Stage short ASCII local copies for zsign to avoid Windows non-ASCII / long-path failures,
+            # sign in-place (-f), then repack cleanly via _zip_payload (preserves Unix +x & symlinks).
+            z_p12 = work_dir / "cert.p12"
+            z_mp = work_dir / "profile.mobileprovision"
+            shutil.copy2(p12_path, z_p12)
+            shutil.copy2(profile_path, z_mp)
+            for staged in (z_p12, z_mp):
+                try:
+                    os.chmod(staged, 0o666)
+                except OSError:
+                    pass
             cmd = [
                 binary,
                 "-k",
-                str(p12_path),
+                z_p12.name,
                 "-p",
                 p12_password,
                 "-m",
-                str(profile_path),
-                "-o",
-                str(output_ipa_path),
+                z_mp.name,
+                "-f",
                 rel_app_dir,
             ]
 
         _log(f"Invoking native signer ({kind}) on {app_dir.name}")
-        proc = subprocess.run(
-            cmd,
-            cwd=str(work_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(work_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SigningError(f"{kind} signing timed out after 180 seconds") from exc
+        except OSError as exc:
+            raise SigningError(f"Failed to launch native signer '{binary}': {exc}") from exc
+
         if proc.returncode != 0:
             err_tail = (proc.stderr or proc.stdout or "").strip()[-800:]
             raise SigningError(f"{kind} signing failed (exit {proc.returncode}): {err_tail}")
@@ -428,7 +521,7 @@ def sign_ipa_sync(
 
         verification: dict[str, bool] | None = None
         if kind == "rcodesign" and main_executable and (app_dir / main_executable).is_file():
-            verification = _verify_rcodesign_signature(binary, app_dir, main_executable)
+            verification = _verify_rcodesign_signature(binary, work_dir, app_dir, main_executable)
             if not (verification["ok"] and verification["has_slot5_xml"] and verification["has_slot7_der"]):
                 raise SigningError(
                     "Post-sign cryptographic check failed: invalid signature or Slot 5 XML / Slot 7 DER entitlements missing."
@@ -440,9 +533,8 @@ def sign_ipa_sync(
             )
 
         out_path = Path(output_ipa_path)
-        if kind == "rcodesign":
-            _log(f"Repacking signed bundle with Unix +x executable modes -> {out_path.name}")
-            _zip_payload(work_dir, out_path, main_executable=main_executable, symlinks=zip_symlinks)
+        _log(f"Repacking signed bundle with Unix +x executable modes -> {out_path.name}")
+        _zip_payload(work_dir, out_path, main_executable=main_executable, symlinks=zip_symlinks)
 
         if not out_path.is_file() or out_path.stat().st_size == 0:
             raise SigningError(f"Signer completed without producing output IPA at {out_path}")
@@ -455,9 +547,10 @@ def sign_ipa_sync(
             "verification": verification,
         }
     finally:
-        # Explicitly delete unencrypted ephemeral private key PEM before workspace cleanup
-        try:
-            (work_dir / "signing.pem").unlink(missing_ok=True)
-        except OSError:
-            pass
-        shutil.rmtree(work_dir, ignore_errors=True)
+        # Explicitly delete unencrypted ephemeral key / staged cert before workspace cleanup
+        for secret_file in ("signing.pem", "cert.p12"):
+            try:
+                (work_dir / secret_file).unlink(missing_ok=True)
+            except OSError:
+                pass
+        _rmtree_force(work_dir)

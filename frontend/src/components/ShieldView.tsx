@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { RefreshCw, ShieldCheck, Smartphone, Trash2, Wifi } from 'lucide-react'
 import { api } from '../api'
 import { formatCountdown, getCopy } from '../i18n'
@@ -14,7 +14,8 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
   const t = getCopy(lang)
   const [tick, setTick] = useState(0)
   const [refreshingAll, setRefreshingAll] = useState(false)
-  const [busyAppId, setBusyAppId] = useState<string | null>(null)
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set())
+  const busyIdsRef = useRef<Set<string>>(new Set())
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [scanNotice, setScanNotice] = useState<string | null>(null)
@@ -23,6 +24,18 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
   const [policyDirty, setPolicyDirty] = useState(false)
   const [savingPolicy, setSavingPolicy] = useState(false)
   const [policySaved, setPolicySaved] = useState(false)
+
+  function beginBusy(id: string): boolean {
+    if (busyIdsRef.current.has(id)) return false
+    busyIdsRef.current.add(id)
+    setBusyIds(new Set(busyIdsRef.current))
+    return true
+  }
+
+  function endBusy(id: string) {
+    busyIdsRef.current.delete(id)
+    setBusyIds(new Set(busyIdsRef.current))
+  }
 
   useEffect(() => {
     const id = window.setInterval(() => setTick((n) => n + 1), 1000)
@@ -66,7 +79,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
   }
 
   async function handleRefreshOne(appId: string) {
-    setBusyAppId(appId)
+    if (!beginBusy(appId)) return
     setActionError(null)
     try {
       await api.shieldRefreshOne(appId)
@@ -74,12 +87,12 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err))
     } finally {
-      setBusyAppId(null)
+      endBusy(appId)
     }
   }
 
   async function handleToggleAuto(appId: string, nextVal: boolean) {
-    setBusyAppId(appId)
+    if (!beginBusy(appId)) return
     setActionError(null)
     try {
       await api.shieldPatchApp(appId, { auto_refresh: nextVal })
@@ -87,12 +100,12 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err))
     } finally {
-      setBusyAppId(null)
+      endBusy(appId)
     }
   }
 
   async function handleRemoveTracked(appId: string) {
-    setBusyAppId(appId)
+    if (!beginBusy(appId)) return
     setActionError(null)
     try {
       await api.shieldDeleteApp(appId)
@@ -101,7 +114,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err))
     } finally {
-      setBusyAppId(null)
+      endBusy(appId)
     }
   }
 
@@ -120,9 +133,9 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
         notify_on_refresh: Boolean(policy.notify_on_refresh),
       })
       setThresholdInput(String(clampedHours))
+      await onReload()
       setPolicyDirty(false)
       setPolicySaved(true)
-      await onReload()
       window.setTimeout(() => setPolicySaved(false), 2000)
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err))
@@ -207,7 +220,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
           <div className="text-[12px] text-[#85858b]">{t.statAppIds}</div>
           <div className="text-[28px] leading-none font-medium text-[#ededed] font-mono-tabular mt-3 text-start">
             <span dir="ltr" className="inline-block">
-              {stats ? `${stats.app_ids_used}/${stats.app_ids_max}` : '0/10'}
+              {stats ? `${stats.app_ids_used}/${stats.app_ids_max}` : '—'}
             </span>
           </div>
         </div>
@@ -235,7 +248,9 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
             <div className="flex flex-col gap-3">
               {apps.map((app) => {
                 const remSec = liveSeconds(app.remaining_seconds)
-                const isRefreshing = app.last_refresh_status === 'refreshing' || busyAppId === app.id
+                const isBusy = busyIds.has(app.id)
+                const isRefreshing = app.last_refresh_status === 'refreshing' || isBusy
+                const clampedPct = Math.max(0, Math.min(100, Number(app.percent_remaining) || 0))
                 const barColor =
                   app.health === 'expired'
                     ? '#e5484d'
@@ -308,7 +323,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
                       <div
                         className="h-full rounded-full"
                         style={{
-                          width: `${app.percent_remaining}%`,
+                          width: `${clampedPct}%`,
                           backgroundColor: barColor,
                         }}
                       />
@@ -338,7 +353,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
                         {app.source === 'signforge' ? (
                           <button
                             type="button"
-                            disabled={busyAppId === app.id}
+                            disabled={isBusy}
                             onClick={() => handleToggleAuto(app.id, !app.auto_refresh)}
                             className="text-[#a1a1a6] hover:text-[#ededed] transition-colors cursor-pointer"
                           >
@@ -372,7 +387,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
                             <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
-                                disabled={busyAppId === app.id}
+                                disabled={isBusy}
                                 onClick={() => handleRemoveTracked(app.id)}
                                 className="h-7 px-2 rounded-[6px] bg-[#e5484d]/15 border border-[#e5484d]/35 text-[#e5484d] text-[12px] cursor-pointer"
                               >

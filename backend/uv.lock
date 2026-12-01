@@ -1978,15 +1978,14 @@ wheels = [
 
 [[package]]
 name = "signforge-backend"
-version = "1.0.5"
+version = "1.0.6"
 source = { editable = "." }
 dependencies = [
-    { name = "aiofiles" },
+    { name = "certifi" },
     { name = "cryptography" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "pymobiledevice3" },
-    { name = "pytest" },
     { name = "python-multipart" },
     { name = "srp" },
     { name = "uvicorn", extra = ["standard"] },
@@ -1996,16 +1995,16 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "pyinstaller" },
+    { name = "pytest" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "aiofiles", specifier = ">=24.1.0" },
+    { name = "certifi", specifier = ">=2024.8.30" },
     { name = "cryptography", specifier = ">=43.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", specifier = ">=0.27.2" },
     { name = "pymobiledevice3", specifier = ">=4.14.0" },
-    { name = "pytest", specifier = ">=8.3.0" },
     { name = "python-multipart", specifier = ">=0.0.12" },
     { name = "srp", specifier = ">=1.0.21" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
@@ -2013,7 +2012,10 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pyinstaller", specifier = ">=6.22.3" }]
+dev = [
+    { name = "pyinstaller", specifier = ">=6.22.3" },
+    { name = "pytest", specifier = ">=8.3.0" },
+]
 
 [[package]]
 name = "six"

@@ -35,6 +35,30 @@ def _check_usbmuxd_port() -> dict[str, Any]:
         }
 
 
+def _query_service_status(service_name: str) -> str | None:
+    """Return 'Running', 'Stopped', etc. for a Windows service via sc.exe, or None if not installed."""
+    try:
+        proc = subprocess.run(
+            ["sc.exe", "query", service_name],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            return None
+        out = proc.stdout or ""
+        if "RUNNING" in out:
+            return "Running"
+        if "STOPPED" in out:
+            return "Stopped"
+        return "Installed"
+    except Exception:
+        return None
+
+
 def _check_itunes_install() -> dict[str, Any]:
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
@@ -46,45 +70,55 @@ def _check_itunes_install() -> dict[str, Any]:
         Path(pf) / "iTunes" / "iTunes.exe",
     ]
     has_direct = any(p.is_file() for p in direct_paths)
-    if has_direct:
+    amds_state = _query_service_status("Apple Mobile Device Service")
+    bonjour_state = _query_service_status("Bonjour Service")
+
+    # Fast local filesystem detection for Windows 11 Microsoft Store Apple Devices / iTunes
+    packages_dir = Path(os.environ.get("LOCALAPPDATA") or "") / "Packages"
+    has_apple_devices = packages_dir.is_dir() and any(packages_dir.glob("AppleInc.AppleDevices*"))
+    has_store_itunes = packages_dir.is_dir() and any(packages_dir.glob("AppleInc.iTunes*"))
+
+    if has_direct or amds_state == "Running":
+        if amds_state and amds_state != "Running":
+            return {
+                "id": "itunes",
+                "title_en": "Apple Mobile Device Drivers",
+                "title_ar": "تعريفات Apple / iTunes",
+                "status": "warning",
+                "detail_en": f"Apple Mobile Device Service is installed but currently {amds_state}. Start it in Windows Services.",
+                "detail_ar": f"خدمة Apple Mobile Device Service مثبتة ولكن حالتها حالياً ({amds_state}). شغّلها من خدمات ويندوز.",
+            }
+        source_en = "Apple Devices app" if (has_apple_devices and not has_direct) else "Direct Apple Mobile Device Support"
+        source_ar = "تطبيق Apple Devices" if (has_apple_devices and not has_direct) else "النسخة الرسمية المباشرة من تعريفات Apple"
+        bonjour_en = f" · Bonjour: {bonjour_state}" if bonjour_state else " · SignForge native Wi-Fi mDNS active"
+        bonjour_ar = f" · Bonjour: {bonjour_state}" if bonjour_state else " · اكتشاف Wi-Fi المباشر مفعّل"
         return {
             "id": "itunes",
             "title_en": "Apple Mobile Device Drivers",
             "title_ar": "تعريفات Apple / iTunes",
             "status": "ok",
-            "detail_en": "Direct Apple Mobile Device Support installation detected.",
-            "detail_ar": "تم العثور على النسخة الرسمية المباشرة من تعريفات Apple.",
+            "detail_en": f"{source_en} running{bonjour_en}.",
+            "detail_ar": f"{source_ar} شغالة{bonjour_ar}.",
         }
 
-    # Check if Microsoft Store iTunes or Windows 11 Apple Devices app is installed
-    has_store = False
-    try:
-        proc = subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; (Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*AppleInc.iTunes*' -or $_.Name -like '*AppleInc.AppleDevices*' }).Count",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        has_store = proc.stdout.strip().isdigit() and int(proc.stdout.strip()) > 0
-    except Exception:
-        pass
+    if has_apple_devices:
+        return {
+            "id": "itunes",
+            "title_en": "Apple Mobile Device Drivers",
+            "title_ar": "تعريفات Apple / iTunes",
+            "status": "ok",
+            "detail_en": "Microsoft Store Apple Devices app detected. Plug in once via USB; SignForge handles Wi-Fi natively.",
+            "detail_ar": "تطبيق Apple Devices مثبت. وصّل الآيفون مرة واحدة بالـ USB، و SignForge سيتولى الـ Wi-Fi مباشرة.",
+        }
 
-    if has_store:
+    if has_store_itunes:
         return {
             "id": "itunes",
             "title_en": "Apple Mobile Device Drivers",
             "title_ar": "تعريفات Apple / iTunes",
             "status": "warning",
-            "detail_en": "Microsoft Store iTunes / Apple Devices detected. Keep it open for USB, or install Apple's direct 64-bit iTunes for always-on Bonjour Wi-Fi auto-refresh.",
-            "detail_ar": "مثبّت نسخة Microsoft Store من iTunes أو Apple Devices. اتركه مفتوحاً للـ USB، أو ثبّت النسخة المباشرة من Apple لتفعيل خدمة Bonjour والتجديد عبر Wi-Fi دائماً.",
+            "detail_en": "Microsoft Store iTunes detected. Keep it open during USB pairing, or install Apple's direct 64-bit iTunes for an always-on background USB service.",
+            "detail_ar": "مثبّت نسخة Microsoft Store من iTunes. اتركه مفتوحاً أثناء الاقتران بالـ USB، أو ثبّت النسخة المباشرة من Apple لخدمة خلفية دائمة.",
             "action_url": "https://www.apple.com/itunes/download/win64",
             "action_label_en": "Direct Apple iTunes 64-bit",
             "action_label_ar": "تحميل iTunes الرسمي المباشر",
@@ -110,15 +144,17 @@ def _check_usb_pnp() -> dict[str, Any]:
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VID_05AC' } | Select-Object Status, FriendlyName | ConvertTo-Json -Compress",
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VID_05AC' } | Select-Object Status, FriendlyName | ConvertTo-Json -Compress",
             ],
             capture_output=True,
             text=True,
-            encoding="utf-8",
+            encoding="utf-8-sig",
             errors="replace",
             timeout=6,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or f"PowerShell exited with code {proc.returncode}").strip()[:120])
         raw = proc.stdout.strip()
         if not raw:
             return {
@@ -130,8 +166,8 @@ def _check_usb_pnp() -> dict[str, Any]:
                 "detail_ar": "لا يوجد جهاز Apple متصل حالياً عبر كابل USB.",
             }
         parsed = json.loads(raw)
-        items = parsed if isinstance(parsed, list) else [parsed]
-        ok_count = sum(1 for i in items if i.get("Status") == "OK")
+        items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+        ok_count = sum(1 for i in items if isinstance(i, dict) and i.get("Status") == "OK")
         return {
             "id": "usb",
             "title_en": "Apple USB Hardware",
@@ -211,9 +247,16 @@ def _check_signer_binary() -> dict[str, Any]:
     }
 
 
+def _is_valid_pem_cert_file(path: Path) -> bool:
+    try:
+        return path.is_file() and b"-----BEGIN CERTIFICATE-----" in path.read_bytes()
+    except OSError:
+        return False
+
+
 def _check_apple_certs() -> dict[str, Any]:
-    has_roots = APPLE_ROOTS_PEM.is_file()
-    has_wwdr = APPLE_WWDR_G3_PEM.is_file()
+    has_roots = _is_valid_pem_cert_file(APPLE_ROOTS_PEM)
+    has_wwdr = _is_valid_pem_cert_file(APPLE_WWDR_G3_PEM)
     if has_roots and has_wwdr:
         return {
             "id": "apple_certs",

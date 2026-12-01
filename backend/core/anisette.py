@@ -71,9 +71,20 @@ def load_private_v3_state() -> dict[str, Any] | None:
 
 def _save_private_v3_state(state: dict[str, Any]) -> None:
     ensure_app_dirs()
-    tmp_path = ANISETTE_V3_STATE_PATH.with_suffix(".tmp")
+    tmp_path = ANISETTE_V3_STATE_PATH.with_name(f".anisette_v3.{uuid.uuid4().hex}.tmp")
     tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
     os.replace(tmp_path, ANISETTE_V3_STATE_PATH)
+
+
+def _clean_https_urls(urls: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for raw in urls or []:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip().rstrip("/")
+        if cleaned.startswith("https://") and cleaned not in out:
+            out.append(cleaned)
+    return out
 
 
 def get_private_identity_status() -> dict[str, Any]:
@@ -110,11 +121,7 @@ async def provision_private_v3_identity(
             if existing:
                 return existing
 
-        candidates = list(
-            dict.fromkeys(
-                [u.rstrip("/") for u in (server_urls or []) + V3_PROVISION_SERVERS if u and u.startswith("https://")]
-            )
-        )
+        candidates = _clean_https_urls((server_urls or []) + V3_PROVISION_SERVERS)
         last_error: Exception | None = None
 
         for base_url in candidates:
@@ -125,8 +132,10 @@ async def provision_private_v3_identity(
                     ci_resp = await client.get(f"{base_url}/v3/client_info", headers={"User-Agent": "SignForge/1.0"})
                     ci_resp.raise_for_status()
                     ci_data = ci_resp.json()
+                    if not isinstance(ci_data, dict):
+                        raise ValueError(f"Unexpected /v3/client_info payload from {base_url}")
                     client_info = _normalize_client_info(ci_data.get("client_info"))
-                    user_agent = ci_data.get("user_agent", "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0")
+                    user_agent = str(ci_data.get("user_agent") or "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0")
 
                     identifier_b64 = base64.b64encode(os.urandom(16)).decode("ascii")
                     device_id = str(uuid.uuid4()).upper()
@@ -229,15 +238,9 @@ async def fetch_anisette_headers(
     Never falls back to shared public v1 identities (which risk Apple account lockouts).
     """
     state = await provision_private_v3_identity(server_urls)
-    base_url = state["server_url"].rstrip("/")
-    # Prioritize THIS identity's provisioning server and mutually-compatible Apple-ADI v3 mirrors
-    fallback_urls = list(
-        dict.fromkeys(
-            [u.rstrip("/") for u in (server_urls or []) if u and u.startswith("https://")]
-            + ([base_url] if base_url.startswith("https://") else [])
-            + [u.rstrip("/") for u in V3_PROVISION_SERVERS if u and u.startswith("https://")]
-        )
-    )
+    base_url = str(state.get("server_url") or "").strip().rstrip("/")
+    # Prioritize THIS identity's persisted working mirror FIRST so an offline default never stalls every call
+    fallback_urls = _clean_https_urls(([base_url] if base_url else []) + (server_urls or []) + V3_PROVISION_SERVERS)
 
     last_error: Exception | None = None
     async with httpx.AsyncClient(timeout=timeout, verify=_apple_ssl_context(), follow_redirects=True) as client:
@@ -250,7 +253,7 @@ async def fetch_anisette_headers(
                 )
                 resp.raise_for_status()
                 data = resp.json()
-                if data.get("result") != "Headers" or not data.get("X-Apple-I-MD") or not data.get("X-Apple-I-MD-M"):
+                if not isinstance(data, dict) or data.get("result") != "Headers" or not data.get("X-Apple-I-MD") or not data.get("X-Apple-I-MD-M"):
                     raise ValueError(f"v3 get_headers rejected at {url}: {data}")
 
                 # Persist working mirror so subsequent calls do not stall on an offline primary
@@ -288,22 +291,18 @@ async def discover_anisette_servers(
     limit: int = 8,
 ) -> list[str]:
     """List Anisette v3 servers from official SideStore registry, prioritizing verified v3 endpoints."""
-    urls: list[str] = []
-    for preferred in V3_PROVISION_SERVERS:
-        clean = preferred.rstrip("/")
-        if clean not in urls:
-            urls.append(clean)
-
-    for u in extra_urls or []:
-        clean = u.rstrip("/")
-        if clean and clean not in urls:
-            urls.append(clean)
+    urls: list[str] = _clean_https_urls(V3_PROVISION_SERVERS + (extra_urls or []))
 
     try:
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
             resp = await client.get(ANISETTE_REGISTRY_URL, headers={"User-Agent": "SignForge/1.0"})
             if resp.status_code == 200:
-                raw_servers = [s for s in (resp.json().get("servers") or []) if isinstance(s, dict)]
+                payload = resp.json()
+                raw_servers = (
+                    [s for s in (payload.get("servers") or []) if isinstance(s, dict)]
+                    if isinstance(payload, dict)
+                    else []
+                )
 
                 def _kind_score(item: dict[str, Any]) -> int:
                     try:
@@ -313,7 +312,9 @@ async def discover_anisette_servers(
 
                 raw_servers.sort(key=_kind_score, reverse=True)
                 for srv in raw_servers:
-                    addr = str(srv.get("address") or "").rstrip("/")
+                    if srv.get("kind") is not None and _kind_score(srv) < 1:
+                        continue
+                    addr = str(srv.get("address") or "").strip().rstrip("/")
                     if addr.startswith("https://") and addr not in urls:
                         urls.append(addr)
     except Exception:
@@ -327,11 +328,7 @@ async def probe_anisette_servers(
     timeout: float = 10.0,
 ) -> list[dict[str, Any]]:
     """Measure true Apple-ADI Anisette v3 (/v3/client_info) availability and latency."""
-    urls = list(
-        dict.fromkeys(
-            [u.rstrip("/") for u in V3_PROVISION_SERVERS + (server_urls or []) if u and u.startswith("https://")]
-        )
-    )
+    urls = _clean_https_urls(V3_PROVISION_SERVERS + (server_urls or []))
 
     async def _probe_one(url: str) -> dict[str, Any]:
         started = time.perf_counter()
@@ -341,7 +338,7 @@ async def probe_anisette_servers(
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
                 if resp.status_code == 200:
                     payload = resp.json()
-                    if payload.get("client_info"):
+                    if isinstance(payload, dict) and payload.get("client_info"):
                         return {
                             "url": url,
                             "status": "online",
