@@ -197,7 +197,7 @@ export function Sidebar({
             <span>{engineOnline ? t.engineOnline : t.engineOffline}</span>
           </span>
           <span className="font-mono-tabular" dir="ltr">
-            v1.0.2
+            v1.0.3
           </span>
         </div>
       </div>

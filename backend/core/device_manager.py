@@ -1,7 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import ipaddress
+import os
 import plistlib
+import re
+import select
+import socket
+import struct
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -17,7 +25,13 @@ from pymobiledevice3.services.installation_proxy import InstallationProxyService
 from pymobiledevice3.services.misagent import MisagentService
 
 from .cert_manager import parse_mobileprovision
-from .config import PAIRINGS_DIR, ensure_app_dirs
+from .config import APP_DATA_DIR, PAIRINGS_DIR, ensure_app_dirs
+from .vault import protect_secret, unprotect_secret
+
+_LOCKDOWN_CACHE_DIR = APP_DATA_DIR / "lockdown_cache"
+# norm_udid -> (ip_address, canonical_udid, pair_record_dict)
+_WIFI_DEVICE_MAP: dict[str, tuple[str, str, dict[str, Any]]] = {}
+_MAC_HINT_RE = re.compile(rb"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})@")
 
 # Friendly marketing names for iPhones (iPhone 8 -> 17 series) and iPads (6th gen -> M4/M5)
 _MODEL_MAP: dict[str, str] = {
@@ -120,6 +134,371 @@ def friendly_model_name(product_type: str | None) -> str:
     return _MODEL_MAP.get(product_type, product_type)
 
 
+def _norm_udid(udid: str | None) -> str:
+    return (udid or "").replace("-", "").strip().upper()
+
+
+def _cache_pair_record(udid: str, pair_record: dict[str, Any] | None) -> None:
+    """Persist a DPAPI-protected copy of a device's Lockdown pair record for direct Wi-Fi renewal."""
+    if not udid or not isinstance(pair_record, dict) or not pair_record.get("HostID"):
+        return
+    try:
+        _LOCKDOWN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        safe_name = re.sub(r"[^A-Za-z0-9_-]+", "", udid)
+        if not safe_name:
+            return
+        payload = base64.b64encode(plistlib.dumps(pair_record, fmt=plistlib.FMT_XML)).decode("ascii")
+        protected = protect_secret(payload)
+        dest = _LOCKDOWN_CACHE_DIR / f"{safe_name}.dpapi"
+        tmp = dest.with_suffix(".dpapi.tmp")
+        tmp.write_text(protected, encoding="utf-8")
+        os.replace(tmp, dest)
+    except Exception:
+        pass
+
+
+def _load_known_pair_records() -> dict[str, tuple[str, dict[str, Any]]]:
+    """
+    Collect saved iOS Lockdown pairing records from Windows Apple Lockdown, Store iTunes/Apple Devices,
+    pymobiledevice3, and SignForge's own DPAPI-protected cache.
+    Returns norm_udid -> (canonical_udid, pair_record_dict).
+    """
+    records: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    def _add_record(stem: str, pr: Any) -> None:
+        if not isinstance(pr, dict):
+            return
+        if not pr.get("HostID") or not pr.get("RootCertificate"):
+            return
+        canon = str(pr.get("UDID") or stem).strip()
+        norm = _norm_udid(canon)
+        if not norm or norm == "SYSTEMCONFIGURATION":
+            return
+        records[norm] = (canon, pr)
+
+    # 1. Official Windows Apple Lockdown directory (direct 64-bit iTunes / Apple Mobile Device Support)
+    candidate_dirs: list[Path] = []
+    program_data = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
+    candidate_dirs.append(program_data / "Apple" / "Lockdown")
+
+    # 2. Microsoft Store iTunes / Apple Devices sandbox Lockdown folders
+    local_app = Path(os.environ.get("LOCALAPPDATA") or "")
+    packages_dir = local_app / "Packages"
+    if packages_dir.is_dir():
+        for pat in ("AppleInc.iTunes*", "AppleInc.AppleDevices*"):
+            for pkg_dir in packages_dir.glob(pat):
+                for rel in (
+                    Path("LocalCache") / "Local" / "Apple Computer" / "Lockdown",
+                    Path("LocalState") / "Lockdown",
+                ):
+                    candidate_dirs.append(pkg_dir / rel)
+
+    # 3. pymobiledevice3 user cache
+    candidate_dirs.append(Path.home() / ".pymobiledevice3")
+
+    for folder in candidate_dirs:
+        if not folder.is_dir():
+            continue
+        try:
+            for pfile in folder.glob("*.plist"):
+                if pfile.stem.lower() == "systemconfiguration":
+                    continue
+                try:
+                    pr = plistlib.loads(pfile.read_bytes())
+                    _add_record(pfile.stem, pr)
+                except Exception:
+                    continue
+        except OSError:
+            continue
+
+    # 4. SignForge DPAPI-protected Lockdown cache (highest priority — most recent USB connection)
+    if _LOCKDOWN_CACHE_DIR.is_dir():
+        try:
+            for dfile in _LOCKDOWN_CACHE_DIR.glob("*.dpapi"):
+                try:
+                    b64_txt = unprotect_secret(dfile.read_text(encoding="utf-8"))
+                    pr = plistlib.loads(base64.b64decode(b64_txt))
+                    _add_record(dfile.stem, pr)
+                except Exception:
+                    continue
+        except OSError:
+            pass
+
+    return records
+
+
+def _get_local_lan_ipv4s() -> list[str]:
+    """Return local LAN IPv4 addresses (prioritizing private RFC1918 Wi-Fi/Ethernet NICs over VPN/Tailscale)."""
+    lan_ips: list[str] = []
+    other_ips: list[str] = []
+    seen: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip_str = info[4][0]
+            if ip_str in seen:
+                continue
+            seen.add(ip_str)
+            try:
+                ip_obj = ipaddress.IPv4Address(ip_str)
+            except ValueError:
+                continue
+            if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified:
+                continue
+            # Exclude CGNAT 100.64.0.0/10 (Tailscale/CGNAT) from primary LAN mDNS list
+            if ip_obj in ipaddress.IPv4Network("100.64.0.0/10"):
+                continue
+            if ip_obj.is_private:
+                lan_ips.append(ip_str)
+            else:
+                other_ips.append(ip_str)
+    except Exception:
+        pass
+    return lan_ips + other_ips
+
+
+def _build_mdns_ptr_query(service_name: str) -> bytes:
+    labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in service_name.rstrip(".").split(".")) + b"\x00"
+    # Unicast-response bit (0x8001) asks iOS devices to reply directly to our ephemeral UDP port
+    return struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0) + labels + struct.pack("!HH", 12, 0x8001)
+
+
+def _discover_mdns_ios_hosts_sync(timeout_s: float = 1.2) -> dict[str, str | None]:
+    """
+    Send a direct mDNS PTR query for _apple-mobdev2._tcp.local on every local LAN IPv4 interface.
+    Returns {ipv4_address: optional_mac_hint_lower} with zero external dependencies.
+    """
+    found: dict[str, str | None] = {}
+    query = _build_mdns_ptr_query("_apple-mobdev2._tcp.local")
+    local_ips = _get_local_lan_ipv4s()
+    sockets_open: list[socket.socket] = []
+
+    try:
+        bind_targets = local_ips if local_ips else [""]
+        for bind_ip in bind_targets:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.setblocking(False)
+                if bind_ip:
+                    s.bind((bind_ip, 0))
+                    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(bind_ip))
+                s.sendto(query, ("224.0.0.251", 5353))
+                sockets_open.append(s)
+            except OSError:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+        if not sockets_open:
+            return found
+
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            remaining = max(0.05, deadline - time.monotonic())
+            readable, _, _ = select.select(sockets_open, [], [], min(0.2, remaining))
+            for sock in readable:
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except OSError:
+                    continue
+                if b"_apple-mobdev2" not in data:
+                    continue
+                sender_ip = addr[0]
+                m = _MAC_HINT_RE.search(data)
+                mac_hint = m.group(1).decode("ascii").lower() if m else None
+                if sender_ip not in found or (mac_hint and not found[sender_ip]):
+                    found[sender_ip] = mac_hint
+            if found and time.monotonic() > deadline - (timeout_s * 0.45):
+                # Give any remaining LAN devices a brief grace window then return promptly
+                break
+    finally:
+        for s in sockets_open:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    return found
+
+
+async def _populate_device_info_from_client(
+    client: Any,
+    info: dict[str, Any],
+    fallback_serial: str,
+) -> dict[str, Any]:
+    is_paired = bool(getattr(client, "paired", False))
+    info["paired"] = is_paired
+    all_vals = await asyncio.wait_for(client.get_value(), timeout=5.0)
+    if isinstance(all_vals, dict):
+        info["udid"] = str(all_vals.get("UniqueDeviceID") or getattr(client, "udid", None) or fallback_serial)
+        info["name"] = str(all_vals.get("DeviceName", "iPhone"))
+        ptype = str(all_vals.get("ProductType", ""))
+        info["product_type"] = ptype
+        info["model_name"] = friendly_model_name(ptype)
+        info["ios_version"] = str(all_vals.get("ProductVersion", ""))
+        info["build_version"] = str(all_vals.get("BuildVersion", ""))
+
+    if not is_paired:
+        info["error"] = "Device not trusted yet. Unlock your iPhone and tap 'Trust This Computer'."
+        return info
+
+    # Cache DPAPI-protected pair record whenever a paired device connects over USB
+    if info["connection_type"] == "USB":
+        pr = getattr(client, "pair_record", None)
+        if isinstance(pr, dict) and pr.get("HostID"):
+            _cache_pair_record(info["udid"], pr)
+
+    try:
+        info["wifi_sync_enabled"] = bool(
+            await asyncio.wait_for(client.get_enable_wifi_connections(), timeout=3.0)
+        )
+    except Exception:
+        if info["connection_type"] == "Network":
+            info["wifi_sync_enabled"] = True
+
+    try:
+        info["developer_mode_enabled"] = bool(
+            await asyncio.wait_for(client.get_developer_mode_status(), timeout=3.0)
+        )
+    except Exception:
+        pass
+
+    try:
+        async with DiagnosticsService(client) as diag:
+            batt = await asyncio.wait_for(diag.get_battery(), timeout=3.0)
+            if isinstance(batt, dict):
+                lvl = batt.get("CurrentCapacity", batt.get("BatteryCurrentCapacity"))
+                chg = batt.get("IsCharging", batt.get("BatteryIsCharging"))
+                if lvl is not None:
+                    info["battery_level"] = int(lvl)
+                if chg is not None:
+                    info["battery_charging"] = bool(chg)
+    except Exception:
+        pass
+
+    if info["battery_level"] is None:
+        try:
+            batt_vals = await asyncio.wait_for(
+                client.get_value(domain="com.apple.mobile.battery"), timeout=3.0
+            )
+            if isinstance(batt_vals, dict):
+                if batt_vals.get("BatteryCurrentCapacity") is not None:
+                    info["battery_level"] = int(batt_vals["BatteryCurrentCapacity"])
+                if batt_vals.get("BatteryIsCharging") is not None:
+                    info["battery_charging"] = bool(batt_vals["BatteryIsCharging"])
+        except Exception:
+            pass
+
+    return info
+
+
+async def _probe_wifi_host(
+    ip: str,
+    mac_hint: str | None,
+    known_records: dict[str, tuple[str, dict[str, Any]]],
+    exclude_norms: set[str],
+) -> dict[str, Any] | None:
+    """Connect directly to an iOS device's Wi-Fi lockdownd (TCP 62078) using saved Lockdown pair records."""
+    # Quick TCP 62078 reachability pre-check so sleeping/firewalled hosts fail fast
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, 62078), timeout=1.2)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+    except Exception:
+        return None
+
+    # Prioritize exact WiFiMACAddress match, then try remaining saved Lockdown records (handles iOS Private Wi-Fi Address!)
+    candidates: list[tuple[int, str, str, dict[str, Any]]] = []
+    for norm, (canon, pr) in known_records.items():
+        if norm in exclude_norms:
+            continue
+        rec_mac = str(pr.get("WiFiMACAddress") or "").strip().lower()
+        prio = 0 if (mac_hint and rec_mac and rec_mac == mac_hint) else 1
+        candidates.append((prio, norm, canon, pr))
+    candidates.sort(key=lambda item: item[0])
+
+    for _, norm, canon, pr in candidates[:8]:
+        try:
+            client = await asyncio.wait_for(
+                lockdown.create_using_tcp(
+                    hostname=ip,
+                    identifier=canon,
+                    pair_record=pr,
+                    autopair=False,
+                ),
+                timeout=3.5,
+            )
+        except Exception:
+            continue
+
+        try:
+            async with client:
+                info: dict[str, Any] = {
+                    "udid": canon,
+                    "connection_type": "Network",
+                    "name": "iPhone",
+                    "product_type": "",
+                    "model_name": "iPhone",
+                    "ios_version": "",
+                    "build_version": "",
+                    "battery_level": None,
+                    "battery_charging": None,
+                    "wifi_sync_enabled": True,
+                    "developer_mode_enabled": None,
+                    "paired": False,
+                    "error": None,
+                }
+                populated = await _populate_device_info_from_client(client, info, canon)
+                if populated.get("paired"):
+                    final_udid = str(populated["udid"])
+                    _WIFI_DEVICE_MAP[_norm_udid(final_udid)] = (ip, final_udid, pr)
+                    return populated
+        except Exception:
+            continue
+
+    return None
+
+
+async def _discover_direct_wifi_devices(exclude_norms: set[str]) -> list[dict[str, Any]]:
+    """
+    Native Windows Wi-Fi iOS discovery via LAN mDNS (_apple-mobdev2._tcp.local) + direct TCP 62078 Lockdown.
+    Works reliably even on iTunes 12.13+ / Microsoft Store iTunes / closed iTunes / iOS Private Wi-Fi Address.
+    """
+    known_records = _load_known_pair_records()
+    if not known_records:
+        return []
+
+    mdns_hosts = await asyncio.to_thread(_discover_mdns_ios_hosts_sync, 1.2)
+    # Include cached Wi-Fi IPs in case a multicast packet was dropped on noisy Wi-Fi
+    for norm, (cached_ip, _canon, _pr) in list(_WIFI_DEVICE_MAP.items()):
+        if norm not in exclude_norms and cached_ip not in mdns_hosts:
+            mdns_hosts[cached_ip] = None
+
+    if not mdns_hosts:
+        return []
+
+    probed = await asyncio.gather(
+        *(
+            _probe_wifi_host(ip, mac_hint, known_records, exclude_norms)
+            for ip, mac_hint in mdns_hosts.items()
+        ),
+        return_exceptions=True,
+    )
+    devices: list[dict[str, Any]] = []
+    seen_norms: set[str] = set(exclude_norms)
+    for item in probed:
+        if isinstance(item, dict) and item.get("udid"):
+            norm = _norm_udid(item["udid"])
+            if norm not in seen_norms:
+                seen_norms.add(norm)
+                devices.append(item)
+    return devices
+
+
 async def _connect_lockdown(
     udid: str | None = None,
     connection_type: str | None = None,
@@ -127,14 +506,56 @@ async def _connect_lockdown(
     autopair: bool = False,
     timeout: float = 8.0,
 ):
-    return await asyncio.wait_for(
-        lockdown.create_using_usbmux(
-            serial=udid,
-            autopair=autopair,
-            connection_type=connection_type,
-        ),
-        timeout=timeout,
-    )
+    norm = _norm_udid(udid)
+    # 1. Prefer USB / usbmuxd when available (always fastest and required for initial pairing)
+    if connection_type != "Network":
+        usbmux_timeout = 3.0 if (norm and norm in _WIFI_DEVICE_MAP and not autopair) else timeout
+        try:
+            return await asyncio.wait_for(
+                lockdown.create_using_usbmux(
+                    serial=udid,
+                    autopair=autopair,
+                    connection_type=connection_type,
+                ),
+                timeout=usbmux_timeout,
+            )
+        except Exception as mux_exc:
+            if autopair or connection_type == "USB" or not norm:
+                raise mux_exc
+
+    # 2. Direct Wi-Fi TCP 62078 Lockdown fallback
+    cached = _WIFI_DEVICE_MAP.get(norm)
+    if cached:
+        ip, canon, pr = cached
+        try:
+            return await asyncio.wait_for(
+                lockdown.create_using_tcp(
+                    hostname=ip,
+                    identifier=canon,
+                    pair_record=pr,
+                    autopair=False,
+                ),
+                timeout=min(timeout, 6.0),
+            )
+        except Exception:
+            _WIFI_DEVICE_MAP.pop(norm, None)
+
+    # 3. Cold Wi-Fi lookup (e.g. background 7-Day Shield scan after DHCP IP change)
+    await _discover_direct_wifi_devices(exclude_norms=set())
+    cached = _WIFI_DEVICE_MAP.get(norm)
+    if cached:
+        ip, canon, pr = cached
+        return await asyncio.wait_for(
+            lockdown.create_using_tcp(
+                hostname=ip,
+                identifier=canon,
+                pair_record=pr,
+                autopair=False,
+            ),
+            timeout=min(timeout, 8.0),
+        )
+
+    raise RuntimeError(f"iOS device {udid or ''} is not reachable via USB or Wi-Fi.")
 
 
 async def pair_device(udid: str) -> dict[str, Any]:
@@ -146,6 +567,8 @@ async def pair_device(udid: str) -> dict[str, Any]:
             paired = bool(getattr(client, "paired", True))
         name = str(await asyncio.wait_for(client.get_value(key="DeviceName"), timeout=5.0) or "iPhone")
         canonical_udid = str(getattr(client, "udid", None) or udid)
+        if paired:
+            _cache_pair_record(canonical_udid, getattr(client, "pair_record", None))
         return {"ok": paired, "paired": paired, "udid": canonical_udid, "name": name}
 
 
@@ -167,61 +590,7 @@ async def _probe_single_device(serial: str, conn_type: str) -> dict[str, Any]:
     }
     try:
         async with await _connect_lockdown(serial, conn_type) as client:
-            is_paired = bool(getattr(client, "paired", False))
-            info["paired"] = is_paired
-            all_vals = await asyncio.wait_for(client.get_value(), timeout=5.0)
-            if isinstance(all_vals, dict):
-                info["udid"] = str(all_vals.get("UniqueDeviceID") or getattr(client, "udid", None) or serial)
-                info["name"] = str(all_vals.get("DeviceName", "iPhone"))
-                ptype = str(all_vals.get("ProductType", ""))
-                info["product_type"] = ptype
-                info["model_name"] = friendly_model_name(ptype)
-                info["ios_version"] = str(all_vals.get("ProductVersion", ""))
-                info["build_version"] = str(all_vals.get("BuildVersion", ""))
-
-            if not is_paired:
-                info["error"] = "Device not trusted yet. Unlock your iPhone and tap 'Trust This Computer'."
-                return info
-
-            try:
-                info["wifi_sync_enabled"] = bool(
-                    await asyncio.wait_for(client.get_enable_wifi_connections(), timeout=3.0)
-                )
-            except Exception:
-                pass
-
-            try:
-                info["developer_mode_enabled"] = bool(
-                    await asyncio.wait_for(client.get_developer_mode_status(), timeout=3.0)
-                )
-            except Exception:
-                pass
-
-            try:
-                async with DiagnosticsService(client) as diag:
-                    batt = await asyncio.wait_for(diag.get_battery(), timeout=3.0)
-                    if isinstance(batt, dict):
-                        lvl = batt.get("CurrentCapacity", batt.get("BatteryCurrentCapacity"))
-                        chg = batt.get("IsCharging", batt.get("BatteryIsCharging"))
-                        if lvl is not None:
-                            info["battery_level"] = int(lvl)
-                        if chg is not None:
-                            info["battery_charging"] = bool(chg)
-            except Exception:
-                pass
-
-            if info["battery_level"] is None:
-                try:
-                    batt_vals = await asyncio.wait_for(
-                        client.get_value(domain="com.apple.mobile.battery"), timeout=3.0
-                    )
-                    if isinstance(batt_vals, dict):
-                        if batt_vals.get("BatteryCurrentCapacity") is not None:
-                            info["battery_level"] = int(batt_vals["BatteryCurrentCapacity"])
-                        if batt_vals.get("BatteryIsCharging") is not None:
-                            info["battery_charging"] = bool(batt_vals["BatteryIsCharging"])
-                except Exception:
-                    pass
+            return await _populate_device_info_from_client(client, info, serial)
     except Exception as exc:
         info["error"] = str(exc)
 
@@ -229,23 +598,22 @@ async def _probe_single_device(serial: str, conn_type: str) -> dict[str, Any]:
 
 
 async def list_devices() -> list[dict[str, Any]]:
-    """Discover all USB and Wi-Fi iOS devices currently visible to usbmuxd in parallel."""
+    """Discover all USB (usbmuxd) and Wi-Fi (usbmuxd + direct LAN mDNS/TCP Lockdown) iOS devices in parallel."""
     try:
-        mux_devices = await asyncio.wait_for(usbmux.list_devices(), timeout=4.0)
+        mux_devices = await asyncio.wait_for(usbmux.list_devices(), timeout=3.0)
     except Exception:
-        return []
+        mux_devices = []
 
     # Deduplicate by normalized dashless serial (A12+ USB vs Wi-Fi can differ by hyphen), preferring USB
     by_norm_serial: dict[str, Any] = {}
     for dev in mux_devices:
         serial = getattr(dev, "serial", "")
-        norm = serial.replace("-", "").upper()
+        norm = _norm_udid(serial)
+        if not norm:
+            continue
         conn = getattr(dev, "connection_type", "USB")
         if norm not in by_norm_serial or conn == "USB":
             by_norm_serial[norm] = dev
-
-    if not by_norm_serial:
-        return []
 
     async def _bounded_probe(dev: Any) -> dict[str, Any]:
         serial = getattr(dev, "serial", "")
@@ -269,7 +637,24 @@ async def list_devices() -> list[dict[str, Any]]:
                 "error": str(exc) or "Device probe timed out",
             }
 
-    results = list(await asyncio.gather(*(_bounded_probe(dev) for dev in by_norm_serial.values())))
+    usb_task = (
+        asyncio.gather(*(_bounded_probe(dev) for dev in by_norm_serial.values()))
+        if by_norm_serial
+        else asyncio.sleep(0, result=[])
+    )
+    wifi_task = _discover_direct_wifi_devices(exclude_norms=set(by_norm_serial.keys()))
+    mux_results, direct_wifi_results = await asyncio.gather(usb_task, wifi_task)
+
+    # Merge preferring USB/usbmuxd entries over direct Wi-Fi for the same normalized UDID
+    merged: dict[str, dict[str, Any]] = {}
+    for dev in list(mux_results) + list(direct_wifi_results):
+        norm = _norm_udid(dev.get("udid"))
+        if not norm:
+            continue
+        if norm not in merged or (dev.get("connection_type") == "USB" and merged[norm].get("connection_type") != "USB"):
+            merged[norm] = dev
+
+    results = list(merged.values())
     results.sort(key=lambda d: (0 if d["connection_type"] == "USB" else 1, d["name"].lower()))
     return results
 
@@ -320,7 +705,7 @@ async def get_installed_apps_and_profiles(udid: str) -> dict[str, Any]:
             wildcard_profiles.append(p)
         elif pat:
             prev = exact_profiles.get(pat)
-            if not prev or (p.get("remaining_seconds", 0) > prev.get("remaining_seconds", 0)):
+            if not prev or ((p.get("remaining_seconds") or 0) > (prev.get("remaining_seconds") or 0)):
                 exact_profiles[pat] = p
 
     apps_list: list[dict[str, Any]] = []
@@ -403,7 +788,10 @@ async def install_signed_ipa(
         async with InstallationProxyService(client) as installer:
             def _handler(pct: int) -> None:
                 if progress_cb:
-                    progress_cb(int(pct))
+                    try:
+                        progress_cb(int(pct))
+                    except Exception:
+                        pass
 
             await asyncio.wait_for(
                 installer.install_from_local(

@@ -897,3 +897,39 @@ def test_v102_session_dpapi_safe_json_toast_and_port_guard():
             os.environ.pop("SIGNFORGE_PORT", None)
         else:
             os.environ["SIGNFORGE_PORT"] = prev_port
+
+
+def test_v103_direct_wifi_mdns_query_and_dpapi_lockdown_cache():
+    import core.device_manager as dm
+
+    # 1. mDNS PTR query carries _apple-mobdev2 wire label and unicast-response flag 0x8001
+    pkt = dm._build_mdns_ptr_query("_apple-mobdev2._tcp.local")
+    assert b"\x0e_apple-mobdev2\x04_tcp\x05local\x00" in pkt
+    assert pkt.endswith(struct.pack("!HH", 12, 0x8001))
+
+    # 2. Dashless UDID normalization
+    assert dm._norm_udid("00008120-0000000000000001") == "000081200000000000000001"
+
+    # 3. DPAPI-protected Lockdown pair record cache roundtrip (isolated temp dir)
+    orig_cache_dir = dm._LOCKDOWN_CACHE_DIR
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            dm._LOCKDOWN_CACHE_DIR = Path(td)
+            fake_pr = {
+                "UDID": SAMPLE_UDID,
+                "HostID": "TEST-HOST-ID-9999",
+                "RootCertificate": b"FAKE-CERT-BYTES",
+                "WiFiMACAddress": "aa:bb:cc:dd:ee:ff",
+            }
+            dm._cache_pair_record(SAMPLE_UDID, fake_pr)
+            dpapi_file = Path(td) / f"{SAMPLE_UDID}.dpapi"
+            assert dpapi_file.is_file()
+            raw_txt = dpapi_file.read_text(encoding="utf-8")
+            assert "TEST-HOST-ID-9999" not in raw_txt
+            loaded = dm._load_known_pair_records()
+            norm = dm._norm_udid(SAMPLE_UDID)
+            assert norm in loaded
+            assert loaded[norm][0] == SAMPLE_UDID
+            assert loaded[norm][1]["HostID"] == "TEST-HOST-ID-9999"
+    finally:
+        dm._LOCKDOWN_CACHE_DIR = orig_cache_dir

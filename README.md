@@ -48,7 +48,7 @@ Most Windows iOS sideloading tools force you to choose between closed-source uti
 - **Native Cryptographic iOS Signing (`rcodesign`):** Signs arm64 bundles on Windows with Slot 5 XML Entitlements, Slot 7 DER Entitlements (required on iOS 15–27), Team ID in `CodeDirectory`, full Apple WWDR G3 certificate chain, wildcard entitlement expansion (`TEAMID.*`), and Unix `+x` (`0o755`) ZIP permissions — verified cryptographically before packaging.
 - **Exclusive Per-PC Private Anisette v3 + LockoutGuard:** Provisions a private, persistent per-PC Apple ADI identity stored locally in `%LOCALAPPDATA%\SignForge\anisette_v3.json` (so your PC never shares a public v1 machine ID with other users) and contacts mutually-compatible HTTPS Anisette v3 endpoints to mint fresh per-session OTPs, backed by a 60-second anti-lockout cooldown on risky Apple error codes.
 - **Zero-PC Independence Lab (`LiveContainer + SideStore`):** Automatically registers the Apple Developer Portal App Group (`APG3427HIY`), injects `ALTCertificate.p12` + `ALTDeviceID` + 128 isolated LiveContainer keychain access groups, enables `EnableWifiDebugging`, generates a combined **iOS 17.4–27 RemotePairing (`RPPairing` Ed25519) + Lockdown** pairing file, and delivers it straight into `/Documents/SideStore/Documents/ALTPairingFile.mobiledevicepairing` over USB.
-- **7-Day Renewal Shield:** Runs quietly in the Windows system tray, monitors live on-device provisioning lifetimes via `misagent`, and silently re-signs apps over Wi-Fi or USB before expiry (preserving 100% of app data) with DPAPI-encrypted credential storage.
+- **7-Day Renewal Shield (with Native Direct Wi-Fi Discovery):** Runs quietly in the Windows system tray, discovers paired iPhones directly over LAN Wi-Fi (`_apple-mobdev2._tcp` mDNS + TCP 62078 Lockdown — even with iTunes closed, on iTunes 12.13+, or with iOS Private Wi-Fi Address enabled), monitors live on-device provisioning lifetimes via `misagent`, and silently re-signs apps over Wi-Fi or USB before expiry (preserving 100% of app data) with DPAPI-encrypted credential storage.
 - **IPA Studio & Pre-Sign Patcher:** Extracts uncrushed CgBI PNG app icons, Mach-O architectures, frameworks, and App ID budgets; supports display name override, Bundle ID cloning, version/MinOS override, Files/iTunes document sharing, and extension stripping.
 - **System Doctor:** Instant 7-point diagnostics covering `rcodesign`, Apple Root/WWDR G3 certs, Private Anisette v3 identity, `usbmuxd` (`127.0.0.1:27015`), Apple Mobile Device drivers, USB PnP interfaces, and Anisette v3 latency.
 
@@ -78,7 +78,7 @@ flowchart LR
 
 ### Option 1: Portable Windows x64 Release (No Python or Rust Required)
 1. Install Apple's direct 64-bit iTunes drivers from [apple.com/itunes/download/win64](https://www.apple.com/itunes/download/win64) *(recommended — installs Apple Mobile Device + Bonjour services for automatic Wi-Fi discovery and renewal; Microsoft Store iTunes only works while open over USB)*.
-2. Download `SignForge-v1.0.2-Windows-x64-Portable.zip` from [**GitHub Releases**](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest) and extract it.
+2. Download `SignForge-v1.0.3-Windows-x64-Portable.zip` from [**GitHub Releases**](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest) and extract it.
 3. Run `SignForge.exe`. *(If Windows SmartScreen appears on first launch because the binary is community open-source without a paid EV certificate, click **More info → Run anyway**).*
 
 ### Option 2: Build & Run From Source (Developers)
@@ -96,7 +96,7 @@ flowchart LR
 To build the self-contained portable Windows release ZIP locally:
 
 ```powershell
-.\scripts\build-release.ps1 -Version 1.0.2
+.\scripts\build-release.ps1 -Version 1.0.3
 ```
 
 ---

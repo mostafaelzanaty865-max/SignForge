@@ -1,7 +1,7 @@
 {
   "name": "signforge-frontend",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.0.3",
   "author": "Mostafa Elzanaty",
   "license": "GPL-3.0-or-later",
   "type": "module",
