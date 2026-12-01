@@ -935,10 +935,12 @@ def test_v103_direct_wifi_mdns_query_and_dpapi_lockdown_cache():
         dm._LOCKDOWN_CACHE_DIR = orig_cache_dir
 
 
-def test_install_signed_ipa_uses_separate_sessions_and_ignores_cleanup_disconnect():
+def test_install_signed_ipa_single_heartbeat_resumable_and_ignores_cleanup_disconnect():
     import core.device_manager as dm
 
     events: list[str] = []
+    remote_store: dict[str, bytearray] = {}
+    write_calls = 0
 
     class _FakeClient:
         def __init__(self, idx: int):
@@ -955,6 +957,7 @@ def test_install_signed_ipa_uses_separate_sessions_and_ignores_cleanup_disconnec
     class _FakeAfc:
         def __init__(self, client):
             self.client = client
+            self._open_path = ""
 
         async def __aenter__(self):
             events.append(f"afc_open:{self.client.idx}")
@@ -967,12 +970,38 @@ def test_install_signed_ipa_uses_separate_sessions_and_ignores_cleanup_disconnec
         async def makedirs(self, path: str):
             events.append("afc_makedirs")
 
-        async def push(self, local_path: str, remote_path: str, progress_bar: bool = False):
-            events.append(f"afc_push:pb={progress_bar}")
+        async def listdir(self, path: str):
+            return [".", "..", "stale_old.ipa"]
+
+        async def stat(self, path: str):
+            if path not in remote_store:
+                raise FileNotFoundError(path)
+            return {"st_size": len(remote_store[path])}
+
+        async def fopen(self, path: str, mode: str):
+            self._open_path = path
+            events.append(f"afc_fopen:{mode}")
+            if mode == "w":
+                remote_store[path] = bytearray()
+            else:
+                remote_store.setdefault(path, bytearray())
+            return 1
+
+        async def fwrite(self, handle: int, chunk: bytes, chunk_size: int = 0):
+            nonlocal write_calls
+            write_calls += 1
+            remote_store[self._open_path].extend(chunk)
+            # Simulate transient Wi-Fi drop after first chunk on attempt 1!
+            if write_calls == 1:
+                raise ConnectionResetError("Connection was terminated abruptly.")
+
+        async def fclose(self, handle: int):
+            events.append("afc_fclose")
 
         async def rm_single(self, remote_path: str, force: bool = True):
             events.append("afc_rm_single")
-            raise ConnectionResetError("Connection was terminated abruptly.")
+            if not remote_path.endswith("stale_old.ipa"):
+                raise ConnectionResetError("Connection was terminated abruptly.")
 
     class _FakeInstaller:
         def __init__(self, client):
@@ -988,6 +1017,7 @@ def test_install_signed_ipa_uses_separate_sessions_and_ignores_cleanup_disconnec
 
         async def send_package(self, cmd, options, handler, remote_path):
             events.append(f"send_package:{cmd}")
+            assert dm._norm_udid(SAMPLE_UDID) in dm._ACTIVE_WIFI_OPS
             if handler:
                 handler(50)
                 handler(100)
@@ -1007,15 +1037,16 @@ def test_install_signed_ipa_uses_separate_sessions_and_ignores_cleanup_disconnec
     try:
         with tempfile.TemporaryDirectory() as td:
             ipa = Path(td) / "big.ipa"
-            ipa.write_bytes(b"PK\x03\x04dummy")
-            # Even though cleanup rm_single raises ConnectionResetError, install MUST succeed cleanly!
+            # Two chunks (> 256 KB) to exercise mid-upload disconnect -> resume in 'a' mode!
+            payload_bytes = b"A" * (300 * 1024)
+            ipa.write_bytes(payload_bytes)
             asyncio.run(dm.install_signed_ipa(SAMPLE_UDID, ipa, progress_cb=pcts.append))
     finally:
         dm._connect_lockdown, dm.AfcService, dm.InstallationProxyService = orig_conn, orig_afc, orig_inst
 
     assert pcts == [50, 100]
-    assert events == [
-        "connect:1", "afc_open:1", "afc_makedirs", "afc_push:pb=False", "afc_close:1", "close:1",
-        "connect:2", "inst_open:2", "send_package:Install", "inst_close:2", "close:2",
-        "connect:3", "afc_open:3", "afc_rm_single", "afc_close:3", "close:3",
-    ]
+    assert dm._norm_udid(SAMPLE_UDID) not in dm._ACTIVE_WIFI_OPS
+    assert "afc_fopen:w" in events and "afc_fopen:a" in events
+    assert "send_package:Install" in events
+    # Verify final assembled bytes on iOS equal exact source IPA bytes
+    assert any(bytes(v) == payload_bytes for v in remote_store.values())

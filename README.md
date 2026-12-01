@@ -78,7 +78,7 @@ flowchart LR
 
 ### Option 1: Portable Windows x64 Release (No Python or Rust Required)
 1. Install Apple's direct 64-bit iTunes drivers from [apple.com/itunes/download/win64](https://www.apple.com/itunes/download/win64) *(recommended — installs Apple Mobile Device + Bonjour services for automatic Wi-Fi discovery and renewal; Microsoft Store iTunes only works while open over USB)*.
-2. Download `SignForge-v1.0.3-Windows-x64-Portable.zip` from [**GitHub Releases**](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest) and extract it.
+2. Download `SignForge-v1.0.4-Windows-x64-Portable.zip` from [**GitHub Releases**](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest) and extract it.
 3. Run `SignForge.exe`. *(If Windows SmartScreen appears on first launch because the binary is community open-source without a paid EV certificate, click **More info → Run anyway**).*
 
 ### Option 2: Build & Run From Source (Developers)
@@ -96,7 +96,7 @@ flowchart LR
 To build the self-contained portable Windows release ZIP locally:
 
 ```powershell
-.\scripts\build-release.ps1 -Version 1.0.3
+.\scripts\build-release.ps1 -Version 1.0.4
 ```
 
 ---

@@ -33,6 +33,14 @@ from .vault import protect_secret, unprotect_secret
 _LOCKDOWN_CACHE_DIR = APP_DATA_DIR / "lockdown_cache"
 # norm_udid -> (ip_address, canonical_udid, pair_record_dict)
 _WIFI_DEVICE_MAP: dict[str, tuple[str, str, dict[str, Any]]] = {}
+# Active Wi-Fi transfer guards: iOS drops ALL services for a HostID if any second
+# TcpLockdownClient opens & closes a heartbeat while an install/upload is running!
+_ACTIVE_WIFI_OPS: set[str] = set()
+_LAST_DEVICE_INFO: dict[str, dict[str, Any]] = {}
+_LAST_APPS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_LAST_WIFI_SCAN: tuple[float, list[dict[str, Any]]] = (0.0, [])
+_WIFI_SCAN_TTL_SECONDS = 10.0
+_WIFI_APPS_TTL_SECONDS = 45.0
 _MAC_HINT_RE = re.compile(rb"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})@")
 
 # Friendly marketing names for iPhones (iPhone 8 -> 17 series) and iPads (6th gen -> M4/M5)
@@ -366,31 +374,36 @@ async def _populate_device_info_from_client(
     except Exception:
         pass
 
+    # Read battery via lockdownd domain FIRST (zero extra service/heartbeat started over Wi-Fi!)
     try:
-        async with DiagnosticsService(client) as diag:
-            batt = await asyncio.wait_for(diag.get_battery(), timeout=3.0)
-            if isinstance(batt, dict):
-                lvl = batt.get("CurrentCapacity", batt.get("BatteryCurrentCapacity"))
-                chg = batt.get("IsCharging", batt.get("BatteryIsCharging"))
-                if lvl is not None:
-                    info["battery_level"] = int(lvl)
-                if chg is not None:
-                    info["battery_charging"] = bool(chg)
+        batt_vals = await asyncio.wait_for(
+            client.get_value(domain="com.apple.mobile.battery"), timeout=3.0
+        )
+        if isinstance(batt_vals, dict):
+            if batt_vals.get("BatteryCurrentCapacity") is not None:
+                info["battery_level"] = int(batt_vals["BatteryCurrentCapacity"])
+            if batt_vals.get("BatteryIsCharging") is not None:
+                info["battery_charging"] = bool(batt_vals["BatteryIsCharging"])
     except Exception:
         pass
 
-    if info["battery_level"] is None:
+    # Only fall back to DiagnosticsService over USB (avoid spawning a Wi-Fi heartbeat just for battery!)
+    if info["battery_level"] is None and info["connection_type"] == "USB":
         try:
-            batt_vals = await asyncio.wait_for(
-                client.get_value(domain="com.apple.mobile.battery"), timeout=3.0
-            )
-            if isinstance(batt_vals, dict):
-                if batt_vals.get("BatteryCurrentCapacity") is not None:
-                    info["battery_level"] = int(batt_vals["BatteryCurrentCapacity"])
-                if batt_vals.get("BatteryIsCharging") is not None:
-                    info["battery_charging"] = bool(batt_vals["BatteryIsCharging"])
+            async with DiagnosticsService(client) as diag:
+                batt = await asyncio.wait_for(diag.get_battery(), timeout=3.0)
+                if isinstance(batt, dict):
+                    lvl = batt.get("CurrentCapacity", batt.get("BatteryCurrentCapacity"))
+                    chg = batt.get("IsCharging", batt.get("BatteryIsCharging"))
+                    if lvl is not None:
+                        info["battery_level"] = int(lvl)
+                    if chg is not None:
+                        info["battery_charging"] = bool(chg)
         except Exception:
             pass
+
+    if info.get("udid"):
+        _LAST_DEVICE_INFO[_norm_udid(info["udid"])] = dict(info)
 
     return info
 
@@ -465,11 +478,20 @@ async def _probe_wifi_host(
     return None
 
 
-async def _discover_direct_wifi_devices(exclude_norms: set[str]) -> list[dict[str, Any]]:
+async def _discover_direct_wifi_devices(exclude_norms: set[str], *, force: bool = False) -> list[dict[str, Any]]:
     """
     Native Windows Wi-Fi iOS discovery via LAN mDNS (_apple-mobdev2._tcp.local) + direct TCP 62078 Lockdown.
     Works reliably even on iTunes 12.13+ / Microsoft Store iTunes / closed iTunes / iOS Private Wi-Fi Address.
     """
+    global _LAST_WIFI_SCAN
+    now = time.monotonic()
+    if not force and _LAST_WIFI_SCAN[1] and (now - _LAST_WIFI_SCAN[0]) < _WIFI_SCAN_TTL_SECONDS:
+        return [
+            dict(d)
+            for d in _LAST_WIFI_SCAN[1]
+            if _norm_udid(d.get("udid")) not in exclude_norms
+        ]
+
     known_records = _load_known_pair_records()
     if not known_records:
         return []
@@ -481,6 +503,7 @@ async def _discover_direct_wifi_devices(exclude_norms: set[str]) -> list[dict[st
             mdns_hosts[cached_ip] = None
 
     if not mdns_hosts:
+        _LAST_WIFI_SCAN = (now, [])
         return []
 
     probed = await asyncio.gather(
@@ -498,6 +521,7 @@ async def _discover_direct_wifi_devices(exclude_norms: set[str]) -> list[dict[st
             if norm not in seen_norms:
                 seen_norms.add(norm)
                 devices.append(item)
+    _LAST_WIFI_SCAN = (time.monotonic(), [dict(d) for d in devices])
     return devices
 
 
@@ -543,7 +567,7 @@ async def _connect_lockdown(
             _WIFI_DEVICE_MAP.pop(norm, None)
 
     # 3. Cold Wi-Fi lookup (e.g. background 7-Day Shield scan after DHCP IP change)
-    await _discover_direct_wifi_devices(exclude_norms=set())
+    await _discover_direct_wifi_devices(exclude_norms=set(), force=True)
     cached = _WIFI_DEVICE_MAP.get(norm)
     if cached:
         ip, canon, pr = cached
@@ -644,12 +668,21 @@ async def list_devices() -> list[dict[str, Any]]:
         if by_norm_serial
         else asyncio.sleep(0, result=[])
     )
-    wifi_task = _discover_direct_wifi_devices(exclude_norms=set(by_norm_serial.keys()))
+    # Never open a second TcpLockdownClient to a device actively installing/uploading over Wi-Fi
+    exclude_wifi = set(by_norm_serial.keys()) | set(_ACTIVE_WIFI_OPS)
+    wifi_task = _discover_direct_wifi_devices(exclude_norms=exclude_wifi)
     mux_results, direct_wifi_results = await asyncio.gather(usb_task, wifi_task)
+
+    # Include cached telemetry for any Wi-Fi device currently mid-transfer so the UI stays rock-steady
+    active_cached = [
+        dict(_LAST_DEVICE_INFO[norm])
+        for norm in _ACTIVE_WIFI_OPS
+        if norm not in by_norm_serial and norm in _LAST_DEVICE_INFO
+    ]
 
     # Merge preferring USB/usbmuxd entries over direct Wi-Fi for the same normalized UDID
     merged: dict[str, dict[str, Any]] = {}
-    for dev in list(mux_results) + list(direct_wifi_results):
+    for dev in list(mux_results) + list(direct_wifi_results) + active_cached:
         norm = _norm_udid(dev.get("udid"))
         if not norm:
             continue
@@ -676,8 +709,19 @@ async def enable_wifi_sync(udid: str, enabled: bool = True) -> bool:
         return bool(await client.get_enable_wifi_connections())
 
 
-async def get_installed_apps_and_profiles(udid: str) -> dict[str, Any]:
+async def get_installed_apps_and_profiles(udid: str, *, force: bool = False) -> dict[str, Any]:
     """Return user apps on the device merged with real provisioning profile expirations from misagent."""
+    norm = _norm_udid(udid)
+    cached_entry = _LAST_APPS_CACHE.get(norm)
+    # Never open a competing TcpLockdownClient heartbeat while an upload/install is active on this device
+    if norm in _ACTIVE_WIFI_OPS and cached_entry is not None:
+        return dict(cached_entry[1])
+    # Reuse recent Wi-Fi apps snapshot (45s TTL) so 15s UI polling doesn't repeatedly wake the iPhone's Wi-Fi radio
+    is_wifi_device = norm in _WIFI_DEVICE_MAP
+    if not force and is_wifi_device and cached_entry is not None:
+        if (time.monotonic() - cached_entry[0]) < _WIFI_APPS_TTL_SECONDS:
+            return dict(cached_entry[1])
+
     async with await _connect_lockdown(udid) as client:
         apps_raw: dict[str, dict[str, Any]] = {}
         async with InstallationProxyService(client) as installer:
@@ -766,7 +810,7 @@ async def get_installed_apps_and_profiles(udid: str) -> dict[str, Any]:
         )
     )
 
-    return {
+    result = {
         "udid": udid,
         "total_user_apps": len(apps_list),
         "sideloaded_count": sum(1 for a in apps_list if a["is_sideloaded"]),
@@ -774,6 +818,80 @@ async def get_installed_apps_and_profiles(udid: str) -> dict[str, Any]:
         "apps": apps_list,
         "profiles": profiles_parsed,
     }
+    _LAST_APPS_CACHE[norm] = (time.monotonic(), result)
+    return result
+
+
+_AFC_WIFI_CHUNK_SIZE = 256 * 1024  # 256 KB optimal AFC packet size over Wi-Fi TLS
+
+
+async def _upload_ipa_on_client(
+    client: Any,
+    ipa_file: Path,
+    remote_dir: str,
+    remote_path: str,
+    deadline: float,
+    *,
+    prune_old: bool = False,
+    resume_if_exists: bool = False,
+) -> None:
+    """Stream-upload an IPA in 256 KB AFC chunks over an already-open Lockdown client."""
+    total_size = ipa_file.stat().st_size
+    async with AfcService(client) as afc:
+        await asyncio.wait_for(afc.makedirs(remote_dir), timeout=15.0)
+
+        if prune_old:
+            try:
+                for existing in await asyncio.wait_for(afc.listdir(remote_dir), timeout=8.0):
+                    if existing not in (".", "..") and existing.endswith(".ipa"):
+                        try:
+                            await asyncio.wait_for(
+                                afc.rm_single(f"{remote_dir}/{existing}", force=True),
+                                timeout=5.0,
+                            )
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        offset = 0
+        if resume_if_exists:
+            try:
+                st = await asyncio.wait_for(afc.stat(remote_path), timeout=8.0)
+                remote_bytes = int(st.get("st_size") or 0)
+                if 0 < remote_bytes <= total_size:
+                    offset = remote_bytes
+            except Exception:
+                offset = 0
+
+        if offset < total_size:
+            mode = "a" if offset > 0 else "w"
+            handle = await asyncio.wait_for(afc.fopen(remote_path, mode), timeout=15.0)
+            try:
+                with ipa_file.open("rb") as f:
+                    if offset > 0:
+                        f.seek(offset)
+                    while offset < total_size:
+                        chunk = f.read(_AFC_WIFI_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("IPA upload timed out")
+                        await asyncio.wait_for(
+                            afc.fwrite(handle, chunk, chunk_size=_AFC_WIFI_CHUNK_SIZE),
+                            timeout=25.0,
+                        )
+                        offset += len(chunk)
+            finally:
+                try:
+                    await asyncio.wait_for(afc.fclose(handle), timeout=8.0)
+                except Exception:
+                    pass
+
+        final_stat = await asyncio.wait_for(afc.stat(remote_path), timeout=10.0)
+        final_size = int(final_stat.get("st_size") or 0)
+        if final_size != total_size:
+            raise OSError(f"Uploaded size mismatch on device ({final_size} vs {total_size} bytes)")
 
 
 async def install_signed_ipa(
@@ -783,21 +901,22 @@ async def install_signed_ipa(
 ) -> None:
     """
     Install a signed .ipa onto the connected iOS device over USB or Wi-Fi.
-    Uses separate sequential AFC upload and InstallationProxy sessions so iOS never
-    terminates an idle AFC/Lockdown socket mid-install on large IPAs over Wi-Fi.
+    Uses ONE single Lockdown client (so TcpLockdownClient's internal Marco/Polo heartbeat is
+    never disturbed by a competing client), guards against concurrent Wi-Fi polling, streams in
+    256 KB AFC chunks with byte-offset resume, and cleans up staging files safely.
     """
     ipa_file = Path(signed_ipa_path)
     if not ipa_file.is_file():
         raise FileNotFoundError(f"Signed IPA not found: {ipa_file}")
 
-    # Scale timeouts smoothly for huge game IPAs over Wi-Fi
     size_mb = ipa_file.stat().st_size / (1024 * 1024)
-    upload_timeout_s = max(300.0, min(1500.0, 120.0 + size_mb * 2.5))
+    upload_timeout_s = max(300.0, min(1500.0, 120.0 + size_mb * 3.0))
     install_timeout_s = max(300.0, min(900.0, 180.0 + size_mb * 1.0))
 
     remote_dir = "/PublicStaging/signforge"
     remote_path = f"{remote_dir}/{uuid.uuid4().hex}.ipa"
-    uploaded = False
+    norm = _norm_udid(udid)
+    deadline = time.monotonic() + upload_timeout_s
 
     def _handler(pct: int) -> None:
         if progress_cb:
@@ -806,39 +925,73 @@ async def install_signed_ipa(
             except Exception:
                 pass
 
+    _ACTIVE_WIFI_OPS.add(norm)
     try:
-        # Phase 1: Stream-upload IPA via dedicated AFC session, then close AFC cleanly before install
-        async with await _connect_lockdown(udid, timeout=15.0) as upload_client:
-            async with AfcService(upload_client) as afc:
-                await asyncio.wait_for(afc.makedirs(remote_dir), timeout=15.0)
-                await asyncio.wait_for(
-                    afc.push(str(ipa_file), remote_path, progress_bar=False),
-                    timeout=upload_timeout_s,
-                )
-                uploaded = True
-
-        # Phase 2: Open fresh InstallationProxy session so zero idle timeout accumulates during upload
-        async with await _connect_lockdown(udid, timeout=15.0) as install_client:
-            async with InstallationProxyService(install_client) as installer:
-                await asyncio.wait_for(
-                    installer.send_package("Install", {}, _handler, remote_path),
-                    timeout=install_timeout_s,
-                )
-    finally:
-        # Phase 3: Best-effort staging cleanup on a fresh session (never masks a successful install)
-        if uploaded:
+        max_attempts = 3
+        last_exc: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
             try:
-                async with await _connect_lockdown(udid, timeout=6.0) as clean_client:
-                    async with AfcService(clean_client) as afc:
-                        await asyncio.wait_for(afc.rm_single(remote_path, force=True), timeout=8.0)
-            except Exception:
-                pass
+                # Keep ONE single LockdownClient open across Upload -> Install -> Cleanup
+                # so iOS's per-HostID Wi-Fi heartbeat stays continuously unbroken!
+                async with await _connect_lockdown(udid, timeout=15.0) as client:
+                    # Phase 1: 256 KB chunked AFC upload (resumes from byte offset on retry)
+                    await _upload_ipa_on_client(
+                        client,
+                        ipa_file,
+                        remote_dir,
+                        remote_path,
+                        deadline,
+                        prune_old=(attempt == 1),
+                        resume_if_exists=(attempt > 1),
+                    )
+
+                    # Phase 2: Install on the SAME unbroken LockdownClient (AFC is already closed)
+                    try:
+                        async with InstallationProxyService(client) as installer:
+                            await asyncio.wait_for(
+                                installer.send_package("Install", {}, _handler, remote_path),
+                                timeout=install_timeout_s,
+                            )
+                    finally:
+                        # Phase 3: Best-effort staging cleanup (never masks a successful install)
+                        try:
+                            async with AfcService(client) as afc_clean:
+                                await asyncio.wait_for(afc_clean.rm_single(remote_path, force=True), timeout=8.0)
+                        except Exception:
+                            pass
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                # Retry ONLY transient transport/network disconnects (never iOS app/signing errors)
+                err_low = str(exc).lower()
+                is_transient = isinstance(exc, (OSError, ConnectionError, TimeoutError, asyncio.IncompleteReadError)) or any(
+                    k in err_low for k in ("terminated abruptly", "connection", "broken pipe", "reset", "timed out")
+                )
+                if is_transient and attempt < max_attempts and time.monotonic() < deadline - 10.0:
+                    await asyncio.sleep(min(2.0, 0.8 * attempt))
+                    continue
+                raise
+
+        if last_exc:
+            raise last_exc
+    finally:
+        _ACTIVE_WIFI_OPS.discard(norm)
+        # Invalidate cached apps/profiles so UI immediately reflects newly installed/renewed expiry
+        _LAST_APPS_CACHE.pop(norm, None)
 
 
 async def uninstall_app(udid: str, bundle_id: str) -> None:
-    async with await _connect_lockdown(udid) as client:
-        async with InstallationProxyService(client) as installer:
-            await asyncio.wait_for(installer.uninstall(bundle_id), timeout=60.0)
+    norm = _norm_udid(udid)
+    _ACTIVE_WIFI_OPS.add(norm)
+    try:
+        async with await _connect_lockdown(udid) as client:
+            async with InstallationProxyService(client) as installer:
+                await asyncio.wait_for(installer.uninstall(bundle_id), timeout=60.0)
+    finally:
+        _ACTIVE_WIFI_OPS.discard(norm)
+        _LAST_APPS_CACHE.pop(norm, None)
 
 
 async def export_pairing_file(udid: str, out_dir: Path | None = None) -> dict[str, Any]:
