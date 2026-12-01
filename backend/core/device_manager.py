@@ -272,9 +272,10 @@ def _build_mdns_ptr_query(service_name: str) -> bytes:
     return struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0) + labels + struct.pack("!HH", 12, 0x8001)
 
 
-def _discover_mdns_ios_hosts_sync(timeout_s: float = 1.2) -> dict[str, str | None]:
+def _discover_mdns_ios_hosts_sync(timeout_s: float = 1.8) -> dict[str, str | None]:
     """
-    Send a direct mDNS PTR query for _apple-mobdev2._tcp.local on every local LAN IPv4 interface.
+    Send a direct mDNS PTR query for _apple-mobdev2._tcp.local on every local LAN IPv4 interface
+    (with a second retry pulse if the first multicast UDP packet was missed by a sleeping Wi-Fi radio).
     Returns {ipv4_address: optional_mac_hint_lower} with zero external dependencies.
     """
     found: dict[str, str | None] = {}
@@ -303,9 +304,19 @@ def _discover_mdns_ios_hosts_sync(timeout_s: float = 1.2) -> dict[str, str | Non
         if not sockets_open:
             return found
 
-        deadline = time.monotonic() + timeout_s
+        started = time.monotonic()
+        deadline = started + timeout_s
+        resent = False
         while time.monotonic() < deadline:
-            remaining = max(0.05, deadline - time.monotonic())
+            now = time.monotonic()
+            if not found and not resent and (now - started) >= 0.55:
+                resent = True
+                for sock in sockets_open:
+                    try:
+                        sock.sendto(query, ("224.0.0.251", 5353))
+                    except OSError:
+                        pass
+            remaining = max(0.05, deadline - now)
             readable, _, _ = select.select(sockets_open, [], [], min(0.2, remaining))
             for sock in readable:
                 try:
@@ -319,8 +330,7 @@ def _discover_mdns_ios_hosts_sync(timeout_s: float = 1.2) -> dict[str, str | Non
                 mac_hint = m.group(1).decode("ascii").lower() if m else None
                 if sender_ip not in found or (mac_hint and not found[sender_ip]):
                     found[sender_ip] = mac_hint
-            if found and time.monotonic() > deadline - (timeout_s * 0.45):
-                # Give any remaining LAN devices a brief grace window then return promptly
+            if found and (time.monotonic() - started) >= 0.65:
                 break
     finally:
         for s in sockets_open:
@@ -496,7 +506,7 @@ async def _discover_direct_wifi_devices(exclude_norms: set[str], *, force: bool 
     if not known_records:
         return []
 
-    mdns_hosts = await asyncio.to_thread(_discover_mdns_ios_hosts_sync, 1.2)
+    mdns_hosts = await asyncio.to_thread(_discover_mdns_ios_hosts_sync, 1.8)
     # Include cached Wi-Fi IPs in case a multicast packet was dropped on noisy Wi-Fi
     for norm, (cached_ip, _canon, _pr) in list(_WIFI_DEVICE_MAP.items()):
         if norm not in exclude_norms and cached_ip not in mdns_hosts:
@@ -506,10 +516,17 @@ async def _discover_direct_wifi_devices(exclude_norms: set[str], *, force: bool 
         _LAST_WIFI_SCAN = (now, [])
         return []
 
+    # Skip probing IPs belonging to devices currently mid-transfer (keeps zero extra sockets on that iPhone)
+    active_ips = {
+        _WIFI_DEVICE_MAP[n][0]
+        for n in exclude_norms
+        if n in _WIFI_DEVICE_MAP
+    }
     probed = await asyncio.gather(
         *(
             _probe_wifi_host(ip, mac_hint, known_records, exclude_norms)
             for ip, mac_hint in mdns_hosts.items()
+            if ip not in active_ips
         ),
         return_exceptions=True,
     )
@@ -946,10 +963,16 @@ async def install_signed_ipa(
                     )
 
                     # Phase 2: Install on the SAME unbroken LockdownClient (AFC is already closed)
+                    # PackageType="Developer" matches Xcode/AltServer for sideloaded IPAs on iOS 17-27!
                     try:
                         async with InstallationProxyService(client) as installer:
                             await asyncio.wait_for(
-                                installer.send_package("Install", {}, _handler, remote_path),
+                                installer.send_package(
+                                    "Install",
+                                    {"PackageType": "Developer"},
+                                    _handler,
+                                    remote_path,
+                                ),
                                 timeout=install_timeout_s,
                             )
                     finally:

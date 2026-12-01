@@ -1016,7 +1016,7 @@ def test_install_signed_ipa_single_heartbeat_resumable_and_ignores_cleanup_disco
             return False
 
         async def send_package(self, cmd, options, handler, remote_path):
-            events.append(f"send_package:{cmd}")
+            events.append(f"send_package:{cmd}:pkg={options.get('PackageType')}")
             assert dm._norm_udid(SAMPLE_UDID) in dm._ACTIVE_WIFI_OPS
             if handler:
                 handler(50)
@@ -1047,6 +1047,6 @@ def test_install_signed_ipa_single_heartbeat_resumable_and_ignores_cleanup_disco
     assert pcts == [50, 100]
     assert dm._norm_udid(SAMPLE_UDID) not in dm._ACTIVE_WIFI_OPS
     assert "afc_fopen:w" in events and "afc_fopen:a" in events
-    assert "send_package:Install" in events
+    assert "send_package:Install:pkg=Developer" in events
     # Verify final assembled bytes on iOS equal exact source IPA bytes
     assert any(bytes(v) == payload_bytes for v in remote_store.values())
