@@ -111,7 +111,7 @@ if FRONTEND_DIST.is_dir():
         candidate = (dist_root / full_path).resolve()
         if full_path and candidate.is_relative_to(dist_root) and candidate.is_file():
             return FileResponse(str(candidate))
-        return FileResponse(str(dist_root / "index.html"))
+        return FileResponse(str(dist_root / "index.html"), headers={"Cache-Control": "no-cache"})
 
 
 def _ensure_stdio_for_windowless_exe() -> None:

@@ -10,6 +10,7 @@ import select
 import socket
 import struct
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -19,6 +20,7 @@ from pymobiledevice3.remote.tunnel_service import (
     RemotePairingCompletedError,
     RemotePairingLockdownService,
 )
+from pymobiledevice3.services.afc import AfcService
 from pymobiledevice3.services.diagnostics import DiagnosticsService
 from pymobiledevice3.services.house_arrest import HouseArrestService
 from pymobiledevice3.services.installation_proxy import InstallationProxyService
@@ -779,28 +781,58 @@ async def install_signed_ipa(
     signed_ipa_path: str | Path,
     progress_cb: Callable[[int], Any] | None = None,
 ) -> None:
-    """Install a signed .ipa package onto the connected iOS device over USB or Wi-Fi."""
+    """
+    Install a signed .ipa onto the connected iOS device over USB or Wi-Fi.
+    Uses separate sequential AFC upload and InstallationProxy sessions so iOS never
+    terminates an idle AFC/Lockdown socket mid-install on large IPAs over Wi-Fi.
+    """
     ipa_file = Path(signed_ipa_path)
-    # Scale timeout smoothly for huge game IPAs (minimum 10 min, up to 30 min)
-    size_mb = ipa_file.stat().st_size / (1024 * 1024) if ipa_file.is_file() else 0
-    timeout_s = max(600.0, min(1800.0, 300.0 + size_mb * 1.5))
-    async with await _connect_lockdown(udid) as client:
-        async with InstallationProxyService(client) as installer:
-            def _handler(pct: int) -> None:
-                if progress_cb:
-                    try:
-                        progress_cb(int(pct))
-                    except Exception:
-                        pass
+    if not ipa_file.is_file():
+        raise FileNotFoundError(f"Signed IPA not found: {ipa_file}")
 
-            await asyncio.wait_for(
-                installer.install_from_local(
-                    str(ipa_file),
-                    cmd="Install",
-                    handler=_handler,
-                ),
-                timeout=timeout_s,
-            )
+    # Scale timeouts smoothly for huge game IPAs over Wi-Fi
+    size_mb = ipa_file.stat().st_size / (1024 * 1024)
+    upload_timeout_s = max(300.0, min(1500.0, 120.0 + size_mb * 2.5))
+    install_timeout_s = max(300.0, min(900.0, 180.0 + size_mb * 1.0))
+
+    remote_dir = "/PublicStaging/signforge"
+    remote_path = f"{remote_dir}/{uuid.uuid4().hex}.ipa"
+    uploaded = False
+
+    def _handler(pct: int) -> None:
+        if progress_cb:
+            try:
+                progress_cb(int(pct))
+            except Exception:
+                pass
+
+    try:
+        # Phase 1: Stream-upload IPA via dedicated AFC session, then close AFC cleanly before install
+        async with await _connect_lockdown(udid, timeout=15.0) as upload_client:
+            async with AfcService(upload_client) as afc:
+                await asyncio.wait_for(afc.makedirs(remote_dir), timeout=15.0)
+                await asyncio.wait_for(
+                    afc.push(str(ipa_file), remote_path, progress_bar=False),
+                    timeout=upload_timeout_s,
+                )
+                uploaded = True
+
+        # Phase 2: Open fresh InstallationProxy session so zero idle timeout accumulates during upload
+        async with await _connect_lockdown(udid, timeout=15.0) as install_client:
+            async with InstallationProxyService(install_client) as installer:
+                await asyncio.wait_for(
+                    installer.send_package("Install", {}, _handler, remote_path),
+                    timeout=install_timeout_s,
+                )
+    finally:
+        # Phase 3: Best-effort staging cleanup on a fresh session (never masks a successful install)
+        if uploaded:
+            try:
+                async with await _connect_lockdown(udid, timeout=6.0) as clean_client:
+                    async with AfcService(clean_client) as afc:
+                        await asyncio.wait_for(afc.rm_single(remote_path, force=True), timeout=8.0)
+            except Exception:
+                pass
 
 
 async def uninstall_app(udid: str, bundle_id: str) -> None:

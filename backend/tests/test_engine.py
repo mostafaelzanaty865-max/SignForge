@@ -933,3 +933,89 @@ def test_v103_direct_wifi_mdns_query_and_dpapi_lockdown_cache():
             assert loaded[norm][1]["HostID"] == "TEST-HOST-ID-9999"
     finally:
         dm._LOCKDOWN_CACHE_DIR = orig_cache_dir
+
+
+def test_install_signed_ipa_uses_separate_sessions_and_ignores_cleanup_disconnect():
+    import core.device_manager as dm
+
+    events: list[str] = []
+
+    class _FakeClient:
+        def __init__(self, idx: int):
+            self.idx = idx
+
+        async def __aenter__(self):
+            events.append(f"connect:{self.idx}")
+            return self
+
+        async def __aexit__(self, *args):
+            events.append(f"close:{self.idx}")
+            return False
+
+    class _FakeAfc:
+        def __init__(self, client):
+            self.client = client
+
+        async def __aenter__(self):
+            events.append(f"afc_open:{self.client.idx}")
+            return self
+
+        async def __aexit__(self, *args):
+            events.append(f"afc_close:{self.client.idx}")
+            return False
+
+        async def makedirs(self, path: str):
+            events.append("afc_makedirs")
+
+        async def push(self, local_path: str, remote_path: str, progress_bar: bool = False):
+            events.append(f"afc_push:pb={progress_bar}")
+
+        async def rm_single(self, remote_path: str, force: bool = True):
+            events.append("afc_rm_single")
+            raise ConnectionResetError("Connection was terminated abruptly.")
+
+    class _FakeInstaller:
+        def __init__(self, client):
+            self.client = client
+
+        async def __aenter__(self):
+            events.append(f"inst_open:{self.client.idx}")
+            return self
+
+        async def __aexit__(self, *args):
+            events.append(f"inst_close:{self.client.idx}")
+            return False
+
+        async def send_package(self, cmd, options, handler, remote_path):
+            events.append(f"send_package:{cmd}")
+            if handler:
+                handler(50)
+                handler(100)
+
+    counter = 0
+
+    async def _fake_connect(udid=None, connection_type=None, *, autopair=False, timeout=8.0):
+        nonlocal counter
+        counter += 1
+        return _FakeClient(counter)
+
+    orig_conn, orig_afc, orig_inst = dm._connect_lockdown, dm.AfcService, dm.InstallationProxyService
+    dm._connect_lockdown = _fake_connect  # type: ignore[assignment]
+    dm.AfcService = _FakeAfc  # type: ignore[assignment]
+    dm.InstallationProxyService = _FakeInstaller  # type: ignore[assignment]
+    pcts: list[int] = []
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            ipa = Path(td) / "big.ipa"
+            ipa.write_bytes(b"PK\x03\x04dummy")
+            # Even though cleanup rm_single raises ConnectionResetError, install MUST succeed cleanly!
+            asyncio.run(dm.install_signed_ipa(SAMPLE_UDID, ipa, progress_cb=pcts.append))
+    finally:
+        dm._connect_lockdown, dm.AfcService, dm.InstallationProxyService = orig_conn, orig_afc, orig_inst
+
+    assert pcts == [50, 100]
+    assert events == [
+        "connect:1", "afc_open:1", "afc_makedirs", "afc_push:pb=False", "afc_close:1", "close:1",
+        "connect:2", "inst_open:2", "send_package:Install", "inst_close:2", "close:2",
+        "connect:3", "afc_open:3", "afc_rm_single", "afc_close:3", "close:3",
+    ]
