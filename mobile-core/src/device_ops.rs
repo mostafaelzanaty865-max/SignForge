@@ -3,7 +3,8 @@
 
 use crate::profile_parser::{ParsedProfile, parse_mobileprovision_bytes, profile_matches_bundle_id};
 use idevice::{
-    IdeviceService,
+    IdeviceError, IdeviceService,
+    heartbeat::HeartbeatClient,
     installation_proxy::InstallationProxyClient,
     lockdown::LockdownClient,
     misagent::MisagentClient,
@@ -11,11 +12,74 @@ use idevice::{
     provider::TcpProvider,
 };
 use serde::{Deserialize, Serialize};
+use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
 pub const DEFAULT_LOOPBACK_VPN_IP: &str = "10.7.0.1";
+
+/// Unwraps `IdeviceError::Socket(io::Error)` so the real OS / TLS error cause is never hidden.
+pub fn format_idevice_error(err: &IdeviceError) -> String {
+    match err {
+        IdeviceError::Socket(io_err) => format!("{io_err} ({:?})", io_err.kind()),
+        IdeviceError::Rustls(tls_err) => format!("TLS error: {tls_err}"),
+        other => format!("{other}"),
+    }
+}
+
+fn is_subnet_reset_error(err: &IdeviceError) -> bool {
+    match err {
+        IdeviceError::Socket(io_err) => matches!(
+            io_err.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
+/// RAII guard that keeps an iOS `com.apple.mobile.heartbeat` Marco/Polo session alive over TCP.
+/// Without an active Heartbeat client, iOS 17–27 drops `misagent`, `installation_proxy`, and `afc`
+/// sockets with `UnexpectedEof` (`peer closed connection without sending TLS close_notify`).
+pub struct HeartbeatGuard {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+pub async fn start_heartbeat_guard(provider: &TcpProvider) -> Result<HeartbeatGuard, String> {
+    let mut hb = HeartbeatClient::connect(provider)
+        .await
+        .map_err(|e| format!("Failed to start iOS Heartbeat keep-alive: {}", format_idevice_error(&e)))?;
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let mut ready_tx = Some(ready_tx);
+        let mut interval: u64 = 15;
+        loop {
+            match hb.get_marco(interval + 5).await {
+                Ok(next_interval) => {
+                    interval = next_interval.clamp(5, 60);
+                    if hb.send_polo().await.is_err() {
+                        break;
+                    }
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Give iOS up to 450ms to exchange the initial Marco/Polo ping before spawning child services.
+    let _ = tokio::time::timeout(Duration::from_millis(450), ready_rx).await;
+    Ok(HeartbeatGuard { handle })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalVpnStatus {
@@ -108,12 +172,41 @@ pub async fn check_local_vpn(pairing_path: &Path, device_ip: &str) -> LocalVpnSt
     let probe = tokio::time::timeout(Duration::from_secs(8), async {
         let mut lockdown = LockdownClient::connect(&provider)
             .await
-            .map_err(|e| format!("Cannot reach iOS Lockdown at {effective_ip}:62078 (is LocalDevVPN / StosVPN ON?): {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Cannot reach iOS Lockdown at {effective_ip}:62078 (is LocalDevVPN ON?): {}",
+                    format_idevice_error(&e)
+                )
+            })?;
+
+        // Probe unencrypted GetValue first so we can cleanly detect iOS 26.4+/27's subnet reset
+        // (on iOS 26.4+/27, lockdownd immediately resets connections from 10.7.0.x because it
+        // falls outside the active Wi-Fi subnet).
+        if let Err(e) = lockdown.get_value(Some("ProductVersion"), None).await {
+            if is_subnet_reset_error(&e) && effective_ip.starts_with("10.7.") {
+                return Err(format!(
+                    "iOS 26.4+/27 rejected {effective_ip} because it is outside your Wi-Fi subnet ({}). Open LocalDevVPN -> Settings -> Network Configuration, set Tunnel IP & Device IP to two unused /32 addresses in your Wi-Fi subnet, enable Allow Intermediate Addresses, Save & Apply, then enter the new Device IP here.",
+                    format_idevice_error(&e)
+                ));
+            }
+        }
 
         lockdown
             .start_session(&provider.pairing_file)
             .await
-            .map_err(|e| format!("Lockdown TLS pairing handshake failed (regenerate pairing file in SignForge PC): {e}"))?;
+            .map_err(|e| {
+                if is_subnet_reset_error(&e) && effective_ip.starts_with("10.7.") {
+                    format!(
+                        "iOS 26.4+/27 rejected {effective_ip} because it is outside your Wi-Fi subnet ({}). Set LocalDevVPN Tunnel IP & Device IP to two unused /32 addresses in your Wi-Fi subnet + Allow Intermediate Addresses, then update Device IP here.",
+                        format_idevice_error(&e)
+                    )
+                } else {
+                    format!(
+                        "Lockdown TLS pairing handshake failed: {}",
+                        format_idevice_error(&e)
+                    )
+                }
+            })?;
 
         let device_name = lockdown
             .get_value(Some("DeviceName"), None)
@@ -227,7 +320,11 @@ pub async fn inspect_device_apps(pairing_path: &Path, device_ip: &str) -> Device
         }
     };
 
-    let fetch = tokio::time::timeout(Duration::from_secs(20), async {
+    let fetch = tokio::time::timeout(Duration::from_secs(25), async {
+        // 0. Keep an active Heartbeat (Marco/Polo) session open — required on iOS 17–27 over TCP
+        //    so lockdownd does not abruptly drop misagent / installation_proxy sockets.
+        let _heartbeat = start_heartbeat_guard(&provider).await?;
+
         // 1. Read all installed provisioning profiles from misagent
         let mut profiles: Vec<ParsedProfile> = Vec::new();
         if let Ok(mut misagent) = MisagentClient::connect(&provider).await {
@@ -243,12 +340,22 @@ pub async fn inspect_device_apps(pairing_path: &Path, device_ip: &str) -> Device
         // 2. Query installed user applications via installation_proxy
         let mut instproxy = InstallationProxyClient::connect(&provider)
             .await
-            .map_err(|e| format!("Failed to connect to installation_proxy: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to connect to installation_proxy: {}",
+                    format_idevice_error(&e)
+                )
+            })?;
 
         let apps_map = instproxy
             .get_apps(Some("User"), None)
             .await
-            .map_err(|e| format!("Failed to list installed iOS apps: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to list installed iOS apps: {}",
+                    format_idevice_error(&e)
+                )
+            })?;
 
         let total_user_apps = apps_map.len();
         let mut sideloaded: Vec<DeviceInstalledApp> = Vec::new();

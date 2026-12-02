@@ -169,4 +169,14 @@ extension View {
     func sfCard(padding: CGFloat = SFTheme.cardPadding) -> some View {
         modifier(SFCardModifier(padding: padding))
     }
+
+    /// Prevents scrolled cards from visually colliding with the iOS status bar clock / Dynamic Island
+    /// on pages without a visible navigation toolbar (especially on iOS 26/27 Liquid Glass).
+    func sfTopSafeAreaMask() -> some View {
+        self.safeAreaInset(edge: .top, spacing: 0) {
+            Color.clear
+                .frame(height: 2)
+                .background(SFTheme.bg.ignoresSafeArea(edges: .top))
+        }
+    }
 }

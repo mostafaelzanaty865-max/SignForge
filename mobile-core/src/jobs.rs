@@ -1,7 +1,9 @@
 // Copyright (c) 2026 Mostafa Elzanaty
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::device_ops::{DEFAULT_LOOPBACK_VPN_IP, build_tcp_provider};
+use crate::device_ops::{
+    DEFAULT_LOOPBACK_VPN_IP, build_tcp_provider, check_local_vpn, start_heartbeat_guard,
+};
 use chrono::Utc;
 use isideload::{
     anisette::remote_v3::RemoteV3AnisetteProvider,
@@ -318,8 +320,14 @@ async fn run_sideload_inner(
         job_id,
         Some("init"),
         Some(8),
-        Some(format!("Connecting to local loopback VPN at {device_ip}")),
+        Some(format!("Verifying LocalDevVPN connection at {device_ip}...")),
     );
+    let vpn_check = check_local_vpn(&pairing_path, &device_ip).await;
+    if !vpn_check.ok {
+        return Err(vpn_check
+            .error
+            .unwrap_or_else(|| format!("LocalDevVPN unreachable at {device_ip}:62078")));
+    }
     let provider = build_tcp_provider(&pairing_path, &device_ip)?;
     let pairing_bytes = std::fs::read(&pairing_path)
         .map_err(|e| format!("Failed to read pairing file bytes: {e}"))?;
@@ -397,13 +405,17 @@ async fn run_sideload_inner(
         Some("sign"),
         Some(44),
         Some(format!(
-            "Signing {} on-device and installing via local VPN ({device_ip})...",
+            "Starting iOS Heartbeat & signing {} via local VPN ({device_ip})...",
             ipa_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "app.ipa".to_string())
         )),
     );
+
+    // Keep an active Heartbeat keep-alive open for the entire signing + AFC upload + install flow
+    // so iOS 17–27 does not tear down Lockdown child services mid-transfer.
+    let _heartbeat = start_heartbeat_guard(&provider).await?;
 
     let store_prog = store.clone();
     let job_id_prog = job_id.to_string();
@@ -431,7 +443,7 @@ async fn run_sideload_inner(
             Some(pairing_bytes.as_slice()),
         )
         .await
-        .map_err(|e| format!("On-device sign & install failed: {e}"))?;
+        .map_err(|e| format!("On-device sign & install failed: {e:?}"))?;
 
     Ok(format!(
         "Successfully signed and installed {} on-device (Zero-PC mode)",

@@ -153,6 +153,7 @@ final class AppStore: ObservableObject {
     @Published var pairingValidation: PairingValidationDTO?
     @Published var localVpnIp: String = "10.7.0.1"
     @Published var localVpnStatus: LocalVpnStatusDTO?
+    @Published var localNetwork: LocalNetworkSnapshot = NetworkSubnetHelper.inspect()
     @Published var appleIdEmail: String = ""
     @Published var appleIdPassword: String = ""
     @Published var anisetteUrl: String = "https://ani.jkcoxson.com"
@@ -238,7 +239,8 @@ final class AppStore: ObservableObject {
                 isError: false
             )
         }
-        ContainerBridge.refreshHostSideStoreIconCacheIfNeeded(currentVersion: "1.3.0")
+        ContainerBridge.refreshHostSideStoreIconCacheIfNeeded(currentVersion: "1.3.1")
+        refreshLocalNetworkSnapshot()
         importAutoPushedFilesFromDocuments()
         await refreshPairingValidation()
         await refreshContainerApps()
@@ -905,19 +907,69 @@ final class AppStore: ObservableObject {
         }
     }
 
+    var normalizedLocalVpnIp: String {
+        let trimmed = localVpnIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bare = trimmed.split(separator: "/").first.map(String.init) ?? ""
+        return bare.isEmpty ? "10.7.0.1" : bare
+    }
+
+    func refreshLocalNetworkSnapshot() {
+        localNetwork = NetworkSubnetHelper.inspect()
+    }
+
+    func applyRecommendedLocalVpnIp() {
+        refreshLocalNetworkSnapshot()
+        guard let rec = localNetwork.recommendedDeviceIp, !rec.isEmpty else { return }
+        localVpnIp = rec
+        saveZeroPcSettings()
+        showBanner(
+            l10n.t("تم تعيين عنوان الجهاز إلى \(rec) — اضغط فحص LocalDevVPN الآن", "Device IP set to \(rec) — tap Test LocalDevVPN"),
+            isError: false
+        )
+    }
+
+    /// Builds ordered candidate IPs for LocalDevVPN: the user's configured IP first, followed by
+    /// any detected same-subnet `utun` peer candidates (for iOS 26.4+/27 same-subnet LocalDevVPN).
+    private func localVpnProbeCandidates() -> [String] {
+        refreshLocalNetworkSnapshot()
+        var list: [String] = [normalizedLocalVpnIp]
+        if !localNetwork.activeUtunIps.isEmpty {
+            for cand in localNetwork.detectedSameSubnetPeerCandidates where !list.contains(cand) {
+                list.append(cand)
+            }
+        }
+        return list
+    }
+
     func testLocalVpn() async {
         guard !pairingPath.isEmpty else {
             showBanner(l10n.t("استورد ملف .mobiledevicepairing أولاً", "Import a .mobiledevicepairing file first"), isError: true)
             return
         }
-        let res = await RustCoreBridge.shared.checkLocalVpn(pairingPath: pairingPath, deviceIp: localVpnIp)
-        localVpnStatus = res
-        if res.ok {
-            let name = res.deviceName ?? "iPhone"
-            let ver = res.productVersion ?? ""
-            showBanner(l10n.t("LocalDevVPN متصل: \(name) (iOS \(ver))", "LocalDevVPN connected: \(name) (iOS \(ver))"), isError: false)
-            await refreshHybridState()
-        } else {
+        let candidates = localVpnProbeCandidates()
+        var primaryResult: LocalVpnStatusDTO?
+
+        for (idx, ip) in candidates.enumerated() {
+            let res = await RustCoreBridge.shared.checkLocalVpn(pairingPath: pairingPath, deviceIp: ip)
+            if idx == 0 {
+                primaryResult = res
+            }
+            if res.ok {
+                if ip != normalizedLocalVpnIp {
+                    localVpnIp = ip
+                    saveZeroPcSettings()
+                }
+                localVpnStatus = res
+                let name = res.deviceName ?? "iPhone"
+                let ver = res.productVersion ?? ""
+                showBanner(l10n.t("LocalDevVPN متصل: \(name) (iOS \(ver)) عبر \(ip)", "LocalDevVPN connected: \(name) (iOS \(ver)) via \(ip)"), isError: false)
+                await refreshHybridState()
+                return
+            }
+        }
+
+        if let res = primaryResult {
+            localVpnStatus = res
             showBanner(res.error ?? "LocalDevVPN unreachable", isError: true)
         }
     }
@@ -1068,16 +1120,32 @@ final class AppStore: ObservableObject {
             }
         }
 
-        // 2. Fallback to Zero-PC On-Device Engine (via LocalDevVPN / StosVPN 10.7.0.1)
+        // 2. Fallback to Zero-PC On-Device Engine (via LocalDevVPN — auto-probes same-subnet utun on iOS 26.4+/27)
         if modePreference != .pcOnly && !pairingPath.isEmpty {
-            let snap = await RustCoreBridge.shared.inspectDeviceApps(pairingPath: pairingPath, deviceIp: localVpnIp)
-            if snap.ok {
+            let candidates = localVpnProbeCandidates()
+            var connectedSnap: DeviceAppsSnapshotDTO?
+            var connectedIp = normalizedLocalVpnIp
+
+            for ip in candidates {
+                let candidateSnap = await RustCoreBridge.shared.inspectDeviceApps(pairingPath: pairingPath, deviceIp: ip)
+                if candidateSnap.ok {
+                    connectedSnap = candidateSnap
+                    connectedIp = ip
+                    if ip != normalizedLocalVpnIp {
+                        localVpnIp = ip
+                        saveZeroPcSettings()
+                    }
+                    break
+                }
+            }
+
+            if let snap = connectedSnap, snap.ok {
                 let dName = snap.deviceName ?? "iPhone"
                 let iosVer = snap.productVersion ?? ""
                 activeMode = .zeroPcLocalVpn(deviceName: dName, iosVersion: iosVer)
                 localVpnStatus = LocalVpnStatusDTO(
                     ok: true,
-                    deviceIp: localVpnIp,
+                    deviceIp: connectedIp,
                     deviceName: dName,
                     productVersion: iosVer,
                     productType: nil,
@@ -1338,11 +1406,12 @@ final class AppStore: ObservableObject {
             return
         }
 
+        let targetIp = normalizedLocalVpnIp
         let serial = pairingValidation?.udid ?? (targetDeviceUdid.isEmpty ? "signforge-mobile" : targetDeviceUdid)
         let start = await RustCoreBridge.shared.startSideload(
             ipaPath: ipaPath,
             pairingPath: pairingPath,
-            deviceIp: localVpnIp,
+            deviceIp: targetIp,
             appleId: appleIdEmail,
             applePassword: appleIdPassword,
             anisetteUrl: anisetteUrl,
@@ -1357,7 +1426,7 @@ final class AppStore: ObservableObject {
         activeJob = ActiveJobState(
             id: jobId,
             title: title,
-            engineLabel: "Zero-PC Rust Engine (10.7.0.1)",
+            engineLabel: "Zero-PC Rust Engine (\(targetIp))",
             isRustJob: true,
             status: "running",
             stage: "init",
@@ -1371,11 +1440,12 @@ final class AppStore: ObservableObject {
     }
 
     private func runZeroPcSideloadAndWait(ipaPath: String, title: String) async -> Bool {
+        let targetIp = normalizedLocalVpnIp
         let serial = pairingValidation?.udid ?? (targetDeviceUdid.isEmpty ? "signforge-mobile" : targetDeviceUdid)
         let start = await RustCoreBridge.shared.startSideload(
             ipaPath: ipaPath,
             pairingPath: pairingPath,
-            deviceIp: localVpnIp,
+            deviceIp: targetIp,
             appleId: appleIdEmail,
             applePassword: appleIdPassword,
             anisetteUrl: anisetteUrl,
@@ -1390,7 +1460,7 @@ final class AppStore: ObservableObject {
         activeJob = ActiveJobState(
             id: jobId,
             title: title,
-            engineLabel: "Zero-PC Rust Engine (10.7.0.1)",
+            engineLabel: "Zero-PC Rust Engine (\(targetIp))",
             isRustJob: true,
             status: "running",
             stage: "init",

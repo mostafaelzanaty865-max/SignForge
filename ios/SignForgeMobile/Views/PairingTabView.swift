@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import SwiftUI
+import UIKit
 
 struct PairingTabView: View {
     @EnvironmentObject private var store: AppStore
     @State private var showQRScanner = false
     @State private var showPairingPicker = false
     @State private var manualPairingUri: String = ""
+    @State private var copiedField: String? = nil
 
     var body: some View {
         let l10n = store.l10n
@@ -141,7 +143,14 @@ struct PairingTabView: View {
                                 )
                             }
 
-                            sfTextField(l10n.t("عنوان VPN المحلي (10.7.0.1)", "Local VPN IP (10.7.0.1)"), text: $store.localVpnIp)
+                            sfTextField(
+                                l10n.t("عنوان Device IP من LocalDevVPN", "LocalDevVPN Device IP (e.g. 192.168.1.241)"),
+                                text: $store.localVpnIp
+                            )
+
+                            if store.localNetwork.iosRequiresSameSubnet || store.localNetwork.wifiIp != nil {
+                                ios26SubnetHelperCard(l10n: l10n)
+                            }
 
                             HStack(spacing: 12) {
                                 Button {
@@ -157,17 +166,18 @@ struct PairingTabView: View {
                                 } label: {
                                     Text(l10n.t("فحص LocalDevVPN", "Test LocalDevVPN"))
                                 }
-                                .buttonStyle(SFSecondaryButtonStyle(height: 44))
+                                .buttonStyle(SFPrimaryButtonStyle(height: 44))
                             }
 
                             if let vpn = store.localVpnStatus {
                                 Text(
                                     vpn.ok
-                                        ? "\(vpn.deviceName ?? "iPhone") · iOS \(vpn.productVersion ?? "")"
+                                        ? "\(vpn.deviceName ?? "iPhone") · iOS \(vpn.productVersion ?? "") · \(vpn.deviceIp)"
                                         : (vpn.error ?? "LocalDevVPN offline")
                                 )
                                 .font(.system(size: 12.5, weight: .regular, design: .monospaced))
                                 .foregroundColor(vpn.ok ? SFTheme.positive : SFTheme.warning)
+                                .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                         .sfCard()
@@ -254,11 +264,15 @@ struct PairingTabView: View {
                         .sfCard()
                     }
                     .padding(.horizontal, SFTheme.pageMargin)
-                    .padding(.top, 12)
+                    .padding(.top, 16)
                     .padding(.bottom, 32)
                 }
+                .sfTopSafeAreaMask()
             }
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarHidden(true)
+            .onAppear {
+                store.refreshLocalNetworkSnapshot()
+            }
             .sheet(isPresented: $showQRScanner) {
                 QRScannerSheet(l10n: l10n) { scanned in
                     store.handlePairingURI(scanned)
@@ -271,6 +285,157 @@ struct PairingTabView: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    @ViewBuilder
+    private func ios26SubnetHelperCard(l10n: L10n) -> some View {
+        let net = store.localNetwork
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                SFStatusDot(color: net.hasLegacy107Tunnel && net.iosRequiresSameSubnet ? SFTheme.warning : SFTheme.cobalt)
+                Text(
+                    net.iosRequiresSameSubnet
+                        ? l10n.t("إعداد LocalDevVPN لـ iOS 26.4+ / 27", "LocalDevVPN Setup for iOS 26.4+ / 27")
+                        : l10n.t("مساعد شبكة Wi-Fi لـ LocalDevVPN", "LocalDevVPN Wi-Fi Subnet Helper")
+                )
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundColor(SFTheme.textPrimary)
+                Spacer(minLength: 6)
+                Button {
+                    store.refreshLocalNetworkSnapshot()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(SFTheme.textMuted)
+                }
+            }
+
+            if let wifiIp = net.wifiIp,
+               let tunnelCidr = net.recommendedTunnelCidr,
+               let deviceCidr = net.recommendedDeviceCidr,
+               let recDeviceIp = net.recommendedDeviceIp {
+                Text(
+                    net.hasLegacy107Tunnel && net.iosRequiresSameSubnet
+                        ? l10n.t(
+                            "تنبيه: iOS 26.4+/27 يرفض 10.7.0.1 لأنه خارج نطاق Wi-Fi (\(wifiIp)). انسخ العنوانين دول داخل LocalDevVPN وهيتصل فوراً:",
+                            "iOS 26.4+/27 blocks 10.7.0.1 because it is outside your Wi-Fi subnet (\(wifiIp)). Paste these two /32 IPs into LocalDevVPN:"
+                        )
+                        : l10n.t(
+                            "شبكة Wi-Fi الحالية: \(wifiIp) — انسخ العنوانين دول داخل LocalDevVPN → Settings → Network Configuration:",
+                            "Current Wi-Fi: \(wifiIp) — paste these into LocalDevVPN → Settings → Network Configuration:"
+                        )
+                )
+                .font(.system(size: 12.5, weight: .regular))
+                .foregroundColor(net.hasLegacy107Tunnel && net.iosRequiresSameSubnet ? SFTheme.warning : SFTheme.textSecondary)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+
+                VStack(spacing: 8) {
+                    subnetCopyRow(
+                        label: "Tunnel IP",
+                        value: tunnelCidr,
+                        isCopied: copiedField == "tunnel",
+                        l10n: l10n
+                    ) {
+                        UIPasteboard.general.string = tunnelCidr
+                        copiedField = "tunnel"
+                        store.showBanner(l10n.t("تم نسخ Tunnel IP: \(tunnelCidr)", "Copied Tunnel IP: \(tunnelCidr)"), isError: false)
+                    }
+                    subnetCopyRow(
+                        label: "Device IP",
+                        value: deviceCidr,
+                        isCopied: copiedField == "device",
+                        l10n: l10n
+                    ) {
+                        UIPasteboard.general.string = deviceCidr
+                        copiedField = "device"
+                        store.showBanner(l10n.t("تم نسخ Device IP: \(deviceCidr)", "Copied Device IP: \(deviceCidr)"), isError: false)
+                    }
+                }
+
+                Text(
+                    l10n.t(
+                        "فعّل Allow Intermediate Addresses ← اضغط Done ← ثم Save & Apply ← ووصّل LocalDevVPN.",
+                        "Enable Allow Intermediate Addresses → Done → Save & Apply → Connect LocalDevVPN."
+                    )
+                )
+                .font(.system(size: 12, weight: .regular))
+                .foregroundColor(SFTheme.textMuted)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+
+                if store.normalizedLocalVpnIp != recDeviceIp {
+                    Button {
+                        store.applyRecommendedLocalVpnIp()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 13, weight: .medium))
+                            Text(l10n.t("استخدام \(recDeviceIp) هنا في SignForge", "Use \(recDeviceIp) here in SignForge"))
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        .foregroundColor(SFTheme.cobalt)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                        .background(SFTheme.cobalt.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(SFTheme.cobalt.opacity(0.35), lineWidth: 1)
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    l10n.t(
+                        "اتصل بشبكة Wi-Fi أولاً حتى يحسب SignForge عنوانَي LocalDevVPN المناسبَين لشبكتك تلقائياً.",
+                        "Connect to Wi-Fi first so SignForge can compute the matching /32 LocalDevVPN addresses automatically."
+                    )
+                )
+                .font(.system(size: 12.5, weight: .regular))
+                .foregroundColor(SFTheme.textSecondary)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SFTheme.deepest)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(
+                    net.hasLegacy107Tunnel && net.iosRequiresSameSubnet ? SFTheme.warning.opacity(0.45) : SFTheme.border,
+                    lineWidth: 1
+                )
+        )
+    }
+
+    private func subnetCopyRow(label: String, value: String, isCopied: Bool, l10n: L10n, onCopy: @escaping () -> Void) -> some View {
+        HStack(spacing: 10) {
+            Text(label)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(SFTheme.textSecondary)
+                .frame(width: 72, alignment: .leading)
+            Text(value)
+                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                .foregroundColor(SFTheme.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            Button(action: onCopy) {
+                Text(isCopied ? l10n.t("تم النسخ", "Copied") : l10n.t("نسخ", "Copy"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(isCopied ? SFTheme.positive : SFTheme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(SFTheme.surfaceRaised)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(SFTheme.borderStrong, lineWidth: 1)
+                    )
+            }
+        }
     }
 
     private func sectionHeader(step: String, title: String, ready: Bool, statusText: String) -> some View {
