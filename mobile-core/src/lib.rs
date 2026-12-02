@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 pub mod device_ops;
+pub mod ipa_inspector;
 pub mod jobs;
 pub mod profile_parser;
 
 use crate::device_ops::{DEFAULT_LOOPBACK_VPN_IP, check_local_vpn, inspect_device_apps};
+use crate::ipa_inspector::{
+    PatchIpaRequest, inspect_ipa, patch_ipa, probe_anisette_servers, uncrush_png_file_to_b64,
+};
 use crate::jobs::{JobStore, SideloadRequest, TwoFactorSubmitRequest, run_sideload_job};
 use crate::profile_parser::validate_pairing_file;
 use serde_json::json;
@@ -113,7 +117,7 @@ pub extern "C" fn sf_version() -> *mut c_char {
             "ok": true,
             "name": "signforge-core",
             "version": ENGINE_VERSION,
-            "engine": "isideload+idevice-rustls-ring",
+            "engine": "isideload+idevice-rustls-ring+ipa-studio",
             "default_vpn_ip": DEFAULT_LOOPBACK_VPN_IP
         })
     })
@@ -159,6 +163,61 @@ pub extern "C" fn sf_inspect_device_apps(
         let rt = ensure_runtime();
         let res = rt.block_on(inspect_device_apps(std::path::Path::new(&path_str), &ip_str));
         serde_json::to_value(res).unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_inspect_ipa(ipa_path: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let Some(path_str) = cstr_to_string(ipa_path) else {
+            return json!({"ok": false, "error": "ipa_path is null"});
+        };
+        let res = inspect_ipa(std::path::Path::new(&path_str));
+        serde_json::to_value(res).unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_patch_ipa(request_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let Some(raw) = cstr_to_string(request_json) else {
+            return json!({"ok": false, "error": "request_json is null"});
+        };
+        let req: PatchIpaRequest = match serde_json::from_str(&raw) {
+            Ok(r) => r,
+            Err(e) => return json!({"ok": false, "error": format!("Invalid patch request JSON: {e}")}),
+        };
+        let res = patch_ipa(&req);
+        serde_json::to_value(res).unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_uncrush_png_file(png_path: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let Some(path_str) = cstr_to_string(png_path) else {
+            return json!({"ok": false, "error": "png_path is null"});
+        };
+        match uncrush_png_file_to_b64(std::path::Path::new(&path_str)) {
+            Ok(b64) => json!({"ok": true, "png_b64": b64}),
+            Err(e) => json!({"ok": false, "error": e}),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_probe_anisette(urls_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let Some(raw) = cstr_to_string(urls_json) else {
+            return json!({"ok": false, "error": "urls_json is null"});
+        };
+        let urls: Vec<String> = match serde_json::from_str(&raw) {
+            Ok(u) => u,
+            Err(e) => return json!({"ok": false, "error": format!("Invalid urls JSON: {e}")}),
+        };
+        let rt = ensure_runtime();
+        let results = rt.block_on(probe_anisette_servers(urls));
+        json!({"ok": true, "servers": results})
     })
 }
 
@@ -241,7 +300,12 @@ pub extern "C" fn sf_free_string(ptr: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipa_inspector::{PatchIpaRequest, inspect_ipa, patch_ipa, uncrush_cgbi_png};
     use crate::profile_parser::{parse_mobileprovision_bytes, profile_matches_bundle_id};
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
 
     fn read_and_free(ptr: *mut c_char) -> serde_json::Value {
         assert!(!ptr.is_null());
@@ -326,11 +390,116 @@ mod tests {
         let start = read_and_free(sf_start_sideload(bad_req.as_ptr()));
         assert_eq!(start["ok"], true);
         let jid = CString::new(start["job_id"].as_str().unwrap()).unwrap();
-        // Give tokio task a tiny moment to fail cleanly on missing IPA
         std::thread::sleep(std::time::Duration::from_millis(80));
         let snap = read_and_free(sf_get_job(jid.as_ptr()));
         assert_eq!(snap["ok"], true);
         assert_eq!(snap["job"]["status"], "failed");
         assert!(snap["job"]["error"].as_str().unwrap().contains("IPA file not found"));
+    }
+
+    #[test]
+    fn test_cgbi_uncrusher_and_on_device_ipa_inspector_and_patcher() {
+        // 1. Build a 1x1 Apple CgBI PNG (BGRA premultiplied: B=10, G=20, R=200, A=255)
+        let mut cgbi = Vec::new();
+        cgbi.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let add_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let mut h = crc32fast::Hasher::new();
+            h.update(tag);
+            h.update(data);
+            out.extend_from_slice(&h.finalize().to_be_bytes());
+        };
+        add_chunk(&mut cgbi, b"CgBI", &[0x50, 0x00, 0x20, 0x06]);
+        let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0];
+        add_chunk(&mut cgbi, b"IHDR", &ihdr);
+        let mut raw_def = DeflateEncoder::new(Vec::new(), Compression::default());
+        raw_def.write_all(&[0, 10, 20, 200, 255]).unwrap();
+        let idat = raw_def.finish().unwrap();
+        add_chunk(&mut cgbi, b"IDAT", &idat);
+        add_chunk(&mut cgbi, b"IEND", &[]);
+
+        let uncrushed = uncrush_cgbi_png(&cgbi).expect("should uncrush CgBI PNG");
+        assert!(uncrushed.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(!uncrushed.windows(4).any(|w| w == b"CgBI"));
+
+        // 2. Build a synthetic IPA with arm64 Mach-O, PlugIn, Watch, and CgBI icon
+        let dir = std::env::temp_dir().join(format!("sf_ipa_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_ipa = dir.join("sample.ipa");
+        let patched_ipa = dir.join("cloned.ipa");
+
+        {
+            let fp = std::fs::File::create(&src_ipa).unwrap();
+            let mut zw = ZipWriter::new(fp);
+            let opts = SimpleFileOptions::default();
+            let info_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleDisplayName</key><string>DemoApp</string>
+  <key>CFBundleIdentifier</key><string>com.example.demo</string>
+  <key>CFBundleShortVersionString</key><string>2.1.0</string>
+  <key>CFBundleExecutable</key><string>DemoApp</string>
+  <key>MinimumOSVersion</key><string>15.0</string>
+  <key>UISupportedDevices</key><array><string>iPhone16,1</string></array>
+</dict></plist>"#;
+            zw.start_file("Payload/DemoApp.app/Info.plist", opts).unwrap();
+            zw.write_all(info_xml).unwrap();
+            // 64-bit arm64 Mach-O header
+            let mut macho = Vec::new();
+            macho.extend_from_slice(&0xFEED_FACFu32.to_le_bytes());
+            macho.extend_from_slice(&0x0100_000Cu32.to_le_bytes());
+            macho.extend_from_slice(&0u32.to_le_bytes());
+            macho.extend_from_slice(&2u32.to_le_bytes());
+            zw.start_file("Payload/DemoApp.app/DemoApp", opts).unwrap();
+            zw.write_all(&macho).unwrap();
+            zw.start_file("Payload/DemoApp.app/AppIcon60x60@3x.png", opts).unwrap();
+            zw.write_all(&uncrushed).unwrap();
+            zw.start_file("Payload/DemoApp.app/PlugIns/Widget.appex/Info.plist", opts).unwrap();
+            zw.write_all(b"<plist/>").unwrap();
+            zw.start_file("Payload/DemoApp.app/Watch/Companion.app/Info.plist", opts).unwrap();
+            zw.write_all(b"<plist/>").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let inspected = inspect_ipa(&src_ipa);
+        assert!(inspected.ok);
+        assert_eq!(inspected.display_name.as_deref(), Some("DemoApp"));
+        assert_eq!(inspected.bundle_id.as_deref(), Some("com.example.demo"));
+        assert_eq!(inspected.architectures, vec!["arm64".to_string()]);
+        assert_eq!(inspected.app_extensions_count, 1);
+        assert!(inspected.has_watch_app);
+        assert_eq!(inspected.estimated_app_ids_needed, 3);
+        assert!(inspected.icon_b64.is_some());
+
+        // 3. Patch & clone the IPA on-device
+        let p_res = patch_ipa(&PatchIpaRequest {
+            source_path: src_ipa.to_string_lossy().into_owned(),
+            output_path: patched_ipa.to_string_lossy().into_owned(),
+            display_name: Some("Demo Clone".to_string()),
+            bundle_id: Some("com.example.demo.clone2".to_string()),
+            version: Some("9.9.9".to_string()),
+            minimum_os_version: Some("14.0".to_string()),
+            enable_file_sharing: true,
+            remove_supported_devices: true,
+            strip_plugins: true,
+            strip_watch: true,
+        });
+        assert!(p_res.ok, "patch failed: {:?}", p_res.error);
+        assert!(p_res.applied_patches.len() >= 6);
+
+        let cloned_meta = inspect_ipa(&patched_ipa);
+        assert!(cloned_meta.ok);
+        assert_eq!(cloned_meta.display_name.as_deref(), Some("Demo Clone"));
+        assert_eq!(cloned_meta.bundle_id.as_deref(), Some("com.example.demo.clone2"));
+        assert_eq!(cloned_meta.version.as_deref(), Some("9.9.9"));
+        assert_eq!(cloned_meta.minimum_os_version.as_deref(), Some("14.0"));
+        assert!(cloned_meta.file_sharing_enabled);
+        assert_eq!(cloned_meta.app_extensions_count, 0);
+        assert!(!cloned_meta.has_watch_app);
+        assert_eq!(cloned_meta.estimated_app_ids_needed, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -107,6 +107,257 @@ enum ContainerBridge {
         return dirs
     }
 
+    // MARK: - Unified Container Apps Launchpad (v1.2.0)
+
+    /// Scans all apps installed inside the Container (private + shared App Group) and uncrushes their real icons via Rust.
+    static func scanInstalledContainerApps() async -> [ContainerAppItem] {
+        guard isRunningInsideContainer else { return [] }
+
+        var roots: [(URL, URL, Bool)] = []
+        if let rootDocs = containerRootDocumentsDirectory() {
+            let appsDir = rootDocs.appendingPathComponent("Applications", isDirectory: true)
+            let dataDir = rootDocs.appendingPathComponent("Data/Application", isDirectory: true)
+            roots.append((appsDir, dataDir, false))
+        }
+        if let groupID = detectAppGroupID(),
+           let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
+            let lcBase = groupURL.appendingPathComponent("LiveContainer", isDirectory: true)
+            let appsDir = lcBase.appendingPathComponent("Applications", isDirectory: true)
+            let dataDir = lcBase.appendingPathComponent("Data/Application", isDirectory: true)
+            roots.append((appsDir, dataDir, true))
+        }
+
+        let immutableRoots = roots
+        var discovered: [(folderName: String, appURL: URL, dataRoot: URL, isShared: Bool, displayName: String, bundleId: String, version: String, dataUUID: String?, iconPath: String?, classicMode: UInt, sizeBytes: Int64)] = []
+        var seenFolders = Set<String>()
+
+        let scanSnapshot = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            var rawItems: [(String, URL, URL, Bool, String, String, String, String?, String?, UInt, Int64)] = []
+            var seen = Set<String>()
+
+            for (appsDir, dataRoot, isShared) in immutableRoots {
+                guard let entries = try? fm.contentsOfDirectory(
+                    at: appsDir,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+
+                for appURL in entries where appURL.pathExtension.lowercased() == "app" {
+                    let folderName = appURL.lastPathComponent
+                    if seen.contains(folderName) { continue }
+                    seen.insert(folderName)
+
+                    let infoURL = appURL.appendingPathComponent("Info.plist")
+                    let info = (NSDictionary(contentsOf: infoURL) as? [String: Any]) ?? [:]
+                    let lcInfoURL = appURL.appendingPathComponent("LCAppInfo.plist")
+                    let lcInfo = (NSDictionary(contentsOf: lcInfoURL) as? [String: Any]) ?? [:]
+
+                    // Skip hidden container apps
+                    if (lcInfo["isHidden"] as? Bool) == true { continue }
+
+                    let bundleId = (info["CFBundleIdentifier"] as? String) ?? folderName.replacingOccurrences(of: ".app", with: "")
+                    let displayName = (info["CFBundleDisplayName"] as? String)
+                        ?? (info["CFBundleName"] as? String)
+                        ?? folderName.replacingOccurrences(of: ".app", with: "")
+                    let version = (info["CFBundleShortVersionString"] as? String)
+                        ?? (info["CFBundleVersion"] as? String)
+                        ?? "1.0"
+                    let dataUUID = lcInfo["LCDataUUID"] as? String
+
+                    var classicMode: UInt = 0
+                    if (lcInfo["classicMode"] as? Bool) == true,
+                       let cache = lcInfo["LCClassicModeCache"] as? [String: Any],
+                       let num = cache["defaultClassicMode"] as? NSNumber {
+                        classicMode = num.uintValue
+                    }
+
+                    let iconPath = Self.findBestIconPath(in: appURL, infoPlist: info)
+                    var totalSize = Self.fastDirectorySize(appURL)
+                    if let uuid = dataUUID, !uuid.isEmpty {
+                        let dURL = dataRoot.appendingPathComponent(uuid, isDirectory: true)
+                        totalSize += Self.fastDirectorySize(dURL)
+                    }
+
+                    rawItems.append((folderName, appURL, dataRoot, isShared, displayName, bundleId, version, dataUUID, iconPath, classicMode, totalSize))
+                }
+            }
+            return rawItems
+        }.value
+
+        for row in scanSnapshot {
+            if seenFolders.contains(row.0) { continue }
+            seenFolders.insert(row.0)
+            discovered.append((row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10))
+        }
+
+        var results: [ContainerAppItem] = []
+        for item in discovered {
+            var iconData: Data? = nil
+            if let iconPath = item.iconPath {
+                if let uncrushed = await RustCoreBridge.shared.uncrushPngFile(path: iconPath) {
+                    iconData = uncrushed
+                } else {
+                    iconData = try? Data(contentsOf: URL(fileURLWithPath: iconPath))
+                }
+            }
+            results.append(
+                ContainerAppItem(
+                    id: "\(item.isShared ? "shared" : "local"):\(item.folderName)",
+                    folderName: item.folderName,
+                    bundlePath: item.appURL.path,
+                    bundleId: item.bundleId,
+                    displayName: item.displayName,
+                    version: item.version,
+                    dataUUID: item.dataUUID,
+                    totalSizeBytes: item.sizeBytes,
+                    iconData: iconData,
+                    isShared: item.isShared,
+                    classicMode: item.classicMode
+                )
+            )
+        }
+
+        return results.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    private static func findBestIconPath(in appURL: URL, infoPlist: [String: Any]) -> String? {
+        let fm = FileManager.default
+        var plistPrefixes: [String] = []
+        if let icons = infoPlist["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let files = primary["CFBundleIconFiles"] as? [String] {
+            plistPrefixes = files.map { $0.lowercased() }
+        }
+
+        guard let contents = try? fm.contentsOfDirectory(at: appURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return nil
+        }
+
+        var scored: [(Int, String)] = []
+        for fileURL in contents {
+            let name = fileURL.lastPathComponent
+            let low = name.lowercased()
+            guard low.hasSuffix(".png") else { continue }
+            let matchesPlist = plistPrefixes.contains { low.hasPrefix($0) }
+            if matchesPlist || low.contains("appicon") || low.contains("icon") {
+                var score = matchesPlist ? 120 : 0
+                if low.contains("@3x") { score += 300 }
+                else if low.contains("60x60@2x") || low.contains("76x76@2x") { score += 250 }
+                else if low.contains("@2x") { score += 200 }
+                else { score += 100 }
+                scored.append((score, fileURL.path))
+            }
+        }
+        return scored.sorted { $0.0 > $1.0 }.first?.1
+    }
+
+    private static func fastDirectorySize(_ url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return 0 }
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        var count = 0
+        for case let fileURL as URL in enumerator {
+            count += 1
+            if count > 4000 { break }
+            if let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               vals.isRegularFile == true,
+               let sz = vals.fileSize {
+                total += Int64(sz)
+            }
+        }
+        return total
+    }
+
+    /// Launches a specific installed Container guest app directly at 100% native speed.
+    @MainActor
+    static func launchContainerApp(folderName: String, dataUUID: String? = nil, classicMode: UInt = 0) {
+        if let hostUD = hostUserDefaults() {
+            hostUD.set(false, forKey: "LCOpenSideStore")
+            hostUD.set(folderName, forKey: "selected")
+            if let uuid = dataUUID, !uuid.isEmpty {
+                hostUD.set(uuid, forKey: "selectedContainer")
+            } else {
+                hostUD.removeObject(forKey: "selectedContainer")
+            }
+            hostUD.synchronize()
+        }
+        UserDefaults.standard.set(false, forKey: "LCOpenSideStore")
+        UserDefaults.standard.set(folderName, forKey: "selected")
+        if let uuid = dataUUID, !uuid.isEmpty {
+            UserDefaults.standard.set(uuid, forKey: "selectedContainer")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "selectedContainer")
+        }
+        UserDefaults.standard.synchronize()
+
+        relaunchHostContainer(payloadURL: nil, classicMode: classicMode)
+    }
+
+    @MainActor
+    static func launchContainerApp(_ app: ContainerAppItem) {
+        launchContainerApp(folderName: app.folderName, dataUUID: app.dataUUID, classicMode: app.classicMode)
+    }
+
+    /// Creates a real 1-tap Home Screen WebClip icon for any Container app using its actual uncrushed PNG icon
+    /// and a collision-free `signforge://livecontainer-launch` URL (never conflicts with another LiveContainer install).
+    @MainActor
+    static func createHomeScreenIcon(
+        for app: ContainerAppItem,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        var comps = URLComponents()
+        comps.scheme = "signforge"
+        comps.host = "livecontainer-launch"
+        var queryItems = [URLQueryItem(name: "bundle-name", value: app.folderName)]
+        if let uuid = app.dataUUID, !uuid.isEmpty {
+            queryItems.append(URLQueryItem(name: "container-folder-name", value: uuid))
+        }
+        comps.queryItems = queryItems
+        guard let launchURL = comps.url?.absoluteString else {
+            completion(.failure(NSError(domain: "SignForgeContainer", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to build launch URL"])))
+            return
+        }
+        let iconPNG = app.iconData ?? UIImage(named: "AppIcon")?.pngData()
+        WebClipProfileServer.shared.presentWebClipInSafari(
+            label: app.displayName,
+            launchURL: launchURL,
+            iconPNG: iconPNG,
+            identifierSuffix: app.bundleId,
+            completion: completion
+        )
+    }
+
+    /// Deletes a Container app bundle cleanly.
+    static func deleteContainerApp(_ app: ContainerAppItem) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: app.bundlePath) else { return false }
+        do {
+            try fm.removeItem(atPath: app.bundlePath)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Clears LiveContainer's cached SideStore icon once per app version so the host top-left switcher shows our latest SignForge icon.
+    static func refreshHostSideStoreIconCacheIfNeeded(currentVersion: String = "1.2.0") {
+        let key = "sf_cached_host_icon_ver"
+        guard UserDefaults.standard.string(forKey: key) != currentVersion,
+              let rootDocs = containerRootDocumentsDirectory() else { return }
+        let cacheDir = rootDocs
+            .appendingPathComponent("SideStore/Library/Caches/BuiltInSideStoreIconCache", isDirectory: true)
+        try? FileManager.default.removeItem(at: cacheDir)
+        UserDefaults.standard.set(currentVersion, forKey: key)
+    }
+
+    // MARK: - JIT-less ZSign Auto-Sync
+
     /// Automatically arms LiveContainer's JIT-less ZSign certificate (`LCCertificateData` + `LCCertificatePassword`)
     /// from the `jitless_cert.json` delivered by SignForge PC on install (mandatory on iOS 26 / iOS 27.2.1).
     @discardableResult
@@ -168,11 +419,13 @@ enum ContainerBridge {
         return UserDefaults.standard.data(forKey: "LCCertificateData") != nil
     }
 
+    // MARK: - Container Navigation & IPA Install Handoff
+
     /// Resets selected guest app in host `lcUserDefaults` and relaunches cleanly into the Container App Launcher.
     @MainActor
     static func returnToContainerLauncher() {
         clearHostSelectedApp()
-        relaunchHostContainer(payloadURL: nil)
+        relaunchHostContainer(payloadURL: nil, classicMode: 0)
     }
 
     /// Installs a local `.ipa` file directly into the Container (zero Apple ID, zero VPN, 100% native speed).
@@ -197,20 +450,21 @@ enum ContainerBridge {
         }
 
         clearHostSelectedApp()
-        relaunchHostContainer(payloadURL: dest)
+        relaunchHostContainer(payloadURL: dest, classicMode: 0)
         return true
     }
 
     /// Hands an HTTPS `.ipa` download URL directly to the Container for zero-slot 100% native installation.
     @MainActor
     static func installUrlIntoContainer(_ downloadURLString: String) -> Bool {
+        let scheme = isRunningInsideContainer ? "signforge" : "livecontainer"
         guard let encoded = downloadURLString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "livecontainer://install?url=\(encoded)") else {
+              let url = URL(string: "\(scheme)://install?url=\(encoded)") else {
             return false
         }
         if isRunningInsideContainer {
             clearHostSelectedApp()
-            relaunchHostContainer(payloadURL: url)
+            relaunchHostContainer(payloadURL: url, classicMode: 0)
             return true
         }
         UIApplication.shared.open(url)
@@ -225,13 +479,13 @@ enum ContainerBridge {
             hostUD.synchronize()
         }
         UserDefaults.standard.removeObject(forKey: "selected")
+        UserDefaults.standard.removeObject(forKey: "selectedContainer")
         UserDefaults.standard.set(false, forKey: "LCOpenSideStore")
         UserDefaults.standard.synchronize()
     }
 
-    /// Relaunches the host LiveContainer process (optionally delivering a `__PayloadURL` like a local `.ipa` or `livecontainer://install?url=...`).
-    private static func relaunchHostContainer(payloadURL: URL?) {
-        // 1. If we have a payloadURL, open host bundle via LSApplicationWorkspace with FrontBoard __PayloadURL option
+    /// Relaunches the host LiveContainer process (optionally delivering a `__PayloadURL` like a local `.ipa` or `signforge://install?url=...`).
+    private static func relaunchHostContainer(payloadURL: URL?, classicMode: UInt) {
         if let payloadURL = payloadURL,
            let hostBundleId = hostMainBundle()?.bundleIdentifier,
            let wsClass = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
@@ -261,19 +515,17 @@ enum ContainerBridge {
             }
         }
 
-        // 2. Standard return to LiveContainer UI using +[LCSharedUtils launchToGuestAppWithClassicMode:0]
         if let lcUtils = NSClassFromString("LCSharedUtils") as? NSObject.Type {
             let sel = NSSelectorFromString("launchToGuestAppWithClassicMode:")
             if let metaCls = object_getClass(lcUtils),
                let imp = class_getMethodImplementation(metaCls, sel) {
                 typealias LaunchFn = @convention(c) (AnyObject, Selector, UInt) -> Bool
                 let fn = unsafeBitCast(imp, to: LaunchFn.self)
-                _ = fn(lcUtils as AnyObject, sel, 0)
+                _ = fn(lcUtils as AnyObject, sel, classicMode)
                 return
             }
         }
 
-        // 3. Fallback: clean exit so tapping SignForge reopens Container launcher
         Darwin.exit(0)
     }
 }

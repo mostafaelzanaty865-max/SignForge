@@ -1,10 +1,10 @@
 [package]
 name = "signforge-core"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 authors = ["Mostafa Elzanaty <mostafaelzanaty865@gmail.com>"]
 license = "GPL-3.0-or-later"
-description = "SignForge Mobile on-device iOS sideloading and 7-Day Shield inspection engine (pure Rust, zero OpenSSL)"
+description = "SignForge Mobile on-device iOS sideloading, IPA studio/patcher, CgBI icon uncrusher, and 7-Day Shield engine (pure Rust, zero OpenSSL)"
 
 [lib]
 name = "signforge_core"
@@ -22,6 +22,11 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
 rootcause = "0.12"
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
+flate2 = "1.1"
+crc32fast = "1.5"
+base64 = "0.22"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 
 [profile.release]
 opt-level = "z"

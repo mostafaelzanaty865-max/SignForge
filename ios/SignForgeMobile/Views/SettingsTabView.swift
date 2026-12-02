@@ -2,19 +2,169 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import SwiftUI
+import UIKit
 
 struct SettingsTabView: View {
     @EnvironmentObject private var store: AppStore
 
     var body: some View {
         let l10n = store.l10n
+        let inContainer = ContainerBridge.isRunningInsideContainer
+        let pcOnline: String? = {
+            if case .pcCompanion(_, let host) = store.activeMode { return host }
+            return nil
+        }()
+        let vpnOnline: Bool = {
+            if case .zeroPcLocalVpn = store.activeMode { return true }
+            return store.localVpnStatus?.ok == true
+        }()
+        let appleSaved = !store.appleIdEmail.isEmpty && !store.appleIdPassword.isEmpty
+
         NavigationView {
             ZStack {
                 SFTheme.bg.ignoresSafeArea()
 
                 ScrollView {
                     VStack(spacing: 16) {
-                        // Language
+                        // 1. On-Device System Doctor (v1.2.0)
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text(l10n.t("فحص صحة النظام (System Doctor)", "System Doctor"))
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundColor(SFTheme.textPrimary)
+                                Spacer()
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    Task {
+                                        await store.refreshPairingValidation()
+                                        await store.refreshHybridState()
+                                    }
+                                } label: {
+                                    Text(l10n.t("فحص الآن", "Run check"))
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundColor(SFTheme.textPrimary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(SFTheme.surfaceRaised)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                            }
+
+                            doctorRow(
+                                ok: inContainer,
+                                label: l10n.t("حاوية التطبيقات (100% Native)", "Container runtime"),
+                                value: inContainer ? "\(store.containerApps.count) app(s)" : "Standalone"
+                            )
+                            if inContainer {
+                                doctorRow(
+                                    ok: ContainerBridge.hasJitlessCertificate,
+                                    label: l10n.t("شهادة JIT-less ZSign", "JIT-less ZSign cert"),
+                                    value: ContainerBridge.hasJitlessCertificate ? l10n.t("مفعّلة", "Armed") : l10n.t("بانتظار التفعيل", "Pending")
+                                )
+                            }
+                            doctorRow(
+                                ok: store.pairingValidation?.ok == true,
+                                label: l10n.t("ملف الاقتران (.mobiledevicepairing)", "Pairing file"),
+                                value: store.pairingValidation?.ok == true ? l10n.t("موثّق", "Verified") : l10n.t("غير موجود", "Missing")
+                            )
+                            doctorRow(
+                                ok: vpnOnline,
+                                label: "LocalDevVPN (\(store.localVpnIp))",
+                                value: vpnOnline ? l10n.t("متصل", "Online") : l10n.t("خامل", "Idle")
+                            )
+                            doctorRow(
+                                ok: pcOnline != nil,
+                                label: l10n.t("جسر كمبيوتر SignForge", "SignForge PC Bridge"),
+                                value: pcOnline ?? l10n.t("غير متصل", "Offline")
+                            )
+                            doctorRow(
+                                ok: appleSaved,
+                                label: l10n.t("حساب Apple ID (Keychain)", "Apple ID (Keychain)"),
+                                value: appleSaved ? l10n.t("محفوظ", "Saved") : l10n.t("غير مدخل", "Not set")
+                            )
+                        }
+                        .sfCard()
+
+                        // 2. Live Anisette v3 Speed Benchmarker (v1.2.0)
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(l10n.t("قياس سرعة خوادم Anisette v3", "Anisette v3 speed benchmark"))
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(SFTheme.textPrimary)
+                                    Text(URL(string: store.anisetteUrl)?.host ?? store.anisetteUrl)
+                                        .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                        .foregroundColor(SFTheme.textMuted)
+                                }
+                                Spacer()
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    Task { await store.benchmarkAnisetteServers() }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if store.isBenchmarkingAnisette {
+                                            ProgressView().tint(SFTheme.textPrimary)
+                                        }
+                                        Text(l10n.t("قياس السرعة", "Benchmark"))
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(SFTheme.textPrimary)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(SFTheme.surfaceRaised)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(SFTheme.borderStrong, lineWidth: 1)
+                                    )
+                                }
+                                .disabled(store.isBenchmarkingAnisette)
+                            }
+
+                            if !store.anisetteProbes.isEmpty {
+                                VStack(spacing: 6) {
+                                    ForEach(store.anisetteProbes) { probe in
+                                        let active = store.anisetteUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                                            .caseInsensitiveCompare(probe.url) == .orderedSame
+                                        Button {
+                                            store.anisetteUrl = probe.url
+                                            store.saveZeroPcSettings()
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                SFStatusDot(color: probe.online ? SFTheme.positive : SFTheme.negative)
+                                                Text(URL(string: probe.url)?.host ?? probe.url)
+                                                    .font(.system(size: 12, weight: active ? .medium : .regular, design: .monospaced))
+                                                    .foregroundColor(active ? SFTheme.textPrimary : SFTheme.textSecondary)
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                Text(probe.online ? "\(probe.latencyMs) ms" : l10n.t("متوقف", "Offline"))
+                                                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                                    .foregroundColor(probe.online ? SFTheme.positive : SFTheme.negative)
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 36)
+                                            .background(active ? SFTheme.surfaceRaised : SFTheme.deepest)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .stroke(active ? SFTheme.borderStrong : SFTheme.border, lineWidth: 1)
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+
+                                Button {
+                                    store.selectFastestAnisetteServer()
+                                } label: {
+                                    Text(l10n.t("اختيار أسرع خادم تلقائياً", "Use fastest server"))
+                                }
+                                .buttonStyle(SFSecondaryButtonStyle(height: 38))
+                            }
+                        }
+                        .sfCard()
+
+                        // 3. Language
                         VStack(alignment: .leading, spacing: 12) {
                             Text(l10n.languageLabel)
                                 .font(.system(size: 14, weight: .medium))
@@ -29,7 +179,7 @@ struct SettingsTabView: View {
                         }
                         .sfCard()
 
-                        // Hybrid Routing Priority
+                        // 4. Hybrid Routing Priority
                         VStack(alignment: .leading, spacing: 12) {
                             Text(l10n.t("أولوية الاتصال الهجين", "Hybrid connection priority"))
                                 .font(.system(size: 14, weight: .medium))
@@ -69,7 +219,7 @@ struct SettingsTabView: View {
                         }
                         .sfCard()
 
-                        // Notifications
+                        // 5. Notifications
                         VStack(alignment: .leading, spacing: 8) {
                             Toggle(isOn: $store.notificationsEnabled) {
                                 Text(l10n.enableAlertsLabel)
@@ -89,7 +239,7 @@ struct SettingsTabView: View {
                         }
                         .sfCard()
 
-                        // Shortcuts Daily Zero-PC Renewal Guide
+                        // 6. Shortcuts Daily Zero-PC Renewal Guide
                         VStack(alignment: .leading, spacing: 12) {
                             Text(l10n.t("التجديد التلقائي اليومي (Shortcuts)", "Daily hands-free renewal (Shortcuts)"))
                                 .font(.system(size: 14, weight: .medium))
@@ -113,20 +263,20 @@ struct SettingsTabView: View {
                         }
                         .sfCard()
 
-                        // Embedded Engine Diagnostics
+                        // 7. Embedded Engine Diagnostics
                         VStack(alignment: .leading, spacing: 8) {
                             Text(l10n.diagnosticsHeader)
                                 .font(.system(size: 14, weight: .medium))
                                 .foregroundColor(SFTheme.textPrimary)
                                 .padding(.bottom, 4)
 
-                            diagRow("Version", "SignForge Mobile v1.1.1")
-                            diagRow("Mode", ContainerBridge.isRunningInsideContainer ? "All-in-One Container" : "Standalone")
-                            if ContainerBridge.isRunningInsideContainer {
+                            diagRow("Version", "SignForge Mobile v1.2.0")
+                            diagRow("Mode", inContainer ? "All-in-One Container" : "Standalone")
+                            if inContainer {
                                 diagRow("JIT-less ZSign", ContainerBridge.hasJitlessCertificate ? "Armed" : "Pending")
                             }
-                            diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "1.1.0")")
-                            diagRow("TLS / Signer", store.rustVersion?.engine ?? "isideload+idevice-rustls-ring")
+                            diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "1.2.0")")
+                            diagRow("TLS / Signer", store.rustVersion?.engine ?? "isideload+idevice-rustls-ring+ipa-studio")
                             diagRow("Vault IPAs", "\(store.vaultItems.count)")
                             diagRow("Author", "Mostafa Elzanaty (GPL-3.0)")
                         }
@@ -138,6 +288,22 @@ struct SettingsTabView: View {
             .navigationTitle(l10n.settingsTitle)
         }
         .navigationViewStyle(.stack)
+    }
+
+    private func doctorRow(ok: Bool, label: String, value: String) -> some View {
+        HStack(spacing: 8) {
+            SFStatusDot(color: ok ? SFTheme.positive : SFTheme.textMuted)
+            Text(label)
+                .font(.system(size: 13, weight: .regular))
+                .foregroundColor(SFTheme.textSecondary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: 12, weight: .regular, design: .monospaced))
+                .foregroundColor(ok ? SFTheme.positive : SFTheme.textMuted)
+                .lineLimit(1)
+        }
+        .padding(.vertical, 2)
     }
 
     private func prefTitle(_ pref: HybridModePreference, l10n: L10n) -> String {

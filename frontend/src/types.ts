@@ -238,5 +238,7 @@ export interface CompanionStatus {
   all_ips: string[]
   token: string
   pairing_uri: string
+  firewall_rule_present?: boolean | null
+  firewall_command?: string
   last_error: string | null
 }

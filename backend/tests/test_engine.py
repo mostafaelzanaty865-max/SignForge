@@ -1519,10 +1519,10 @@ def test_v106_config_rcodesign_priority_vault_validation_and_api_bounds():
         except ValueError:
             pass
 
-    # 3. API input bounds and 1.1.0 version check
+    # 3. API input bounds and 1.2.0 version check
     with TestClient(app) as client:
         h = client.get("/api/health").json()
-        assert h["version"] == "1.1.0"
+        assert h["version"] == "1.2.0"
         assert client.get("/api/jobs?limit=0").status_code == 422
         assert client.get("/api/jobs?limit=999").status_code == 422
         assert client.post(
@@ -1610,6 +1610,8 @@ def test_v110_companion_bridge_security_and_mobile_detection():
     token = _get_or_create_companion_token(rotate=False)
     assert len(token) >= 32
     cfg = build_companion_config_payload(udid=SAMPLE_UDID, ensure_token=True)
+    assert cfg["schema_version"] == 2
+    assert isinstance(cfg["all_ips"], list)
     uri = build_pairing_uri(cfg)
     assert uri.startswith("signforge://pair?")
     assert "token=" in uri
@@ -1624,7 +1626,10 @@ def test_v110_companion_bridge_security_and_mobile_detection():
         # Valid Bearer token -> 200 and accounts/certs omit secrets
         r_ping = c_client.get("/companion/ping", headers={"Authorization": f"Bearer {token}"})
         assert r_ping.status_code == 200
-        assert r_ping.json()["ok"] is True
+        ping_data = r_ping.json()
+        assert ping_data["ok"] is True
+        assert ping_data["version"] == "1.2.0"
+        assert isinstance(ping_data["all_ips"], list)
         r_acc = c_client.get("/companion/accounts", headers={"Authorization": f"Bearer {token}"})
         assert r_acc.status_code == 200
         for acc in r_acc.json()["accounts"]:

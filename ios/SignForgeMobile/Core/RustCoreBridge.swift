@@ -147,4 +147,109 @@ final class RustCoreBridge {
             return (ok, err)
         }.value
     }
+
+    // MARK: - v1.2.0 Pure-Rust On-Device IPA Studio, CgBI Uncrusher & Anisette Benchmarker
+
+    func inspectIpa(path: String) async -> RustIpaInspectResult {
+        await Task.detached(priority: .userInitiated) {
+            let raw = path.withCString { cStr in
+                self.consumeCString(sf_inspect_ipa(cStr))
+            }
+            return self.decodeJSON(raw, as: RustIpaInspectResult.self)
+                ?? RustIpaInspectResult(
+                    ok: false,
+                    fileName: URL(fileURLWithPath: path).lastPathComponent,
+                    fileSizeBytes: 0,
+                    displayName: nil,
+                    bundleId: nil,
+                    version: nil,
+                    buildNumber: nil,
+                    minimumOsVersion: nil,
+                    executable: nil,
+                    architectures: [],
+                    frameworks: [],
+                    plugins: [],
+                    appExtensionsCount: 0,
+                    hasWatchApp: false,
+                    estimatedAppIdsNeeded: 1,
+                    fileSharingEnabled: false,
+                    specialApp: nil,
+                    iconB64: nil,
+                    error: "Failed to parse IPA inspection JSON"
+                )
+        }.value
+    }
+
+    func patchIpa(
+        sourcePath: String,
+        outputPath: String,
+        displayName: String?,
+        bundleId: String?,
+        version: String?,
+        minimumOsVersion: String?,
+        enableFileSharing: Bool,
+        removeSupportedDevices: Bool,
+        stripPlugins: Bool,
+        stripWatch: Bool
+    ) async -> RustPatchIpaResult {
+        var payload: [String: Any] = [
+            "source_path": sourcePath,
+            "output_path": outputPath,
+            "enable_file_sharing": enableFileSharing,
+            "remove_supported_devices": removeSupportedDevices,
+            "strip_plugins": stripPlugins,
+            "strip_watch": stripWatch
+        ]
+        if let dn = displayName, !dn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["display_name"] = dn.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let bid = bundleId, !bid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["bundle_id"] = bid.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let ver = version, !ver.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["version"] = ver.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let minOs = minimumOsVersion, !minOs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["minimum_os_version"] = minOs.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let jsonStr = String(data: data, encoding: .utf8) else {
+            return RustPatchIpaResult(ok: false, outputPath: outputPath, appliedPatches: [], outputSizeBytes: 0, error: "Failed to encode patch request")
+        }
+
+        return await Task.detached(priority: .userInitiated) {
+            let raw = jsonStr.withCString { cStr in
+                self.consumeCString(sf_patch_ipa(cStr))
+            }
+            return self.decodeJSON(raw, as: RustPatchIpaResult.self)
+                ?? RustPatchIpaResult(ok: false, outputPath: outputPath, appliedPatches: [], outputSizeBytes: 0, error: "Failed to decode patch response")
+        }.value
+    }
+
+    func uncrushPngFile(path: String) async -> Data? {
+        await Task.detached(priority: .utility) {
+            let raw = path.withCString { cStr in
+                self.consumeCString(sf_uncrush_png_file(cStr))
+            }
+            guard let env = self.decodeJSON(raw, as: RustUncrushPngResponse.self),
+                  env.ok,
+                  let b64 = env.pngB64 else {
+                return nil
+            }
+            return Data(base64Encoded: b64)
+        }.value
+    }
+
+    func probeAnisetteServers(urls: [String]) async -> [RustAnisetteProbe] {
+        guard let data = try? JSONSerialization.data(withJSONObject: urls),
+              let jsonStr = String(data: data, encoding: .utf8) else {
+            return []
+        }
+        return await Task.detached(priority: .userInitiated) {
+            let raw = jsonStr.withCString { cStr in
+                self.consumeCString(sf_probe_anisette(cStr))
+            }
+            return self.decodeJSON(raw, as: RustAnisetteProbeEnvelope.self)?.servers ?? []
+        }.value
+    }
 }

@@ -8,6 +8,18 @@ struct InstallTabView: View {
     @EnvironmentObject private var store: AppStore
     @State private var showIpaPicker = false
     @State private var chosenEngine: HybridModePreference = .hybridAuto
+    @State private var directUrlInput: String = ""
+
+    // Collapsible On-Device IPA Studio & App Cloner state
+    @State private var showStudio: Bool = false
+    @State private var patchName: String = ""
+    @State private var patchBundleId: String = ""
+    @State private var patchVersion: String = ""
+    @State private var patchMinOs: String = ""
+    @State private var patchFileSharing: Bool = false
+    @State private var patchRemoveDevices: Bool = false
+    @State private var patchStripPlugins: Bool = false
+    @State private var patchStripWatch: Bool = false
 
     var body: some View {
         let l10n = store.l10n
@@ -20,10 +32,10 @@ struct InstallTabView: View {
 
                 ScrollView {
                     VStack(spacing: 16) {
-                        // Step 1: Pick IPA
+                        // Step 1: Pick Local IPA or Fetch Direct URL
                         VStack(alignment: .leading, spacing: 12) {
                             HStack {
-                                Text(l10n.t("1. اختيار ملف التطبيق", "1. Select IPA file"))
+                                Text(l10n.t("1. اختيار أو تحميل ملف IPA", "1. Select or fetch IPA"))
                                     .font(.system(size: 14, weight: .medium))
                                     .foregroundColor(SFTheme.textPrimary)
                                 Spacer()
@@ -31,14 +43,6 @@ struct InstallTabView: View {
                                     SFKeycap(text: url.lastPathComponent)
                                 }
                             }
-
-                            Text(
-                                store.selectedIpaURL == nil
-                                    ? l10n.t("اختر أي ملف .ipa من تطبيق الملفات أو من خزنتك المحفوظة بالأسفل", "Choose any .ipa from iOS Files or from your cached vault below")
-                                    : l10n.t("الملف جاهز — اختر طريقة التثبيت المناسبة أدناه", "File selected — choose how to install below")
-                            )
-                            .font(.system(size: 13, weight: .regular))
-                            .foregroundColor(SFTheme.textSecondary)
 
                             Button {
                                 showIpaPicker = true
@@ -51,10 +55,73 @@ struct InstallTabView: View {
                                 }
                             }
                             .buttonStyle(SFSecondaryButtonStyle(height: 44))
+
+                            // Direct .ipa URL Downloader
+                            HStack(spacing: 8) {
+                                TextField(l10n.t("أو الصق رابط .ipa مباشر (https://...)", "Or paste direct .ipa URL (https://...)"), text: $directUrlInput)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled(true)
+                                    .keyboardType(.URL)
+                                    .font(.system(size: 13, weight: .regular, design: .monospaced))
+                                    .foregroundColor(SFTheme.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 40)
+                                    .background(SFTheme.surfaceRaised)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(SFTheme.border, lineWidth: 1)
+                                    )
+
+                                Button {
+                                    let target = directUrlInput
+                                    directUrlInput = ""
+                                    Task { await store.downloadDirectIpaURL(target) }
+                                } label: {
+                                    Text(l10n.t("تحميل", "Fetch"))
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundColor(directUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? SFTheme.textMuted : SFTheme.bg)
+                                        .padding(.horizontal, 14)
+                                        .frame(height: 40)
+                                        .background(directUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? SFTheme.surfaceRaised : SFTheme.textPrimary)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .disabled(store.isDownloadingDirectUrl || directUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+
+                            if store.isDownloadingDirectUrl {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text(l10n.t("جاري تحميل ملف IPA...", "Downloading IPA..."))
+                                            .font(.system(size: 12, weight: .regular))
+                                            .foregroundColor(SFTheme.textSecondary)
+                                        Spacer()
+                                        Text("\(Int(store.directDownloadProgress * 100))%")
+                                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                            .foregroundColor(SFTheme.textPrimary)
+                                    }
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                                .fill(SFTheme.surfaceRaised)
+                                                .frame(height: 4)
+                                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                                .fill(SFTheme.textPrimary)
+                                                .frame(width: max(6, geo.size.width * CGFloat(store.directDownloadProgress)), height: 4)
+                                        }
+                                    }
+                                    .frame(height: 4)
+                                }
+                            }
                         }
                         .sfCard()
 
-                        // Step 2A (Primary when inside SignForge-AllInOne): 1-Tap Container Install (0 Apple IDs, 0 VPN, 100% speed)
+                        // Live Pure-Rust IPA Inspector + On-Device IPA Studio / App Cloner
+                        if hasIpa {
+                            ipaInspectorAndStudioCard(l10n: l10n)
+                        }
+
+                        // Step 2A (Primary when inside SignForge-AllInOne): 1-Tap Container Install
                         if inContainer {
                             VStack(alignment: .leading, spacing: 12) {
                                 HStack {
@@ -67,8 +134,8 @@ struct InstallTabView: View {
 
                                 Text(
                                     l10n.t(
-                                        "يعمل بأداء الجهاز الكامل بدون Apple ID ولا VPN ولا كمبيوتر — ويمكنك بعدها عمل أيقونة مباشرة له على الشاشة الرئيسية",
-                                        "Runs at full native speed with no Apple ID, no VPN, and no PC. Long-press in Container to add a Home Screen icon"
+                                        "يعمل بأداء الجهاز الكامل بدون Apple ID ولا VPN ولا كمبيوتر — ويمكنك عمل أيقونة مباشرة له على الشاشة الرئيسية من تبويب الدرع",
+                                        "Runs at full native speed with no Apple ID, no VPN, and no PC. Pin it to your Home Screen from the Shield tab"
                                     )
                                 )
                                 .font(.system(size: 13, weight: .regular))
@@ -90,7 +157,7 @@ struct InstallTabView: View {
                             .sfCard()
                         }
 
-                        // Step 2B: Standalone Sideload (Outside Container — via PC Companion OR Zero-PC Rust Engine)
+                        // Step 2B: Standalone Sideload (Outside Container)
                         VStack(alignment: .leading, spacing: 12) {
                             Text(
                                 inContainer
@@ -107,7 +174,6 @@ struct InstallTabView: View {
                             }
                             .pickerStyle(.segmented)
 
-                            // Clear live prerequisite status so the user ALWAYS understands what is ready before tapping
                             VStack(spacing: 6) {
                                 readinessRow(
                                     ok: isPcOnline,
@@ -175,10 +241,11 @@ struct InstallTabView: View {
                             } else {
                                 VStack(spacing: 8) {
                                     ForEach(store.vaultItems) { item in
+                                        let isSelected = store.selectedIpaURL?.path == item.filePath
                                         HStack(spacing: 12) {
                                             Image(systemName: "doc.zipper")
                                                 .font(.system(size: 16, weight: .regular))
-                                                .foregroundColor(SFTheme.textSecondary)
+                                                .foregroundColor(isSelected ? SFTheme.positive : SFTheme.textSecondary)
                                                 .frame(width: 24)
 
                                             VStack(alignment: .leading, spacing: 2) {
@@ -192,14 +259,14 @@ struct InstallTabView: View {
                                             }
                                             Spacer(minLength: 8)
                                             Button {
-                                                store.selectedIpaURL = URL(fileURLWithPath: item.filePath)
+                                                store.selectIpa(URL(fileURLWithPath: item.filePath))
                                             } label: {
-                                                Text(l10n.t("اختيار", "Select"))
+                                                Text(isSelected ? l10n.t("محدد", "Active") : l10n.t("اختيار", "Select"))
                                                     .font(.system(size: 13, weight: .medium))
-                                                    .foregroundColor(SFTheme.textPrimary)
+                                                    .foregroundColor(isSelected ? SFTheme.bg : SFTheme.textPrimary)
                                                     .padding(.horizontal, 10)
                                                     .padding(.vertical, 6)
-                                                    .background(SFTheme.surfaceRaised)
+                                                    .background(isSelected ? SFTheme.textPrimary : SFTheme.surfaceRaised)
                                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                             }
                                             Button {
@@ -242,6 +309,19 @@ struct InstallTabView: View {
             .onAppear {
                 chosenEngine = store.modePreference
                 store.scanLocalIpaVault()
+                if store.selectedIpaURL != nil && store.inspectedIpa == nil {
+                    Task { await store.inspectSelectedIpa() }
+                }
+            }
+            .onChange(of: store.inspectedIpa) { meta in
+                guard let m = meta, m.ok else { return }
+                patchName = m.displayName ?? ""
+                patchBundleId = m.bundleId ?? ""
+                patchVersion = m.version ?? ""
+                patchMinOs = m.minimumOsVersion ?? ""
+                patchFileSharing = m.fileSharingEnabled
+                patchStripPlugins = m.appExtensionsCount > 0
+                patchStripWatch = m.hasWatchApp
             }
             .sheet(isPresented: $showIpaPicker) {
                 DocumentPicker(allowedTypes: [.signForgeIPA, .zip, .data]) { url in
@@ -250,6 +330,201 @@ struct InstallTabView: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    // MARK: - Live IPA Inspector + On-Device IPA Studio & App Cloner (v1.2.0)
+
+    @ViewBuilder
+    private func ipaInspectorAndStudioCard(l10n: L10n) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if store.isInspectingIpa {
+                HStack(spacing: 8) {
+                    ProgressView().tint(SFTheme.textSecondary)
+                    Text(l10n.t("جاري فحص ملف IPA بمحرك Rust...", "Inspecting IPA with pure-Rust engine..."))
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundColor(SFTheme.textSecondary)
+                }
+            } else if let meta = store.inspectedIpa, meta.ok {
+                HStack(spacing: 12) {
+                    if let b64 = meta.iconB64, let data = Data(base64Encoded: b64), let img = UIImage(data: data) {
+                        Image(uiImage: img)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(SFTheme.surfaceRaised)
+                                .frame(width: 48, height: 48)
+                            Image(systemName: "shippingbox")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundColor(SFTheme.textSecondary)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(meta.displayName ?? meta.fileName)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(SFTheme.textPrimary)
+                            .lineLimit(1)
+                        Text(meta.bundleId ?? "unknown.bundle")
+                            .font(.system(size: 12, weight: .regular, design: .monospaced))
+                            .foregroundColor(SFTheme.textMuted)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            SFKeycap(text: "v\(meta.version ?? "1.0")")
+                            if let arch = meta.architectures.first {
+                                SFKeycap(text: arch)
+                            }
+                            SFKeycap(text: l10n.formatBytes(Int64(meta.fileSizeBytes)))
+                            if meta.estimatedAppIdsNeeded > 1 {
+                                SFKeycap(text: "\(meta.estimatedAppIdsNeeded) App IDs", color: SFTheme.warning)
+                            }
+                        }
+                    }
+                }
+
+                Rectangle()
+                    .fill(SFTheme.border)
+                    .frame(height: 1)
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        showStudio.toggle()
+                    }
+                } label: {
+                    HStack {
+                        Image(systemName: "wrench.and.screwdriver")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(SFTheme.textSecondary)
+                        Text(l10n.t("استوديو التعديل والاستنساخ (IPA Studio)", "On-device IPA Studio & App Cloner"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(SFTheme.textPrimary)
+                        Spacer()
+                        Image(systemName: showStudio ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(SFTheme.textMuted)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if showStudio {
+                    VStack(alignment: .leading, spacing: 10) {
+                        studioField(l10n.t("اسم التطبيق", "Display name"), text: $patchName)
+
+                        HStack(spacing: 8) {
+                            studioField("Bundle ID", text: $patchBundleId)
+                            Button {
+                                let base = patchBundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !base.isEmpty {
+                                    patchBundleId = base.hasSuffix(".clone2") ? "\(base)b" : "\(base).clone2"
+                                }
+                            } label: {
+                                Text(l10n.t("استنساخ", "Clone"))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(SFTheme.textPrimary)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 38)
+                                    .background(SFTheme.surfaceRaised)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(SFTheme.borderStrong, lineWidth: 1)
+                                    )
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            studioField(l10n.t("الإصدار", "Version"), text: $patchVersion)
+                            studioField(l10n.t("أقل iOS", "Min iOS"), text: $patchMinOs)
+                        }
+
+                        Toggle(isOn: $patchFileSharing) {
+                            Text(l10n.t("تفعيل مشاركة ملفات التطبيق في Files", "Enable iOS Files document sharing"))
+                                .font(.system(size: 13, weight: .regular))
+                                .foregroundColor(SFTheme.textSecondary)
+                        }
+                        .tint(SFTheme.positive)
+
+                        Toggle(isOn: $patchStripPlugins) {
+                            Text(
+                                l10n.t(
+                                    "إزالة الإضافات PlugIns (\(meta.appExtensionsCount)) لتوفير App IDs",
+                                    "Strip PlugIns extensions (\(meta.appExtensionsCount)) to save App IDs"
+                                )
+                            )
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundColor(SFTheme.textSecondary)
+                        }
+                        .tint(SFTheme.positive)
+
+                        Toggle(isOn: $patchStripWatch) {
+                            Text(l10n.t("إزالة تطبيق الساعة Watch", "Strip companion Watch app"))
+                                .font(.system(size: 13, weight: .regular))
+                                .foregroundColor(SFTheme.textSecondary)
+                        }
+                        .tint(SFTheme.positive)
+
+                        Toggle(isOn: $patchRemoveDevices) {
+                            Text(l10n.t("فك قيد الأجهزة المدعومة (UISupportedDevices)", "Remove UISupportedDevices lock"))
+                                .font(.system(size: 13, weight: .regular))
+                                .foregroundColor(SFTheme.textSecondary)
+                        }
+                        .tint(SFTheme.positive)
+
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            Task {
+                                await store.applyOnDeviceIpaPatch(
+                                    displayName: patchName,
+                                    bundleId: patchBundleId,
+                                    version: patchVersion,
+                                    minimumOsVersion: patchMinOs,
+                                    enableFileSharing: patchFileSharing,
+                                    removeSupportedDevices: patchRemoveDevices,
+                                    stripPlugins: patchStripPlugins,
+                                    stripWatch: patchStripWatch
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if store.isPatchingIpa {
+                                    ProgressView().tint(SFTheme.textPrimary)
+                                }
+                                Text(store.isPatchingIpa
+                                     ? l10n.t("جاري بناء IPA المعدّل...", "Building patched IPA...")
+                                     : l10n.t("تطبيق التعديلات وحفظ نسخة جديدة", "Build patched IPA copy"))
+                            }
+                        }
+                        .buttonStyle(SFSecondaryButtonStyle(height: 40))
+                        .disabled(store.isPatchingIpa)
+                    }
+                    .padding(.top, 4)
+                }
+            } else if let err = store.inspectedIpa?.error {
+                Text(err)
+                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                    .foregroundColor(SFTheme.warning)
+            }
+        }
+        .sfCard()
+    }
+
+    private func studioField(_ placeholder: String, text: Binding<String>) -> some View {
+        TextField(placeholder, text: text)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled(true)
+            .font(.system(size: 13, weight: .regular, design: .monospaced))
+            .foregroundColor(SFTheme.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 38)
+            .background(SFTheme.deepest)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(SFTheme.border, lineWidth: 1)
+            )
     }
 
     private var isPcOnline: Bool {

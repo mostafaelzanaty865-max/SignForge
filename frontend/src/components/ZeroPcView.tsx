@@ -30,6 +30,7 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
   const [companionBusy, setCompanionBusy] = useState(false)
   const [companionError, setCompanionError] = useState<string | null>(null)
   const [copiedUri, setCopiedUri] = useState(false)
+  const [copiedFw, setCopiedFw] = useState(false)
   const [loadingStatus, setLoadingStatus] = useState(true)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -260,8 +261,28 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
                   <RefreshCw size={13} />
                   <span>{t.companionRotateBtn}</span>
                 </button>
+                {companion.firewall_rule_present === false && companion.firewall_command && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(companion.firewall_command!)
+                        setCopiedFw(true)
+                        window.setTimeout(() => setCopiedFw(false), 1800)
+                      } catch {
+                        // ignore clipboard failure
+                      }
+                    }}
+                    className="sf-btn-secondary h-8 px-3 text-[12px] flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedFw ? <Check size={13} className="text-[#4cc38a]" /> : <Copy size={13} />}
+                    <span>{copiedFw ? t.companionCopied : t.companionFirewallCopyCmd}</span>
+                  </button>
+                )}
               </div>
-              <div className="text-[11px] text-[#85858b]">{t.companionFirewallTip}</div>
+              <div className="text-[11px] text-[#85858b]">
+                {companion.firewall_rule_present ? t.companionFirewallReady : t.companionFirewallTip}
+              </div>
             </div>
           </div>
         )}

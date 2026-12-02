@@ -43,19 +43,57 @@ actor CompanionClient {
 
     private func candidateHosts(for config: CompanionConfig) -> [String] {
         var hosts: [String] = []
-        if let last = lastWorkingHost,
-           last == config.host || last == config.tailscaleHost {
-            hosts.append(last)
+        func appendUnique(_ raw: String?) {
+            guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !clean.isEmpty,
+                  !hosts.contains(clean) else { return }
+            hosts.append(clean)
         }
-        let primary = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !primary.isEmpty && !hosts.contains(primary) {
-            hosts.append(primary)
+        if let last = lastWorkingHost {
+            appendUnique(last)
         }
-        if let ts = config.tailscaleHost?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !ts.isEmpty && !hosts.contains(ts) {
-            hosts.append(ts)
+        appendUnique(config.host)
+        appendUnique(config.tailscaleHost)
+        for extra in (config.allIps ?? []) {
+            appendUnique(extra)
         }
         return hosts
+    }
+
+    private func requestSingleHost(
+        host: String,
+        port: Int,
+        token: String,
+        path: String,
+        method: String = "GET",
+        jsonBody: [String: Any]? = nil,
+        timeout: TimeInterval = 8.0
+    ) async throws -> Data {
+        guard let url = URL(string: "http://\(host):\(port)\(path)") else {
+            throw CompanionClientError.unreachable("Invalid PC host URL: \(host)")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let jsonBody = jsonBody {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: jsonBody)
+        }
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw CompanionClientError.unreachable("Invalid HTTP response from \(host)")
+        }
+        if http.statusCode == 401 {
+            throw CompanionClientError.unauthorized
+        }
+        if !(200...299).contains(http.statusCode) {
+            let msg = Self.extractErrorDetail(data) ?? "HTTP \(http.statusCode)"
+            throw CompanionClientError.serverError(msg)
+        }
+        return data
     }
 
     private func requestData(
@@ -70,29 +108,16 @@ actor CompanionClient {
         var lastErr: Error = CompanionClientError.unreachable("No SignForge PC host configured")
 
         for host in hosts {
-            guard let url = URL(string: "http://\(host):\(config.port)\(path)") else { continue }
-            var req = URLRequest(url: url)
-            req.httpMethod = method
-            req.timeoutInterval = timeout
-            req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            if let jsonBody = jsonBody {
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = try JSONSerialization.data(withJSONObject: jsonBody)
-            }
-
             do {
-                let (data, response) = try await session.data(for: req)
-                guard let http = response as? HTTPURLResponse else {
-                    throw CompanionClientError.unreachable("Invalid HTTP response from \(host)")
-                }
-                if http.statusCode == 401 {
-                    throw CompanionClientError.unauthorized
-                }
-                if !(200...299).contains(http.statusCode) {
-                    let msg = Self.extractErrorDetail(data) ?? "HTTP \(http.statusCode)"
-                    throw CompanionClientError.serverError(msg)
-                }
+                let data = try await requestSingleHost(
+                    host: host,
+                    port: config.port,
+                    token: config.token,
+                    path: path,
+                    method: method,
+                    jsonBody: jsonBody,
+                    timeout: timeout
+                )
                 lastWorkingHost = host
                 return (data, host)
             } catch let err as CompanionClientError {
@@ -111,10 +136,81 @@ actor CompanionClient {
         return (obj["detail"] as? String) ?? (obj["message"] as? String)
     }
 
+    /// Races all known PC interfaces (LAN, Hotspot, Tailscale, all_ips) in parallel and returns the fastest responding host.
     func ping(config: CompanionConfig) async throws -> (CompanionPingResponse, String) {
-        let (data, host) = try await requestData(config: config, path: "/companion/ping", timeout: 4.5)
-        let dto = try JSONDecoder().decode(CompanionPingResponse.self, from: data)
-        return (dto, host)
+        guard config.isValid else { throw CompanionClientError.notConfigured }
+        let hosts = candidateHosts(for: config)
+        guard !hosts.isEmpty else { throw CompanionClientError.notConfigured }
+
+        if hosts.count == 1, let onlyHost = hosts.first {
+            let data = try await requestSingleHost(
+                host: onlyHost,
+                port: config.port,
+                token: config.token,
+                path: "/companion/ping",
+                timeout: 4.0
+            )
+            let dto = try JSONDecoder().decode(CompanionPingResponse.self, from: data)
+            lastWorkingHost = onlyHost
+            return (dto, onlyHost)
+        }
+
+        let port = config.port
+        let token = config.token
+        let sess = self.session
+
+        let winning: (CompanionPingResponse, String) = try await withThrowingTaskGroup(
+            of: Result<(CompanionPingResponse, String), Error>.self
+        ) { group in
+            for host in hosts {
+                group.addTask {
+                    guard let url = URL(string: "http://\(host):\(port)/companion/ping") else {
+                        return .failure(CompanionClientError.unreachable("Invalid host \(host)"))
+                    }
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "GET"
+                    req.timeoutInterval = 3.5
+                    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                    req.setValue("application/json", forHTTPHeaderField: "Accept")
+                    do {
+                        let (data, response) = try await sess.data(for: req)
+                        guard let http = response as? HTTPURLResponse else {
+                            return .failure(CompanionClientError.unreachable("No HTTP response from \(host)"))
+                        }
+                        if http.statusCode == 401 {
+                            return .failure(CompanionClientError.unauthorized)
+                        }
+                        guard (200...299).contains(http.statusCode) else {
+                            let msg = Self.extractErrorDetail(data) ?? "HTTP \(http.statusCode)"
+                            return .failure(CompanionClientError.serverError(msg))
+                        }
+                        let dto = try JSONDecoder().decode(CompanionPingResponse.self, from: data)
+                        return .success((dto, host))
+                    } catch {
+                        return .failure(CompanionClientError.unreachable("PC unreachable at \(host):\(port)"))
+                    }
+                }
+            }
+
+            var firstError: Error = CompanionClientError.unreachable("SignForge PC unreachable across all configured interfaces")
+            for try await result in group {
+                switch result {
+                case .success(let pair):
+                    group.cancelAll()
+                    return pair
+                case .failure(let err):
+                    if case CompanionClientError.unauthorized = err {
+                        group.cancelAll()
+                        throw err
+                    }
+                    firstError = err
+                }
+            }
+            throw firstError
+        }
+
+        lastWorkingHost = winning.1
+        return winning
     }
 
     func fetchShield(config: CompanionConfig) async throws -> CompanionShieldResponse {
@@ -183,8 +279,9 @@ actor CompanionClient {
         deviceUdid: String
     ) async throws -> CompanionJobDTO {
         guard config.isValid else { throw CompanionClientError.notConfigured }
-        let host = lastWorkingHost ?? config.host
-        guard let url = URL(string: "http://\(host):\(config.port)/companion/ipa/sideload") else {
+        let host = lastWorkingHost ?? (config.host.isEmpty ? (config.tailscaleHost ?? "") : config.host)
+        guard !host.isEmpty,
+              let url = URL(string: "http://\(host):\(config.port)/companion/ipa/sideload") else {
             throw CompanionClientError.unreachable("Invalid PC host URL")
         }
 
@@ -192,7 +289,6 @@ actor CompanionClient {
         let tempMultipartURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("sf_upload_\(UUID().uuidString).multipart")
 
-        // Stream multipart form body to disk so large IPAs (500MB+) do not exhaust iOS RAM
         FileManager.default.createFile(atPath: tempMultipartURL.path, contents: nil)
         let outHandle = try FileHandle(forWritingTo: tempMultipartURL)
         defer {

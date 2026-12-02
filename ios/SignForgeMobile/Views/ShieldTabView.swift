@@ -6,9 +6,12 @@ import UIKit
 
 struct ShieldTabView: View {
     @EnvironmentObject private var store: AppStore
+    @State private var appPendingDelete: ContainerAppItem?
 
     var body: some View {
         let l10n = store.l10n
+        let inContainer = ContainerBridge.isRunningInsideContainer
+
         NavigationView {
             ZStack {
                 SFTheme.bg.ignoresSafeArea()
@@ -16,7 +19,12 @@ struct ShieldTabView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         connectionRow(l10n: l10n)
-                        statsRow(l10n: l10n)
+                        statsRow(l10n: l10n, inContainer: inContainer)
+
+                        if inContainer {
+                            containerLaunchpadSection(l10n: l10n)
+                        }
+
                         actionControls(l10n: l10n)
 
                         if store.apps.isEmpty {
@@ -24,7 +32,7 @@ struct ShieldTabView: View {
                         } else {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
-                                    Text(l10n.t("التطبيقات المحمية", "Tracked apps"))
+                                    Text(l10n.t("التطبيقات المحمية (درع الـ 7 أيام)", "Tracked apps (7-Day Shield)"))
                                         .font(.system(size: 13, weight: .medium))
                                         .foregroundColor(SFTheme.textSecondary)
                                     Spacer()
@@ -51,7 +59,7 @@ struct ShieldTabView: View {
             .navigationTitle(l10n.shieldTitle)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    if ContainerBridge.isRunningInsideContainer {
+                    if inContainer {
                         Button {
                             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                             ContainerBridge.returnToContainerLauncher()
@@ -80,8 +88,108 @@ struct ShieldTabView: View {
                     }
                 }
             }
+            .alert(
+                l10n.t("حذف التطبيق من الحاوية؟", "Remove app from Container?"),
+                isPresented: Binding(
+                    get: { appPendingDelete != nil },
+                    set: { if !$0 { appPendingDelete = nil } }
+                ),
+                presenting: appPendingDelete
+            ) { target in
+                Button(l10n.t("حذف", "Remove"), role: .destructive) {
+                    store.deleteContainerApp(target)
+                    appPendingDelete = nil
+                }
+                Button(l10n.t("إلغاء", "Cancel"), role: .cancel) {
+                    appPendingDelete = nil
+                }
+            } message: { target in
+                Text(
+                    l10n.t(
+                        "سيتم إزالة \(target.displayName) من الحاوية (يمكنك إعادة تثبيته لاحقاً من الخزنة).",
+                        "Removes \(target.displayName) from the Container. You can reinstall it anytime from your Vault."
+                    )
+                )
+            }
         }
         .navigationViewStyle(.stack)
+    }
+
+    // MARK: - Unified Container Apps Launchpad (v1.2.0)
+
+    @ViewBuilder
+    private func containerLaunchpadSection(l10n: L10n) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text(l10n.t("تطبيقات الحاوية", "Container apps"))
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(SFTheme.textPrimary)
+                SFKeycap(text: "\(store.containerApps.count)")
+                Spacer()
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    ContainerBridge.returnToContainerLauncher()
+                } label: {
+                    Text(l10n.t("واجهة الحاوية", "Container UI"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(SFTheme.textSecondary)
+                }
+            }
+
+            if store.isScanningContainerApps && store.containerApps.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().tint(SFTheme.textSecondary)
+                    Text(l10n.t("جاري فحص تطبيقات الحاوية...", "Scanning Container apps..."))
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundColor(SFTheme.textMuted)
+                }
+                .padding(.vertical, 4)
+            } else if store.containerApps.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(
+                        l10n.t(
+                            "شغّل عدداً لا محدوداً من تطبيقات IPA بأداء الجهاز الكامل 100% واعمل لكل تطبيق أيقونة مباشرة على الشاشة الرئيسية",
+                            "Run unlimited .ipa apps at 100% native device performance and pin any of them as a direct Home Screen icon"
+                        )
+                    )
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundColor(SFTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        Button {
+                            store.selectedTab = 1
+                        } label: {
+                            Text(l10n.t("تثبيت IPA في الحاوية", "Install IPA in Container"))
+                        }
+                        .buttonStyle(SFPrimaryButtonStyle())
+
+                        Button {
+                            ContainerBridge.returnToContainerLauncher()
+                        } label: {
+                            Text(l10n.t("فتح الحاوية", "Open Container"))
+                        }
+                        .buttonStyle(SFSecondaryButtonStyle(height: 44))
+                    }
+                }
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(store.containerApps) { app in
+                        ContainerAppRow(
+                            app: app,
+                            l10n: l10n,
+                            onLaunch: { store.launchContainerApp(app) },
+                            onHomeIcon: {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                store.addHomeScreenIcon(for: app)
+                            },
+                            onDelete: { appPendingDelete = app }
+                        )
+                    }
+                }
+            }
+        }
+        .sfCard(padding: 16)
     }
 
     @ViewBuilder
@@ -103,7 +211,7 @@ struct ShieldTabView: View {
             case .offline:
                 return (
                     SFTheme.warning,
-                    l10n.t("غير متصل بمحرك التجديد", "Renewal engine offline"),
+                    l10n.t("محرك التجديد غير متصل", "Renewal engine offline"),
                     l10n.t("شغّل LocalDevVPN أو اربط كمبيوتر SignForge", "Turn on LocalDevVPN or pair SignForge PC")
                 )
             }
@@ -139,26 +247,34 @@ struct ShieldTabView: View {
     }
 
     @ViewBuilder
-    private func statsRow(l10n: L10n) -> some View {
+    private func statsRow(l10n: L10n, inContainer: Bool) -> some View {
         let activeCount = store.apps.count
         let expiringSoon = store.apps.filter { ($0.hoursRemaining ?? 999) <= 48 }.count
         let nextHrs = store.apps.compactMap { $0.hoursRemaining }.min()
 
         HStack(spacing: 12) {
+            if inContainer {
+                statTile(
+                    label: l10n.t("الحاوية", "Container"),
+                    value: "\(store.containerApps.count)",
+                    accent: SFTheme.textPrimary
+                )
+            } else {
+                statTile(
+                    label: l10n.statActive,
+                    value: "\(activeCount)",
+                    accent: SFTheme.textPrimary
+                )
+            }
             statTile(
-                label: l10n.statActive,
-                value: "\(activeCount)",
-                accent: SFTheme.textPrimary
-            )
-            statTile(
-                label: l10n.statExpiring,
-                value: "\(expiringSoon)",
-                accent: expiringSoon > 0 ? SFTheme.warning : SFTheme.textPrimary
+                label: inContainer ? l10n.t("الدرع", "Shield") : l10n.statExpiring,
+                value: inContainer ? "\(activeCount)" : "\(expiringSoon)",
+                accent: (!inContainer && expiringSoon > 0) ? SFTheme.warning : SFTheme.textPrimary
             )
             statTile(
                 label: l10n.statNextExpiry,
                 value: l10n.formatHoursRemaining(nextHrs),
-                accent: SFTheme.textPrimary
+                accent: expiringSoon > 0 ? SFTheme.warning : SFTheme.textPrimary
             )
         }
     }
@@ -219,7 +335,7 @@ struct ShieldTabView: View {
                         Image(systemName: "plus.square")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundColor(SFTheme.textSecondary)
-                        Text(l10n.t("أيقونة للشاشة الرئيسية", "Home icon"))
+                        Text(l10n.t("أيقونة التجديد السريع", "Renew icon"))
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                     }
@@ -230,50 +346,122 @@ struct ShieldTabView: View {
     }
 
     private func emptyStateCard(l10n: L10n) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(l10n.noAppsTitle)
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundColor(SFTheme.textPrimary)
                 Text(l10n.noAppsHint)
-                    .font(.system(size: 14, weight: .regular))
+                    .font(.system(size: 13, weight: .regular))
                     .foregroundColor(SFTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 8) {
-                if ContainerBridge.isRunningInsideContainer {
-                    Button {
-                        ContainerBridge.returnToContainerLauncher()
-                    } label: {
-                        Text(l10n.t("فتح الحاوية", "Open Container"))
-                    }
-                    .buttonStyle(SFPrimaryButtonStyle())
-
-                    Button {
-                        store.selectedTab = 3
-                    } label: {
-                        Text(l10n.t("إعداد الربط", "Setup pairing"))
-                    }
-                    .buttonStyle(SFSecondaryButtonStyle(height: 44))
-                } else {
-                    Button {
-                        store.selectedTab = 3
-                    } label: {
-                        Text(l10n.t("إعداد الربط", "Setup pairing"))
-                    }
-                    .buttonStyle(SFPrimaryButtonStyle())
-
-                    Button {
-                        store.selectedTab = 1
-                    } label: {
-                        Text(l10n.tabInstall)
-                    }
-                    .buttonStyle(SFSecondaryButtonStyle(height: 44))
+                Button {
+                    store.selectedTab = 3
+                } label: {
+                    Text(l10n.t("إعداد الربط", "Setup pairing"))
                 }
+                .buttonStyle(SFSecondaryButtonStyle(height: 40))
+
+                Button {
+                    store.selectedTab = 1
+                } label: {
+                    Text(l10n.tabInstall)
+                }
+                .buttonStyle(SFSecondaryButtonStyle(height: 40))
             }
         }
-        .sfCard(padding: 20)
+        .sfCard(padding: 16)
+    }
+}
+
+private struct ContainerAppRow: View {
+    let app: ContainerAppItem
+    let l10n: L10n
+    let onLaunch: () -> Void
+    let onHomeIcon: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let data = app.iconData, let img = UIImage(data: data) {
+                Image(uiImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 44, height: 44)
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(SFTheme.surfaceRaised)
+                        .frame(width: 44, height: 44)
+                    Image(systemName: "app")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundColor(SFTheme.textSecondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(app.displayName)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(SFTheme.textPrimary)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    Text("v\(app.version)")
+                    if app.totalSizeBytes > 0 {
+                        Text("· \(l10n.formatBytes(app.totalSizeBytes))")
+                    }
+                    if app.isShared {
+                        Text("· Shared")
+                    }
+                }
+                .font(.system(size: 11, weight: .regular, design: .monospaced))
+                .foregroundColor(SFTheme.textMuted)
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            Button(action: onLaunch) {
+                Text(l10n.t("تشغيل", "Open"))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(SFTheme.bg)
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .background(SFTheme.textPrimary)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            Button(action: onHomeIcon) {
+                Image(systemName: "plus.app")
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundColor(SFTheme.textSecondary)
+                    .frame(width: 32, height: 32)
+                    .background(SFTheme.surfaceRaised)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(SFTheme.border, lineWidth: 1)
+                    )
+            }
+
+            Button(action: onDelete) {
+                Image(systemName: "trash")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundColor(SFTheme.textMuted)
+                    .frame(width: 30, height: 32)
+            }
+        }
+        .padding(10)
+        .background(SFTheme.deepest)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(SFTheme.border, lineWidth: 1)
+        )
     }
 }
 

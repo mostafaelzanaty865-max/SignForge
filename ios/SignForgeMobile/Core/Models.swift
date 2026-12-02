@@ -23,6 +23,7 @@ struct CompanionConfig: Codable, Equatable {
     var schemaVersion: Int?
     var host: String
     var tailscaleHost: String?
+    var allIps: [String]?
     var port: Int
     var token: String
     var pcName: String
@@ -33,6 +34,7 @@ struct CompanionConfig: Codable, Equatable {
         case schemaVersion = "schema_version"
         case host
         case tailscaleHost = "tailscale_host"
+        case allIps = "all_ips"
         case port
         case token
         case pcName = "pc_name"
@@ -41,7 +43,8 @@ struct CompanionConfig: Codable, Equatable {
     }
 
     var isValid: Bool {
-        !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        (!host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !(tailscaleHost ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
         !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         port > 0 && port <= 65535
     }
@@ -56,6 +59,7 @@ struct CompanionPingResponse: Codable {
     let pcName: String?
     let lanIp: String?
     let tailscaleIp: String?
+    let allIps: [String]?
     let shieldRunning: Bool?
     let devicesCount: Int?
 
@@ -64,6 +68,7 @@ struct CompanionPingResponse: Codable {
         case pcName = "pc_name"
         case lanIp = "lan_ip"
         case tailscaleIp = "tailscale_ip"
+        case allIps = "all_ips"
         case shieldRunning = "shield_running"
         case devicesCount = "devices_count"
     }
@@ -336,6 +341,109 @@ struct RustJobEnvelope: Codable {
     let ok: Bool
     let job: RustJobSnapshot?
     let error: String?
+}
+
+// MARK: - v1.2.0 On-Device IPA Studio, Patcher & Anisette Benchmarker DTOs
+
+struct RustIpaInspectResult: Codable, Equatable {
+    let ok: Bool
+    let fileName: String
+    let fileSizeBytes: UInt64
+    let displayName: String?
+    let bundleId: String?
+    let version: String?
+    let buildNumber: String?
+    let minimumOsVersion: String?
+    let executable: String?
+    let architectures: [String]
+    let frameworks: [String]
+    let plugins: [String]
+    let appExtensionsCount: Int
+    let hasWatchApp: Bool
+    let estimatedAppIdsNeeded: Int
+    let fileSharingEnabled: Bool
+    let specialApp: String?
+    let iconB64: String?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, version, executable, architectures, frameworks, plugins, error
+        case fileName = "file_name"
+        case fileSizeBytes = "file_size_bytes"
+        case displayName = "display_name"
+        case bundleId = "bundle_id"
+        case buildNumber = "build_number"
+        case minimumOsVersion = "minimum_os_version"
+        case appExtensionsCount = "app_extensions_count"
+        case hasWatchApp = "has_watch_app"
+        case estimatedAppIdsNeeded = "estimated_app_ids_needed"
+        case fileSharingEnabled = "file_sharing_enabled"
+        case specialApp = "special_app"
+        case iconB64 = "icon_b64"
+    }
+}
+
+struct RustPatchIpaResult: Codable {
+    let ok: Bool
+    let outputPath: String
+    let appliedPatches: [String]
+    let outputSizeBytes: UInt64
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, error
+        case outputPath = "output_path"
+        case appliedPatches = "applied_patches"
+        case outputSizeBytes = "output_size_bytes"
+    }
+}
+
+struct RustUncrushPngResponse: Codable {
+    let ok: Bool
+    let pngB64: String?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, error
+        case pngB64 = "png_b64"
+    }
+}
+
+struct RustAnisetteProbe: Codable, Identifiable, Equatable {
+    var id: String { url }
+    let url: String
+    let online: Bool
+    let latencyMs: UInt64
+    let statusCode: UInt16?
+    let detail: String
+
+    enum CodingKeys: String, CodingKey {
+        case url, online, detail
+        case latencyMs = "latency_ms"
+        case statusCode = "status_code"
+    }
+}
+
+struct RustAnisetteProbeEnvelope: Codable {
+    let ok: Bool
+    let servers: [RustAnisetteProbe]?
+    let error: String?
+}
+
+// MARK: - Unified Container Launchpad App Model (Inside SignForge-AllInOne)
+
+struct ContainerAppItem: Identifiable, Equatable {
+    let id: String
+    let folderName: String
+    let bundlePath: String
+    let bundleId: String
+    let displayName: String
+    let version: String
+    let dataUUID: String?
+    let totalSizeBytes: Int64
+    let iconData: Data?
+    let isShared: Bool
+    let classicMode: UInt
 }
 
 // MARK: - Unified App Shield Card (Combines PC Companion + Zero-PC On-Device!)

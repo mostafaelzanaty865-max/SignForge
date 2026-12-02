@@ -130,13 +130,16 @@ jobs:
           ldid -S"" "$SF_FW/SignForgeMobile"
 
           # Replace host Container Home Screen AppIcon PNGs with SignForge's flat machined icon
+          # Use a unique prefix (SFAppIcon) so iOS SpringBoard never resolves LiveContainer's old AppIcon from Assets.car
           ICON_SRC="ios/SignForgeMobile/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
-          rm -f "$LC_APP"/AppIcon*.png "$LC_APP"/DefaultIcon.png
-          sips -z 120 120 "$ICON_SRC" --out "$LC_APP/AppIcon60x60@2x.png" >/dev/null
-          sips -z 180 180 "$ICON_SRC" --out "$LC_APP/AppIcon60x60@3x.png" >/dev/null
-          sips -z 152 152 "$ICON_SRC" --out "$LC_APP/AppIcon76x76@2x~ipad.png" >/dev/null
-          sips -z 167 167 "$ICON_SRC" --out "$LC_APP/AppIcon83.5x83.5@2x~ipad.png" >/dev/null
+          rm -f "$LC_APP"/AppIcon*.png "$LC_APP"/SFAppIcon*.png "$LC_APP"/DefaultIcon.png
+          sips -z 120 120 "$ICON_SRC" --out "$LC_APP/SFAppIcon60x60@2x.png" >/dev/null
+          sips -z 180 180 "$ICON_SRC" --out "$LC_APP/SFAppIcon60x60@3x.png" >/dev/null
+          sips -z 152 152 "$ICON_SRC" --out "$LC_APP/SFAppIcon76x76@2x~ipad.png" >/dev/null
+          sips -z 167 167 "$ICON_SRC" --out "$LC_APP/SFAppIcon83.5x83.5@2x~ipad.png" >/dev/null
           sips -z 180 180 "$ICON_SRC" --out "$LC_APP/DefaultIcon.png" >/dev/null
+          sips -z 180 180 "$ICON_SRC" --out "$SF_FW/AppIcon60x60@3x.png" >/dev/null
+          sips -z 120 120 "$ICON_SRC" --out "$SF_FW/AppIcon60x60@2x.png" >/dev/null
 
           # Configure Info.plist, LCAppInfo.plist, URL schemes, AppIcon plist, and Settings cleanly via Python plistlib
           python3 - "$LC_APP" "$SF_FW" << 'PYEOF'
@@ -173,21 +176,24 @@ jobs:
           }
           (sf_fw / "LCAppInfo.plist").write_bytes(plistlib.dumps(lc_app_info, fmt=plistlib.FMT_XML))
 
-          # 3. Host Container Info.plist branding, SignForge AppIcon override, TCC privacy keys, ATS & URL schemes
+          # 3. Host Container Info.plist branding, SignForge AppIcon override, TCC privacy keys, BGTasks, ATS & URL schemes
           lc_info_p = lc_app / "Info.plist"
           lc_pl = plistlib.loads(lc_info_p.read_bytes())
           lc_pl["CFBundleDisplayName"] = "SignForge"
           lc_pl["CFBundleName"] = "SignForge"
-          # Point SpringBoard directly to our generated SignForge AppIcon PNGs instead of old LiveContainer Assets.car icon
+          lc_pl["CFBundleShortVersionString"] = "1.2.0"
+          lc_pl["CFBundleVersion"] = "3"
+          lc_pl.pop("CFBundleIconName", None)
+          # Point SpringBoard directly to our unique SFAppIcon PNGs instead of old LiveContainer Assets.car icon
           lc_pl["CFBundleIcons"] = {
               "CFBundlePrimaryIcon": {
-                  "CFBundleIconFiles": ["AppIcon60x60"],
+                  "CFBundleIconFiles": ["SFAppIcon60x60"],
                   "UIPrerenderedIcon": True,
               }
           }
           lc_pl["CFBundleIcons~ipad"] = {
               "CFBundlePrimaryIcon": {
-                  "CFBundleIconFiles": ["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5"],
+                  "CFBundleIconFiles": ["SFAppIcon60x60", "SFAppIcon76x76", "SFAppIcon83.5x83.5"],
                   "UIPrerenderedIcon": True,
               }
           }
@@ -203,6 +209,14 @@ jobs:
           }
           lc_pl["UIFileSharingEnabled"] = True
           lc_pl["LSSupportsOpeningDocumentsInPlace"] = True
+          bg_modes = list(lc_pl.get("UIBackgroundModes") or [])
+          if "fetch" not in bg_modes:
+              bg_modes.append("fetch")
+          lc_pl["UIBackgroundModes"] = bg_modes
+          bg_ids = list(lc_pl.get("BGTaskSchedulerPermittedIdentifiers") or [])
+          if "com.signforge.mobile.autorefresh" not in bg_ids:
+              bg_ids.append("com.signforge.mobile.autorefresh")
+          lc_pl["BGTaskSchedulerPermittedIdentifiers"] = bg_ids
           queries = list(lc_pl.get("LSApplicationQueriesSchemes") or [])
           for q in ("livecontainer", "signforge", "sidestore", "shortcuts"):
               if q not in queries:

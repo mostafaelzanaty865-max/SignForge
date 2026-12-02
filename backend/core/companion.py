@@ -7,6 +7,8 @@ import os
 import re
 import secrets
 import socket
+import subprocess
+import sys
 import time
 import uuid
 import zipfile
@@ -144,6 +146,34 @@ def get_companion_port() -> int:
     return DEFAULT_COMPANION_PORT
 
 
+# Cached read-only Windows Firewall check (never alters system state)
+_FIREWALL_CACHE: tuple[float, int, bool] | None = None
+
+
+def _check_windows_firewall_rule(port: int) -> bool | None:
+    """Read-only check whether a Windows Firewall inbound rule exists for the Companion Bridge port."""
+    global _FIREWALL_CACHE
+    if sys.platform != "win32":
+        return None
+    now = time.monotonic()
+    if _FIREWALL_CACHE and _FIREWALL_CACHE[1] == port and (now - _FIREWALL_CACHE[0]) < 30.0:
+        return _FIREWALL_CACHE[2]
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule", "name=SignForge Companion Bridge"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            creationflags=creationflags,
+        )
+        present = proc.returncode == 0 and str(port) in (proc.stdout or "")
+    except Exception:
+        present = False
+    _FIREWALL_CACHE = (now, port, present)
+    return present
+
+
 def build_companion_config_payload(udid: str | None = None, *, ensure_token: bool = False) -> dict[str, Any]:
     """Build the JSON configuration pushed into SignForge Mobile /Documents/ or encoded in QR."""
     settings = db.get_settings()
@@ -159,9 +189,10 @@ def build_companion_config_payload(udid: str | None = None, *, ensure_token: boo
                 token = None
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "host": net["lan_ip"],
         "tailscale_host": net["tailscale_ip"],
+        "all_ips": net["all_ips"],
         "port": port,
         "token": token or "",
         "pc_name": net["pc_name"],
@@ -179,6 +210,9 @@ def build_pairing_uri(cfg: dict[str, Any]) -> str:
     }
     if cfg.get("tailscale_host"):
         params["ts"] = str(cfg["tailscale_host"])
+    all_ips = [str(ip) for ip in (cfg.get("all_ips") or []) if ip]
+    if all_ips:
+        params["ips"] = ",".join(all_ips[:6])
     if cfg.get("anisette_url"):
         params["ani"] = str(cfg["anisette_url"])
     return f"signforge://pair?{urlencode(params)}"
@@ -219,7 +253,7 @@ def _record_auth_failure(client_ip: str) -> None:
 
 def create_companion_app() -> FastAPI:
     """Create the isolated least-privilege FastAPI app served ONLY when Companion Bridge is enabled."""
-    c_app = FastAPI(title="SignForge Companion Bridge", version="1.1.0", docs_url=None, redoc_url=None)
+    c_app = FastAPI(title="SignForge Companion Bridge", version="1.2.0", docs_url=None, redoc_url=None)
 
     async def require_bearer(
         request: Request,
@@ -247,10 +281,11 @@ def create_companion_app() -> FastAPI:
         return {
             "ok": True,
             "app": "SignForge",
-            "version": "1.1.0",
+            "version": "1.2.0",
             "pc_name": net["pc_name"],
             "lan_ip": net["lan_ip"],
             "tailscale_ip": net["tailscale_ip"],
+            "all_ips": net["all_ips"],
             "shield_running": shield_daemon.is_running,
             "devices_count": len(devices),
         }
@@ -411,7 +446,7 @@ def create_companion_app() -> FastAPI:
                 follow_redirects=True,
                 event_hooks={"response": [_check_redirect]},
             ) as client:
-                async with client.stream("GET", clean_url, headers={"User-Agent": "SignForge/1.1"}) as resp:
+                async with client.stream("GET", clean_url, headers={"User-Agent": "SignForge/1.2"}) as resp:
                     resp.raise_for_status()
                     _validate_public_https_url(str(resp.url))
                     with tmp_dest.open("wb") as fp:
@@ -624,6 +659,10 @@ class CompanionBridgeManager:
         cfg = build_companion_config_payload(ensure_token=enabled)
         cfg["port"] = port
         uri = build_pairing_uri(cfg) if cfg.get("token") else ""
+        fw_cmd = (
+            f'New-NetFirewallRule -DisplayName "SignForge Companion Bridge" '
+            f'-Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow'
+        )
         return {
             "enabled": enabled,
             "running": self.is_running,
@@ -634,6 +673,8 @@ class CompanionBridgeManager:
             "all_ips": net["all_ips"],
             "token": cfg.get("token") or "",
             "pairing_uri": uri,
+            "firewall_rule_present": _check_windows_firewall_rule(port),
+            "firewall_command": fw_cmd,
             "last_error": self._last_error,
         }
 

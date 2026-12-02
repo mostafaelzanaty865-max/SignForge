@@ -206,7 +206,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "app": "SignForge",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "signer": kind,
         "signer_ready": bool(path),
         "shield_daemon_running": shield_daemon.is_running,

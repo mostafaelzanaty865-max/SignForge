@@ -219,6 +219,8 @@ export const copy = {
     companionCopyUri: 'نسخ رابط الربط',
     companionCopied: 'تم النسخ',
     companionFirewallTip: 'ملاحظة: إذا لم يستجب الجسر من الآيفون، اسمح لمنفذ الجسر في جدار حماية Windows (الشبكة الخاصة).',
+    companionFirewallReady: 'جدار حماية Windows يسمح بالمنفذ',
+    companionFirewallCopyCmd: 'نسخ أمر PowerShell لجدار الحماية',
   },
   en: {
     brandSubtitle: 'iOS Signing and Renewal',
@@ -432,6 +434,8 @@ export const copy = {
     companionCopyUri: 'Copy pairing URI',
     companionCopied: 'Copied',
     companionFirewallTip: 'Tip: If your iPhone cannot reach the PC over Wi-Fi, allow this port on your Windows Private Network firewall.',
+    companionFirewallReady: 'Windows Firewall rule active',
+    companionFirewallCopyCmd: 'Copy Firewall PowerShell command',
   },
 } as const
 
