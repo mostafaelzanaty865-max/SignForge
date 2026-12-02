@@ -253,6 +253,27 @@ impl JobStore {
     }
 }
 
+fn apple_spd_cache_path(data_dir: &Path, apple_id: &str) -> PathBuf {
+    let mut hash: u64 = 14695981039346656037;
+    for b in apple_id.trim().to_lowercase().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    data_dir.join(format!("apple_spd_{hash:016x}.plist"))
+}
+
+fn load_cached_spd(path: &Path) -> Option<plist::Dictionary> {
+    let bytes = std::fs::read(path).ok()?;
+    plist::from_bytes::<plist::Dictionary>(&bytes).ok()
+}
+
+fn save_cached_spd(path: &Path, spd: &plist::Dictionary) {
+    let mut buf = Vec::new();
+    if plist::to_writer_binary(&mut buf, spd).is_ok() {
+        let _ = std::fs::write(path, buf);
+    }
+}
+
 pub async fn run_sideload_job(
     store: Arc<JobStore>,
     job_id: String,
@@ -346,45 +367,85 @@ async fn run_sideload_inner(
         Some(format!("Authenticating {apple_id} via Private Anisette v3 ({anisette_url})")),
     );
 
-    let anisette_provider = RemoteV3AnisetteProvider::new(
-        &anisette_url,
-        Box::new(FsStorage::new(anisette_dir)),
-        anisette_serial,
-    )
-    .map_err(|e| format!("Failed to initialize RemoteV3 Anisette provider: {e}"))?;
+    let spd_cache_path = apple_spd_cache_path(data_dir, &apple_id);
+    let mut dev_session_opt: Option<DeveloperSession> = None;
 
-    let store_2fa = store.clone();
-    let job_id_2fa = job_id.to_string();
-    let tfa_callback = move |params: TwoFactorCallbackParams| {
-        let store_inner = store_2fa.clone();
-        let jid = job_id_2fa.clone();
-        async move {
-            let (tx, rx) = oneshot::channel::<Option<TwoFactorCallbackResponse>>();
-            store_inner.set_awaiting_2fa(&jid, TwoFactorChallengeDto::from(params), tx);
-            match rx.await {
-                Ok(Some(resp)) => Ok(resp),
-                Ok(None) => Err(rootcause::report!("User cancelled Two-Factor Authentication").into()),
-                Err(_) => Err(rootcause::report!("2FA verification channel closed").into()),
+    // 1. Try restoring cached Apple GrandSlam SPD session first (avoids repeat 2FA prompts
+    //    across back-to-back renewals like AyuGram -> SignForge or weekly auto-renewals).
+    if let Some(cached_spd) = load_cached_spd(&spd_cache_path) {
+        if let Ok(cached_anisette) = RemoteV3AnisetteProvider::new(
+            &anisette_url,
+            Box::new(FsStorage::new(anisette_dir.clone())),
+            anisette_serial.clone(),
+        ) {
+            if let Ok(mut cached_account) = AppleAccount::builder(&apple_id)
+                .anisette_provider(cached_anisette)
+                .build()
+                .await
+            {
+                cached_account.spd = Some(cached_spd);
+                if let Ok(sess) = DeveloperSession::from_account(&mut cached_account).await {
+                    store.update(
+                        job_id,
+                        Some("provision"),
+                        Some(34),
+                        Some("Restored saved Apple Developer session (no 2FA needed)".to_string()),
+                    );
+                    dev_session_opt = Some(sess);
+                }
             }
         }
+    }
+
+    // 2. Fall back to full Apple GrandSlam SRP + interactive 2FA login and cache fresh SPD.
+    let dev_session = match dev_session_opt {
+        Some(sess) => sess,
+        None => {
+            let anisette_provider = RemoteV3AnisetteProvider::new(
+                &anisette_url,
+                Box::new(FsStorage::new(anisette_dir)),
+                anisette_serial,
+            )
+            .map_err(|e| format!("Failed to initialize RemoteV3 Anisette provider: {e}"))?;
+
+            let store_2fa = store.clone();
+            let job_id_2fa = job_id.to_string();
+            let tfa_callback = move |params: TwoFactorCallbackParams| {
+                let store_inner = store_2fa.clone();
+                let jid = job_id_2fa.clone();
+                async move {
+                    let (tx, rx) = oneshot::channel::<Option<TwoFactorCallbackResponse>>();
+                    store_inner.set_awaiting_2fa(&jid, TwoFactorChallengeDto::from(params), tx);
+                    match rx.await {
+                        Ok(Some(resp)) => Ok(resp),
+                        Ok(None) => Err(rootcause::report!("User cancelled Two-Factor Authentication").into()),
+                        Err(_) => Err(rootcause::report!("2FA verification channel closed").into()),
+                    }
+                }
+            };
+
+            let mut account = AppleAccount::builder(&apple_id)
+                .anisette_provider(anisette_provider)
+                .login(&req.apple_password, tfa_callback)
+                .await
+                .map_err(|e| format!("Apple ID authentication failed: {e}"))?;
+
+            if let Some(ref fresh_spd) = account.spd {
+                save_cached_spd(&spd_cache_path, fresh_spd);
+            }
+
+            store.update(
+                job_id,
+                Some("provision"),
+                Some(34),
+                Some("Authenticated with Apple GrandSlam — opening Developer Portal session".to_string()),
+            );
+
+            DeveloperSession::from_account(&mut account)
+                .await
+                .map_err(|e| format!("Failed to start Apple Developer session: {e}"))?
+        }
     };
-
-    let mut account = AppleAccount::builder(&apple_id)
-        .anisette_provider(anisette_provider)
-        .login(&req.apple_password, tfa_callback)
-        .await
-        .map_err(|e| format!("Apple ID authentication failed: {e}"))?;
-
-    store.update(
-        job_id,
-        Some("provision"),
-        Some(34),
-        Some("Authenticated with Apple GrandSlam — opening Developer Portal session".to_string()),
-    );
-
-    let dev_session = DeveloperSession::from_account(&mut account)
-        .await
-        .map_err(|e| format!("Failed to start Apple Developer session: {e}"))?;
 
     let mut sideloader = SideloaderBuilder::<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox>::new(
         dev_session,

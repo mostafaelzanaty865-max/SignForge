@@ -176,7 +176,36 @@ final class AppStore: ObservableObject {
 
     // Active Job & Diagnostics
     @Published var activeJob: ActiveJobState?
+    @Published var isJobSheetPresented: Bool = false
     @Published var rustVersion: RustVersionResponse?
+
+    var hasRunningJob: Bool {
+        guard let st = activeJob?.status else { return false }
+        return st == "running" || st == "awaiting_2fa"
+    }
+
+    func openJobSheet() {
+        guard activeJob != nil else { return }
+        isJobSheetPresented = true
+    }
+
+    func minimizeOrDismissJobSheet() {
+        isJobSheetPresented = false
+        if !hasRunningJob {
+            activeJob = nil
+        }
+    }
+
+    func cancelActiveJob() async {
+        if let job = activeJob, job.isRustJob, job.status == "awaiting_2fa" {
+            _ = await RustCoreBridge.shared.submitTwoFactor(jobId: job.id, action: "cancel", code: "", phoneId: nil)
+        }
+        jobPollTask?.cancel()
+        jobPollTask = nil
+        isJobSheetPresented = false
+        activeJob = nil
+        showBanner(l10n.t("تم إغلاق متابعة العملية", "Cancelled active job tracking"), isError: false)
+    }
 
     private let companionClient = CompanionClient()
     private var jobPollTask: Task<Void, Never>?
@@ -239,7 +268,7 @@ final class AppStore: ObservableObject {
                 isError: false
             )
         }
-        ContainerBridge.refreshHostSideStoreIconCacheIfNeeded(currentVersion: "1.3.1")
+        ContainerBridge.refreshHostSideStoreIconCacheIfNeeded(currentVersion: "1.3.2")
         refreshLocalNetworkSnapshot()
         importAutoPushedFilesFromDocuments()
         await refreshPairingValidation()
@@ -1209,6 +1238,14 @@ final class AppStore: ObservableObject {
     // MARK: - Hybrid Renew & Multi-App Zero-PC Sequential Queue (v1.2.0)
 
     func renewAllApps() async {
+        if hasRunningJob {
+            openJobSheet()
+            showBanner(
+                l10n.t("يوجد تجديد شغّال بالفعل — تم فتح نافذة المتابعة", "A renewal is already running — reopening progress"),
+                isError: false
+            )
+            return
+        }
         switch activeMode {
         case .pcCompanion:
             do {
@@ -1283,6 +1320,14 @@ final class AppStore: ObservableObject {
     }
 
     func renewSingleApp(_ app: UnifiedShieldApp) async {
+        if hasRunningJob {
+            openJobSheet()
+            showBanner(
+                l10n.t("يوجد تجديد شغّال بالفعل — تم فتح نافذة المتابعة", "A renewal is already running — reopening progress"),
+                isError: false
+            )
+            return
+        }
         if case .pcCompanion = activeMode, let pcId = app.pcAppId {
             do {
                 let job = try await companionClient.refreshOne(config: currentCompanionConfig(), appId: pcId)
@@ -1327,6 +1372,14 @@ final class AppStore: ObservableObject {
     }
 
     func installSelectedLocalIPA(overrideMode: HybridModePreference? = nil) async {
+        if hasRunningJob {
+            openJobSheet()
+            showBanner(
+                l10n.t("توجد عملية تثبيت شغّالة بالفعل — تم فتح نافذة المتابعة", "An install job is already running — reopening progress"),
+                isError: false
+            )
+            return
+        }
         guard let url = selectedIpaURL else {
             showBanner(l10n.t("اختر ملف IPA أولاً", "Select an .ipa file first"), isError: true)
             return
@@ -1382,6 +1435,7 @@ final class AppStore: ObservableObject {
             error: nil,
             twoFactor: nil
         )
+        isJobSheetPresented = true
 
         do {
             let job = try await companionClient.uploadAndSideloadIPA(config: cfg, fileURL: ipaURL, deviceUdid: udid)
@@ -1395,6 +1449,14 @@ final class AppStore: ObservableObject {
     }
 
     func startZeroPcSideload(ipaPath: String, title: String) async {
+        if hasRunningJob {
+            openJobSheet()
+            showBanner(
+                l10n.t("توجد عملية توقيع شغّالة بالفعل — تم فتح نافذة المتابعة", "A signing job is already running — reopening progress"),
+                isError: false
+            )
+            return
+        }
         guard !pairingPath.isEmpty else {
             showBanner(l10n.t("ملف الاقتران (.mobiledevicepairing) غير موجود — استورده من تبويب الربط", "Missing .mobiledevicepairing file — import it in the Pairing tab"), isError: true)
             selectedTab = 3
@@ -1435,6 +1497,7 @@ final class AppStore: ObservableObject {
             error: nil,
             twoFactor: nil
         )
+        isJobSheetPresented = true
 
         startPollingRustJob(jobId: jobId)
     }
@@ -1469,16 +1532,23 @@ final class AppStore: ObservableObject {
             error: nil,
             twoFactor: nil
         )
+        isJobSheetPresented = true
 
         while !Task.isCancelled {
+            guard activeJob?.id == jobId else { return false }
             let env = await RustCoreBridge.shared.getJob(jobId: jobId)
             if env.ok, let snap = env.job {
+                let prevStatus = activeJob?.status
                 activeJob?.status = snap.status
                 activeJob?.stage = snap.stage
                 activeJob?.progress = snap.progress
                 activeJob?.logs = snap.logs
                 activeJob?.error = snap.error
                 activeJob?.twoFactor = snap.twoFactor
+                if snap.status == "awaiting_2fa" && (!isJobSheetPresented || prevStatus != "awaiting_2fa") {
+                    isJobSheetPresented = true
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                }
                 if snap.status == "completed" { return true }
                 if snap.status == "failed" { return false }
             }
@@ -1509,11 +1579,13 @@ final class AppStore: ObservableObject {
             error: nil,
             twoFactor: nil
         )
+        isJobSheetPresented = true
 
         let cfg = currentCompanionConfig()
         jobPollTask = Task { [weak self] in
             guard let self = self else { return }
             while !Task.isCancelled {
+                guard self.activeJob?.id == jobId else { break }
                 do {
                     let dto = try await self.companionClient.fetchJob(config: cfg, jobId: jobId)
                     let lines = (dto.logs ?? []).map { $0.msg }
@@ -1542,14 +1614,21 @@ final class AppStore: ObservableObject {
         jobPollTask = Task { [weak self] in
             guard let self = self else { return }
             while !Task.isCancelled {
+                guard self.activeJob?.id == jobId else { break }
                 let env = await RustCoreBridge.shared.getJob(jobId: jobId)
                 if env.ok, let snap = env.job {
+                    let prevStatus = self.activeJob?.status
                     self.activeJob?.status = snap.status
                     self.activeJob?.stage = snap.stage
                     self.activeJob?.progress = snap.progress
                     self.activeJob?.logs = snap.logs
                     self.activeJob?.error = snap.error
                     self.activeJob?.twoFactor = snap.twoFactor
+
+                    if snap.status == "awaiting_2fa" && (!self.isJobSheetPresented || prevStatus != "awaiting_2fa") {
+                        self.isJobSheetPresented = true
+                        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                    }
 
                     if snap.status == "completed" || snap.status == "failed" {
                         if snap.status == "completed" {

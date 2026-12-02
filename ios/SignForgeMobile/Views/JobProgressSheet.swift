@@ -84,6 +84,7 @@ struct JobProgressSheet: View {
 
                                     TextField("000000", text: $otpCode)
                                         .keyboardType(.numberPad)
+                                        .textContentType(.oneTimeCode)
                                         .font(.system(size: 24, weight: .medium, design: .monospaced))
                                         .multilineTextAlignment(.center)
                                         .frame(height: 48)
@@ -204,15 +205,23 @@ struct JobProgressSheet: View {
             .navigationTitle(l10n.t("تقدّم التوقيع", "Signing progress"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if store.hasRunningJob {
+                        Button(l10n.t("إلغاء", "Cancel")) {
+                            Task { await store.cancelActiveJob() }
+                        }
+                        .foregroundColor(SFTheme.negative)
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     if let st = store.activeJob?.status, st == "completed" || st == "failed" {
                         Button(l10n.t("تم", "Done")) {
-                            store.activeJob = nil
+                            store.minimizeOrDismissJobSheet()
                         }
                         .foregroundColor(SFTheme.textPrimary)
                     } else {
-                        Button(l10n.t("إخفاء", "Hide")) {
-                            store.activeJob = nil
+                        Button(l10n.t("تصغير", "Minimize")) {
+                            store.minimizeOrDismissJobSheet()
                         }
                         .foregroundColor(SFTheme.textSecondary)
                     }

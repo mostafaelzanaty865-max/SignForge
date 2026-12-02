@@ -79,13 +79,83 @@ struct ContentView: View {
                 .padding(.top, 10)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
+            // Floating minimized job pill — lets user re-open active signing / 2FA sheet with 1 tap
+            if let job = store.activeJob, !store.isJobSheetPresented {
+                VStack {
+                    Spacer()
+                    Button {
+                        store.openJobSheet()
+                    } label: {
+                        HStack(spacing: 12) {
+                            if job.status == "awaiting_2fa" {
+                                SFStatusDot(color: SFTheme.warning, size: 10)
+                            } else if job.status == "completed" {
+                                SFStatusDot(color: SFTheme.positive, size: 10)
+                            } else if job.status == "failed" {
+                                SFStatusDot(color: SFTheme.negative, size: 10)
+                            } else {
+                                ProgressView()
+                                    .progressViewStyle(CircularProgressViewStyle(tint: SFTheme.cobalt))
+                                    .scaleEffect(0.85)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(
+                                    job.status == "awaiting_2fa"
+                                        ? l10n.t("مطلوب كود التحقق 2FA — اضغط للإدخال", "Apple 2FA code required — tap to enter")
+                                        : job.title
+                                )
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(job.status == "awaiting_2fa" ? SFTheme.warning : SFTheme.textPrimary)
+                                .lineLimit(1)
+
+                                Text(
+                                    job.status == "completed"
+                                        ? l10n.t("اكتمل التجديد — اضغط لعرض السجل", "Renewal finished — tap for log")
+                                        : job.status == "failed"
+                                            ? l10n.t("فشلت العملية — اضغط لعرض السبب", "Operation failed — tap for details")
+                                            : l10n.t("جاري العمل في الخلفية · \(job.progress)% — اضغط للفتح", "Running in background · \(job.progress)% — tap to open")
+                                )
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundColor(SFTheme.textSecondary)
+                                .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            Text("\(job.progress)%")
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .foregroundColor(job.status == "awaiting_2fa" ? SFTheme.warning : SFTheme.cobalt)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(SFTheme.surfaceRaised)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(
+                                    job.status == "awaiting_2fa" ? SFTheme.warning.opacity(0.65) : SFTheme.cobalt.opacity(0.5),
+                                    lineWidth: 1.2
+                                )
+                        )
+                        .shadow(color: Color.black.opacity(0.45), radius: 14, x: 0, y: 6)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, SFTheme.pageMargin)
+                    .padding(.bottom, 64)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .animation(.easeOut(duration: 0.2), value: store.bannerMessage)
+        .animation(.easeOut(duration: 0.2), value: store.isJobSheetPresented)
         .sheet(
             isPresented: Binding(
-                get: { store.activeJob != nil },
+                get: { store.isJobSheetPresented && store.activeJob != nil },
                 set: { isPresented in
-                    if !isPresented { store.activeJob = nil }
+                    if !isPresented {
+                        store.minimizeOrDismissJobSheet()
+                    }
                 }
             )
         ) {
