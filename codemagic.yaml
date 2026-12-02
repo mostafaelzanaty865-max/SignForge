@@ -1,0 +1,223 @@
+workflows:
+  signforge-ios:
+    name: SignForge iOS (Standalone & All-in-One)
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: latest
+      vars:
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    cache:
+      cache_paths:
+        - $HOME/.cargo/registry
+        - $HOME/.cargo/git
+        - $CM_BUILD_DIR/mobile-core/target
+    scripts:
+      - name: Setup Rust toolchain (aarch64-apple-ios)
+        script: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-apple-ios
+          rustc --version
+          cargo --version
+
+      - name: Run mobile-core Rust unit tests & cross-compile for aarch64-apple-ios
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd mobile-core
+          cargo test -- --nocapture
+          cargo build --release --target aarch64-apple-ios
+          ls -lh target/aarch64-apple-ios/release/libsignforge_core.a
+          lipo -info target/aarch64-apple-ios/release/libsignforge_core.a
+
+      - name: Install XcodeGen & ldid and build unsigned SignForgeMobile.app
+        script: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          command -v ldid >/dev/null 2>&1 || brew install ldid
+          xcodebuild -version
+          cd ios
+          xcodegen generate
+          xcodebuild \
+            -project SignForgeMobile.xcodeproj \
+            -scheme SignForgeMobile \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+
+      - name: Package SignForge-iOS.ipa (Standalone)
+        script: |
+          set -euo pipefail
+          APP_DIR="ios/build/Build/Products/Release-iphoneos/SignForgeMobile.app"
+          test -d "$APP_DIR"
+          test -f "$APP_DIR/SignForgeMobile"
+          test -f "$APP_DIR/Info.plist"
+          rm -rf release/ipa_stage
+          mkdir -p release/ipa_stage/Payload
+          cp -R "$APP_DIR" release/ipa_stage/Payload/SignForgeMobile.app
+          (cd release/ipa_stage && zip -qry ../SignForge-iOS.ipa Payload)
+          rm -rf release/ipa_stage
+          unzip -t release/SignForge-iOS.ipa > /dev/null
+          ls -lh release/SignForge-iOS.ipa
+
+      - name: Assemble SignForge-AllInOne.ipa (Unlimited Container + SignForge Mobile)
+        script: |
+          set -euo pipefail
+          APP_DIR="ios/build/Build/Products/Release-iphoneos/SignForgeMobile.app"
+          WORK="release/allinone_stage"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+
+          curl -fsSL --retry 5 --retry-delay 2 --connect-timeout 15 --max-time 90 -o "$WORK/LiveContainer+SideStore.ipa" \
+            "https://github.com/LiveContainer/LiveContainer/releases/download/3.8.0/LiveContainer+SideStore.ipa"
+          curl -fsSL --retry 5 --retry-delay 2 --connect-timeout 15 --max-time 60 -o "$WORK/dylibify_main.m" \
+            "https://raw.githubusercontent.com/LiveContainer/dylibify/master/main.m"
+          clang "$WORK/dylibify_main.m" -framework Foundation -fobjc-arc -o "$WORK/dylibify"
+          chmod +x "$WORK/dylibify"
+
+          unzip -q "$WORK/LiveContainer+SideStore.ipa" -d "$WORK/extracted"
+          LC_APP="$WORK/extracted/Payload/LiveContainer.app"
+          test -d "$LC_APP"
+
+          rm -rf "$LC_APP/Frameworks/SideStoreApp.framework"
+          rm -rf "$LC_APP/PlugIns/LiveWidgetExtension.appex"
+          rm -rf "$LC_APP/Intents.intentdefinition" "$LC_APP/Metadata.appintents"
+
+          SF_FW="$LC_APP/Frameworks/SideStoreApp.framework"
+          cp -R "$APP_DIR" "$SF_FW"
+
+          "$WORK/dylibify" "$SF_FW/SignForgeMobile" "$SF_FW/SignForgeMobile.dylib"
+          mv "$SF_FW/SignForgeMobile.dylib" "$SF_FW/SignForgeMobile"
+          ldid -S"" "$SF_FW/SignForgeMobile"
+
+          ICON_SRC="ios/SignForgeMobile/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+          rm -f "$LC_APP"/AppIcon*.png "$LC_APP"/SFAppIcon*.png "$LC_APP"/DefaultIcon.png
+          sips -z 120 120 "$ICON_SRC" --out "$LC_APP/SFAppIcon60x60@2x.png" >/dev/null
+          sips -z 180 180 "$ICON_SRC" --out "$LC_APP/SFAppIcon60x60@3x.png" >/dev/null
+          sips -z 152 152 "$ICON_SRC" --out "$LC_APP/SFAppIcon76x76@2x~ipad.png" >/dev/null
+          sips -z 167 167 "$ICON_SRC" --out "$LC_APP/SFAppIcon83.5x83.5@2x~ipad.png" >/dev/null
+          sips -z 180 180 "$ICON_SRC" --out "$LC_APP/DefaultIcon.png" >/dev/null
+          sips -z 180 180 "$ICON_SRC" --out "$SF_FW/AppIcon60x60@3x.png" >/dev/null
+          sips -z 120 120 "$ICON_SRC" --out "$SF_FW/AppIcon60x60@2x.png" >/dev/null
+
+          python3 - "$LC_APP" "$SF_FW" << 'PYEOF'
+          import plistlib, sys
+          from pathlib import Path
+
+          lc_app = Path(sys.argv[1])
+          sf_fw = Path(sys.argv[2])
+
+          fw_info_p = sf_fw / "Info.plist"
+          fw_pl = plistlib.loads(fw_info_p.read_bytes())
+          fw_pl["CFBundleIdentifier"] = "com.SideStore.SideStore"
+          fw_pl["CFBundleDisplayName"] = "SignForge Mobile"
+          fw_pl["SFSignForgeEmbedded"] = True
+          fw_info_p.write_bytes(plistlib.dumps(fw_pl, fmt=plistlib.FMT_BINARY))
+
+          lc_app_info = {
+              "LCContainers": [
+                  {
+                      "folderName": "752B6522-37A4-404B-B0C6-8A37556C9F72",
+                      "isolateAppGroup": False,
+                      "name": "SignForge",
+                  }
+              ],
+              "LCDataUUID": "752B6522-37A4-404B-B0C6-8A37556C9F72",
+              "LCPatchRevision": 99999,
+              "MultitaskSpecified": 1,
+              "dontInjectTweakLoader": True,
+              "dontLoadTweakLoader": True,
+              "is32bit": False,
+              "dontSign": True,
+          }
+          (sf_fw / "LCAppInfo.plist").write_bytes(plistlib.dumps(lc_app_info, fmt=plistlib.FMT_XML))
+
+          lc_info_p = lc_app / "Info.plist"
+          lc_pl = plistlib.loads(lc_info_p.read_bytes())
+          lc_pl["CFBundleDisplayName"] = "SignForge"
+          lc_pl["CFBundleName"] = "SignForge"
+          lc_pl["CFBundleShortVersionString"] = "1.3.1"
+          lc_pl["CFBundleVersion"] = "7"
+          lc_pl.pop("CFBundleIconName", None)
+          lc_pl["CFBundleIcons"] = {
+              "CFBundlePrimaryIcon": {
+                  "CFBundleIconFiles": ["SFAppIcon60x60"],
+                  "UIPrerenderedIcon": True,
+              }
+          }
+          lc_pl["CFBundleIcons~ipad"] = {
+              "CFBundlePrimaryIcon": {
+                  "CFBundleIconFiles": ["SFAppIcon60x60", "SFAppIcon76x76", "SFAppIcon83.5x83.5"],
+                  "UIPrerenderedIcon": True,
+              }
+          }
+          lc_pl["NSCameraUsageDescription"] = (
+              "SignForge uses the camera to scan your SignForge PC Companion pairing QR code."
+          )
+          lc_pl["NSLocalNetworkUsageDescription"] = (
+              "SignForge uses the local network to reach SignForge PC over Wi-Fi and LocalDevVPN for on-device Zero-PC app renewal."
+          )
+          lc_pl["NSAppTransportSecurity"] = {
+              "NSAllowsArbitraryLoads": True,
+              "NSAllowsLocalNetworking": True,
+          }
+          lc_pl["UIFileSharingEnabled"] = True
+          lc_pl["LSSupportsOpeningDocumentsInPlace"] = True
+          bg_modes = list(lc_pl.get("UIBackgroundModes") or [])
+          if "fetch" not in bg_modes:
+              bg_modes.append("fetch")
+          lc_pl["UIBackgroundModes"] = bg_modes
+          bg_ids = list(lc_pl.get("BGTaskSchedulerPermittedIdentifiers") or [])
+          if "com.signforge.mobile.autorefresh" not in bg_ids:
+              bg_ids.append("com.signforge.mobile.autorefresh")
+          lc_pl["BGTaskSchedulerPermittedIdentifiers"] = bg_ids
+          queries = list(lc_pl.get("LSApplicationQueriesSchemes") or [])
+          for q in ("livecontainer", "signforge", "sidestore", "shortcuts"):
+              if q not in queries:
+                  queries.append(q)
+          lc_pl["LSApplicationQueriesSchemes"] = queries
+          url_types = list(lc_pl.get("CFBundleURLTypes") or [])
+          has_sf = any("signforge" in (u.get("CFBundleURLSchemes") or []) for u in url_types if isinstance(u, dict))
+          if not has_sf:
+              url_types.append({
+                  "CFBundleTypeRole": "Editor",
+                  "CFBundleURLName": "com.signforge.allinone",
+                  "CFBundleURLSchemes": ["signforge"],
+              })
+          lc_pl["CFBundleURLTypes"] = url_types
+          lc_info_p.write_bytes(plistlib.dumps(lc_pl, fmt=plistlib.FMT_BINARY))
+
+          settings_p = lc_app / "Settings.bundle" / "Root.plist"
+          if settings_p.is_file():
+              sp = plistlib.loads(settings_p.read_bytes())
+              for item in (sp.get("PreferenceSpecifiers") or []):
+                  if isinstance(item, dict) and item.get("Key") == "LCOpenSideStore":
+                      item["Title"] = "Open SignForge Mobile"
+              settings_p.write_bytes(plistlib.dumps(sp, fmt=plistlib.FMT_XML))
+
+          print("Patched SignForge-AllInOne v1.3.1 plists and SignForge AppIcon cleanly!")
+          PYEOF
+
+          rm -rf "$LC_APP/_CodeSignature" "$SF_FW/_CodeSignature"
+          (cd "$WORK/extracted" && zip -qry ../../SignForge-AllInOne.ipa Payload)
+          rm -rf "$WORK"
+
+          unzip -t release/SignForge-AllInOne.ipa > /dev/null
+          unzip -l release/SignForge-AllInOne.ipa | grep -E "SideStoreApp\.framework/SignForgeMobile|SideStoreApp\.framework/LCAppInfo\.plist"
+          ls -lh release/SignForge-AllInOne.ipa
+
+    artifacts:
+      - release/SignForge-AllInOne.ipa
+      - release/SignForge-iOS.ipa
