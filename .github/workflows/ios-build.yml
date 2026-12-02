@@ -105,9 +105,9 @@ jobs:
           mkdir -p "$WORK"
 
           echo "=== Fetching official LiveContainer+SideStore container runtime & building native dylibify ==="
-          curl -fsSL -o "$WORK/LiveContainer+SideStore.ipa" \
+          curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors -o "$WORK/LiveContainer+SideStore.ipa" \
             "https://github.com/LiveContainer/LiveContainer/releases/latest/download/LiveContainer+SideStore.ipa"
-          curl -fsSL -o "$WORK/dylibify_main.m" \
+          curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors -o "$WORK/dylibify_main.m" \
             "https://raw.githubusercontent.com/LiveContainer/dylibify/master/main.m"
           clang "$WORK/dylibify_main.m" -framework Foundation -fobjc-arc -o "$WORK/dylibify"
           chmod +x "$WORK/dylibify"
