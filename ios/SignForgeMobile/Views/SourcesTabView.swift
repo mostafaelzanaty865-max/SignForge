@@ -139,16 +139,31 @@ struct SourcesTabView: View {
 
                                             Spacer()
 
-                                            Button {
-                                                Task { await store.installRepoApp(app) }
-                                            } label: {
-                                                Text(l10n.installViaHybrid)
-                                                    .font(.caption.weight(.bold))
-                                                    .padding(.horizontal, 14)
-                                                    .padding(.vertical, 7)
-                                                    .background(SFTheme.cyan)
-                                                    .foregroundColor(.black)
-                                                    .clipShape(Capsule())
+                                            VStack(alignment: .trailing, spacing: 6) {
+                                                if ContainerBridge.isRunningInsideContainer, let dlUrl = app.effectiveDownloadURL {
+                                                    Button {
+                                                        _ = ContainerBridge.installUrlIntoContainer(dlUrl)
+                                                    } label: {
+                                                        Text(l10n.t("داخل الحاوية", "Container"))
+                                                            .font(.caption2.weight(.bold))
+                                                            .padding(.horizontal, 12)
+                                                            .padding(.vertical, 6)
+                                                            .background(SFTheme.violet)
+                                                            .foregroundColor(.white)
+                                                            .clipShape(Capsule())
+                                                    }
+                                                }
+                                                Button {
+                                                    Task { await store.installRepoApp(app) }
+                                                } label: {
+                                                    Text(l10n.installViaHybrid)
+                                                        .font(.caption.weight(.bold))
+                                                        .padding(.horizontal, 14)
+                                                        .padding(.vertical, 7)
+                                                        .background(SFTheme.cyan)
+                                                        .foregroundColor(.black)
+                                                        .clipShape(Capsule())
+                                                }
                                             }
                                         }
                                         .padding(.vertical, 4)

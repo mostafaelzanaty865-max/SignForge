@@ -556,11 +556,13 @@ def detect_special_app_in_ipa(ipa_path: str | Path) -> str | None:
                 return "signforge_mobile"
             if bid.startswith("com.SideStore.SideStore"):
                 return "sidestore"
-            # Check for embedded SideStoreApp.framework (combined LiveContainer+SideStore)
+            # Check for embedded SignForge Mobile (SignForge All-in-One Container) or SideStoreApp.framework
             for member in names:
                 if member.startswith(app_prefix + "Frameworks/") and member.endswith(".framework/Info.plist"):
                     try:
                         fw_pl = plistlib.loads(zf.read(member))
+                        if fw_pl.get("SFSignForgeEmbedded") is True:
+                            return "signforge_allinone"
                         if str(fw_pl.get("CFBundleIdentifier") or "").startswith("com.SideStore.SideStore"):
                             return "sidestore_lc"
                     except Exception:

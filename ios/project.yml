@@ -64,6 +64,8 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: UserNotifications.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: Network.framework
+      - sdk: BackgroundTasks.framework
 
 schemes:
   SignForgeMobile:

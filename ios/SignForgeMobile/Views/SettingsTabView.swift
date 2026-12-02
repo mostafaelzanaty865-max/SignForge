@@ -88,10 +88,55 @@ struct SettingsTabView: View {
                                 .foregroundColor(SFTheme.textPrimary)
 
                             diagRow("App Version", "SignForge Mobile v1.1.0")
+                            diagRow(
+                                "Container Mode",
+                                ContainerBridge.isRunningInsideContainer ? "All-in-One Container Active" : "Standalone App"
+                            )
+                            if ContainerBridge.isRunningInsideContainer {
+                                diagRow(
+                                    "JIT-less ZSign Cert",
+                                    ContainerBridge.hasJitlessCertificate ? "Armed (100% Native Speed)" : "Pending SignForge PC Install"
+                                )
+                            }
                             diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "1.1.0")")
                             diagRow("TLS / Signer", store.rustVersion?.engine ?? "isideload+idevice-rustls-ring")
                             diagRow("Cached IPAs", "\(store.vaultItems.count)")
                             diagRow("Author", "Mostafa Elzanaty (GPL-3.0)")
+                        }
+                        .sfCard()
+
+                        // Zero-PC Daily Automation Guide (iOS Shortcuts)
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "clock.arrow.2.circlepath")
+                                    .foregroundColor(SFTheme.emerald)
+                                Text(l10n.t("التجديد التلقائي اليومي بدون كمبيوتر", "Hands-Free Daily Zero-PC Renewal"))
+                                    .font(.headline)
+                                    .foregroundColor(SFTheme.textPrimary)
+                            }
+                            Text(
+                                l10n.t(
+                                    "لتجديد التطبيقات تلقائياً كل يوم بدون تدخل: افتح تطبيق الاختصارات (Shortcuts) -> التحكم التلقائي (Automation) -> وقت محدد يومياً أو عند الشحن -> شغّل اختصار «Renew All SignForge Apps» (أو افتح الرابط signforge://auto-renew).",
+                                    "For 100% hands-free daily renewal: Open Apple Shortcuts -> Automation -> Time of Day or Charger -> Run 'Renew All SignForge Apps' (or open signforge://auto-renew)."
+                                )
+                            )
+                            .font(.caption)
+                            .foregroundColor(SFTheme.textSecondary)
+
+                            Button {
+                                store.addHomeScreenQuickRenewIcon()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "plus.app.fill")
+                                    Text(l10n.t("إضافة أيقونة التجديد السريع للشاشة الرئيسية", "Add 1-Tap Renew Icon to Home Screen"))
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(SFTheme.surfaceRaised)
+                                .foregroundColor(SFTheme.cyan)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
                         }
                         .sfCard()
                     }

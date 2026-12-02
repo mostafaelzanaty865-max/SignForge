@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import shutil
@@ -234,12 +235,12 @@ class SideloadPipeline:
             await self._log(job_id, f"Provisioning App ID {effective_bundle_id}", stage="provision", progress=38)
             app_id_id = await apple.ensure_app_id(team_id, effective_bundle_id, target_display_name)
 
-            # Configure Apple Portal App Group for SideStore / LiveContainer+SideStore BEFORE profile download
+            # Configure Apple Portal App Group for SideStore / LiveContainer+SideStore / SignForge All-in-One BEFORE profile download
             group_identifier: str | None = None
-            if special_app in ("sidestore_lc", "sidestore"):
+            if special_app in ("sidestore_lc", "sidestore", "signforge_allinone"):
                 group_identifier = (
                     f"group.com.SideStore.SideStore.{team_id}"
-                    if special_app == "sidestore_lc"
+                    if special_app in ("sidestore_lc", "signforge_allinone")
                     else f"group.{effective_bundle_id}"
                 )
                 await self._log(
@@ -336,7 +337,7 @@ class SideloadPipeline:
             special_cfg: dict[str, Any] | None = None
             if special_app:
                 machine_id: str | None = None
-                if special_app in ("sidestore_lc", "sidestore"):
+                if special_app in ("sidestore_lc", "sidestore", "signforge_allinone"):
                     try:
                         machine_id = await apple.get_cert_machine_id(team_id, p12_meta["serial_number"])
                     except Exception:
@@ -500,7 +501,7 @@ class SideloadPipeline:
                         progress=42,
                     )
 
-                if special_app in ("sidestore_lc", "sidestore"):
+                if special_app in ("sidestore_lc", "sidestore", "signforge_allinone"):
                     settings_c = db.get_settings()
                     app_groups = prof_ents.get("com.apple.security.application-groups")
                     first_group = app_groups[0] if isinstance(app_groups, list) and app_groups else None
@@ -608,8 +609,8 @@ class SideloadPipeline:
                     package_type=install_pkg_type,
                 )
 
-                # For SignForge Mobile, auto-push BOTH the Zero-PC pairing file AND PC Companion config in ONE session!
-                if special_app == "signforge_mobile":
+                # For SignForge Mobile & SignForge All-in-One, auto-push pairing file + PC Companion config (+ JIT-less cert for Container!)
+                if special_app in ("signforge_mobile", "signforge_allinone"):
                     try:
                         from .companion import build_companion_config_payload
 
@@ -617,24 +618,40 @@ class SideloadPipeline:
                         pair_bytes = await asyncio.to_thread(Path(exported_pair["file_path"]).read_bytes)
                         comp_cfg = build_companion_config_payload(udid=udid, ensure_token=True)
                         cfg_bytes = json.dumps(comp_cfg, indent=2).encode("utf-8")
-                        await push_bytes_map_to_app_documents(
-                            udid,
-                            target_bundle_id,
-                            {
+
+                        if special_app == "signforge_allinone":
+                            p12_bytes = await asyncio.to_thread(p12_path.read_bytes)
+                            jitless_payload = json.dumps(
+                                {
+                                    "p12_b64": base64.b64encode(p12_bytes).decode("ascii"),
+                                    "password": p12_password,
+                                }
+                            ).encode("utf-8")
+                            push_map = {
+                                "SideStore/Documents/ALTPairingFile.mobiledevicepairing": pair_bytes,
+                                "pairingFile.mobiledevicepairing": pair_bytes,
+                                "SideStore/Documents/companion_config.json": cfg_bytes,
+                                "SideStore/Documents/jitless_cert.json": jitless_payload,
+                            }
+                            log_ok = (
+                                f"Pre-configured SignForge All-in-One ({target_bundle_id}) with Zero-PC pairing file, "
+                                "PC Companion token, and automatic JIT-less ZSign certificate"
+                            )
+                        else:
+                            push_map = {
                                 "ALTPairingFile.mobiledevicepairing": pair_bytes,
                                 "companion_config.json": cfg_bytes,
-                            },
-                        )
-                        await self._log(
-                            job_id,
-                            f"Pre-configured SignForge Mobile ({target_bundle_id}) with Zero-PC pairing file + PC Companion token",
-                            stage="install",
-                            progress=99,
-                        )
+                            }
+                            log_ok = (
+                                f"Pre-configured SignForge Mobile ({target_bundle_id}) with Zero-PC pairing file + PC Companion token"
+                            )
+
+                        await push_bytes_map_to_app_documents(udid, target_bundle_id, push_map)
+                        await self._log(job_id, log_ok, stage="install", progress=99)
                     except Exception as sf_exc:
                         await self._log(
                             job_id,
-                            f"Note: SignForge Mobile installed (auto-config push skipped: {sf_exc})",
+                            f"Note: {special_app} installed (auto-config push skipped: {sf_exc})",
                             stage="install",
                             progress=99,
                         )

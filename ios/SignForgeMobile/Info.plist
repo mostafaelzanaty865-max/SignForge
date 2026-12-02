@@ -51,6 +51,20 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.signforge.mobile.autorefresh</string>
+	</array>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>livecontainer</string>
+		<string>signforge</string>
+		<string>shortcuts</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>SignForge Mobile uses the camera to scan your SignForge PC Companion pairing QR code.</string>
 	<key>NSLocalNetworkUsageDescription</key>

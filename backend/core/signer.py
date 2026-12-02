@@ -242,7 +242,7 @@ def _apply_special_app_patches(
 ) -> None:
     """Configure SideStore / LiveContainer+SideStore ALTAppGroups, ALTDeviceID, ALTAnisetteURL, and ALTCertificate.p12."""
     special = cfg.get("special_app")
-    if special not in ("sidestore_lc", "sidestore"):
+    if special not in ("sidestore_lc", "sidestore", "signforge_allinone"):
         return
 
     group_id = cfg.get("group_identifier")
@@ -261,9 +261,9 @@ def _apply_special_app_patches(
             main_info_path.write_bytes(dump_plist_preserving_format(raw_main, main_pl))
             log_cb(f"Special app ({special}): set main ALTAppGroups -> {group_id}")
 
-    # Find SideStore target bundle (SideStoreApp.framework for LiveContainer+SideStore, or main app for SideStore)
+    # Find target bundle (SideStoreApp.framework for LiveContainer+SideStore / SignForge All-in-One, or main app for SideStore)
     target_dir: Path | None = app_dir if special == "sidestore" else None
-    if special == "sidestore_lc":
+    if special in ("sidestore_lc", "signforge_allinone"):
         fw_root = app_dir / "Frameworks"
         if fw_root.is_dir():
             for fw in fw_root.glob("*.framework"):
@@ -271,7 +271,10 @@ def _apply_special_app_patches(
                 if ip.is_file():
                     try:
                         fw_pl = plistlib.loads(ip.read_bytes())
-                        if isinstance(fw_pl, dict) and str(fw_pl.get("CFBundleIdentifier") or "").startswith("com.SideStore.SideStore"):
+                        if isinstance(fw_pl, dict) and (
+                            fw_pl.get("SFSignForgeEmbedded") is True
+                            or str(fw_pl.get("CFBundleIdentifier") or "").startswith("com.SideStore.SideStore")
+                        ):
                             target_dir = fw
                             break
                     except Exception:
@@ -414,7 +417,7 @@ def sign_ipa_sync(
             pass
         entitlements_path = work_dir / "entitlements.plist"
         use_lc_keychain = bool(
-            special_app_config and special_app_config.get("special_app") in ("sidestore_lc", "livecontainer")
+            special_app_config and special_app_config.get("special_app") in ("sidestore_lc", "livecontainer", "signforge_allinone")
         )
         try:
             extract_entitlements_xml(

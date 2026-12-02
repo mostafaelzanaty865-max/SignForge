@@ -3,9 +3,12 @@
 
 import Foundation
 import SwiftUI
+import UIKit
 
 @MainActor
 final class AppStore: ObservableObject {
+    static let shared = AppStore()
+
     // Navigation & UI
     @Published var selectedTab: Int = 0
     @Published var language: AppLanguage {
@@ -116,7 +119,14 @@ final class AppStore: ObservableObject {
         _ = RustCoreBridge.shared.initialize(dataDir: supportDirectory.path)
         self.rustVersion = RustCoreBridge.shared.versionInfo()
         NotificationManager.requestPermission()
+        BackgroundRenewalScheduler.scheduleNext()
 
+        if ContainerBridge.syncJitlessCertificateFromDocuments() {
+            showBanner(
+                l10n.t("تم تفعيل شهادة JIT-less للحاوية تلقائياً — جاهز لتشغيل التطبيقات بأداء 100%", "JIT-less Container certificate armed automatically — ready for 100% native apps"),
+                isError: false
+            )
+        }
         importAutoPushedFilesFromDocuments()
         await refreshPairingValidation()
         await refreshHybridState()
@@ -192,39 +202,50 @@ final class AppStore: ObservableObject {
     /// Reads `companion_config.json` and `ALTPairingFile.mobiledevicepairing` auto-pushed by SignForge PC on install!
     private func importAutoPushedFilesFromDocuments() {
         let fm = FileManager.default
-        let cfgURL = documentsDirectory.appendingPathComponent("companion_config.json")
-        if fm.fileExists(atPath: cfgURL.path),
-           let data = try? Data(contentsOf: cfgURL),
-           let cfg = try? JSONDecoder().decode(CompanionConfig.self, from: data) {
-            if pcHost.isEmpty || pcToken.isEmpty {
-                pcHost = cfg.host
-                pcTailscaleHost = cfg.tailscaleHost ?? ""
-                pcPort = String(cfg.port)
-                if !cfg.token.isEmpty {
-                    pcToken = cfg.token
+        let searchDirs = ContainerBridge.candidateDocumentDirectories()
+
+        for dir in searchDirs {
+            let cfgURL = dir.appendingPathComponent("companion_config.json")
+            if fm.fileExists(atPath: cfgURL.path),
+               let data = try? Data(contentsOf: cfgURL),
+               let cfg = try? JSONDecoder().decode(CompanionConfig.self, from: data) {
+                if pcHost.isEmpty || pcToken.isEmpty {
+                    pcHost = cfg.host
+                    pcTailscaleHost = cfg.tailscaleHost ?? ""
+                    pcPort = String(cfg.port)
+                    if !cfg.token.isEmpty {
+                        pcToken = cfg.token
+                    }
+                    if !cfg.pcName.isEmpty {
+                        pcName = cfg.pcName
+                    }
+                    if let udid = cfg.deviceUdid, !udid.isEmpty {
+                        targetDeviceUdid = udid
+                    }
+                    if let ani = cfg.anisetteUrl, !ani.isEmpty {
+                        anisetteUrl = ani
+                    }
+                    savePcCompanionSettings()
+                    saveZeroPcSettings()
                 }
-                if !cfg.pcName.isEmpty {
-                    pcName = cfg.pcName
+                // Remove plaintext config from Documents once token is safely stored in iOS Keychain
+                if !pcToken.isEmpty {
+                    try? fm.removeItem(at: cfgURL)
                 }
-                if let udid = cfg.deviceUdid, !udid.isEmpty {
-                    targetDeviceUdid = udid
-                }
-                if let ani = cfg.anisetteUrl, !ani.isEmpty {
-                    anisetteUrl = ani
-                }
-                savePcCompanionSettings()
-                saveZeroPcSettings()
-            }
-            // Remove plaintext config from Documents once token is safely stored in iOS Keychain
-            if !pcToken.isEmpty {
-                try? fm.removeItem(at: cfgURL)
+                break
             }
         }
 
-        let autoPairURL = documentsDirectory.appendingPathComponent("ALTPairingFile.mobiledevicepairing")
-        if fm.fileExists(atPath: autoPairURL.path) {
-            pairingPath = autoPairURL.path
-            UserDefaults.standard.set(pairingPath, forKey: "sf_pairing_path")
+        let pairingNames = ["ALTPairingFile.mobiledevicepairing", "pairingFile.mobiledevicepairing"]
+        for dir in searchDirs {
+            for name in pairingNames {
+                let candidate = dir.appendingPathComponent(name)
+                if fm.fileExists(atPath: candidate.path) {
+                    pairingPath = candidate.path
+                    UserDefaults.standard.set(pairingPath, forKey: "sf_pairing_path")
+                    return
+                }
+            }
         }
     }
 
@@ -233,10 +254,94 @@ final class AppStore: ObservableObject {
         bannerIsError = isError
     }
 
+    // MARK: - Self-Renewal & Home Screen WebClip Shortcut
+
+    func selfRenewSignForge() async {
+        let isAllInOne = ContainerBridge.isRunningInsideContainer
+        let ipaName = isAllInOne ? "SignForge-AllInOne.ipa" : "SignForge-iOS.ipa"
+        let releaseUrlStr = "https://github.com/mostafaelzanaty865-max/SignForge/releases/latest/download/\(ipaName)"
+
+        // If already cached locally in Vault, renew immediately over Zero-PC!
+        if let existing = vaultItems.first(where: { $0.fileName.caseInsensitiveCompare(ipaName) == .orderedSame }) {
+            await startZeroPcSideload(ipaPath: existing.filePath, title: ipaName)
+            return
+        }
+
+        guard let dlUrl = URL(string: releaseUrlStr) else { return }
+        activeJob = ActiveJobState(
+            id: "self-renew-dl",
+            title: ipaName,
+            engineLabel: "Zero-PC Self-Renewal (10.7.0.1)",
+            isRustJob: false,
+            status: "running",
+            stage: "download",
+            progress: 12,
+            logs: [l10n.t("جاري تحميل أحدث نسخة \(ipaName) للتجديد الذاتي...", "Fetching latest \(ipaName) for Zero-PC self-renewal...")],
+            error: nil,
+            twoFactor: nil
+        )
+        do {
+            let (tmpUrl, response) = try await URLSession.shared.download(from: dlUrl)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            guard let cached = cacheIpaToVault(from: tmpUrl, customName: ipaName) else {
+                throw URLError(.cannotCreateFile)
+            }
+            await startZeroPcSideload(ipaPath: cached.path, title: ipaName)
+        } catch {
+            activeJob?.status = "failed"
+            activeJob?.stage = "error"
+            activeJob?.error = l10n.t(
+                "تعذّر تحميل \(ipaName) — يمكنك أيضاً اختيار ملف الـ IPA من خزنة الملفات لتجديده ذاتياً: \(error.localizedDescription)",
+                "Could not fetch \(ipaName) — you can also pick the IPA in Install tab to cache it: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    func addHomeScreenQuickRenewIcon() {
+        let label = l10n.t("تجديد SignForge", "Renew SignForge")
+        let iconPNG = UIImage(named: "AppIcon")?.pngData()
+        let scheme = ContainerBridge.isRunningInsideContainer ? "sidestore" : "signforge"
+        WebClipProfileServer.shared.presentWebClipInSafari(
+            label: label,
+            launchURL: "\(scheme)://auto-renew",
+            iconPNG: iconPNG,
+            identifierSuffix: "quick-renew"
+        ) { [weak self] result in
+            Task { @MainActor in
+                guard let self = self else { return }
+                switch result {
+                case .success:
+                    self.showBanner(
+                        self.l10n.t(
+                            "تم فتح ملف الأيقونة في Safari — اضغط سماح ثم ثبّت الملف من الإعدادات لإضافة الأيقونة للشاشة الرئيسية.",
+                            "Opened Home Screen icon profile in Safari — tap Allow, then install it in iOS Settings."
+                        ),
+                        isError: false
+                    )
+                case .failure(let err):
+                    self.showBanner(err.localizedDescription, isError: true)
+                }
+            }
+        }
+    }
+
     // MARK: - Deep Links & Incoming Files
 
     func handleIncomingURL(_ url: URL) {
-        if url.scheme?.lowercased() == "signforge" {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "signforge" || scheme == "sidestore" {
+            let host = (url.host ?? "").lowercased()
+            if host == "auto-renew" || host == "renew" {
+                selectedTab = 0
+                showBanner(l10n.t("جاري تشغيل التجديد التلقائي...", "Running automatic renewal..."), isError: false)
+                Task {
+                    await refreshHybridState()
+                    await renewAllApps()
+                }
+                return
+            }
             handlePairingURI(url.absoluteString)
             return
         }
@@ -263,7 +368,8 @@ final class AppStore: ObservableObject {
 
     func handlePairingURI(_ raw: String) {
         guard let comps = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-              comps.scheme?.lowercased() == "signforge",
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "signforge" || scheme == "sidestore"),
               let items = comps.queryItems else {
             showBanner(l10n.t("كود QR غير صالح — تأكد من مسح كود SignForge PC", "Invalid pairing QR — scan the SignForge PC Companion QR"), isError: true)
             return

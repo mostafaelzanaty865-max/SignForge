@@ -22,11 +22,21 @@ _MAX_ECOSYSTEM_IPA_BYTES = 512 * 1024 * 1024  # 512 MB safety cap
 
 RECOMMENDED_ECOSYSTEM = [
     {
-        "id": "signforge_mobile",
-        "name": "SignForge Mobile (Hybrid Companion)",
+        "id": "signforge_allinone",
+        "name": "SignForge All-in-One (Unlimited Container + Hybrid Signer)",
         "repo": "mostafaelzanaty865-max/SignForge",
-        "summary_en": "Official SignForge iPhone companion: 1-tap Wi-Fi renewal via SignForge PC (zero VPN) + built-in pure-Rust Zero-PC on-device signer over LocalDevVPN when away from PC, Repo Store & expiry notifications.",
-        "summary_ar": "رفيق SignForge الرسمي للآيفون: تجديد بضغطة زر عبر الكمبيوتر بدون VPN + محرك Rust مدمج للتوقيع والتجديد الذاتي على الآيفون بدون كمبيوتر عبر LocalDevVPN، ومتجر سورس وتنبيهات انتهاء.",
+        "summary_en": "Everything in ONE single IPA (1 slot): Unlimited native-speed iOS apps + 1-tap Home Screen icons (LiveContainer JIT-less engine) + built-in SignForge Mobile (PC Wi-Fi + Rust Zero-PC + Shortcuts Auto-Renew).",
+        "summary_ar": "كل شيء في IPA واحد (خانة واحدة): تشغيل عدد غير محدود من التطبيقات بأداء الجهاز 100% + أيقونات مباشرة على الشاشة الرئيسية + SignForge Mobile مدمج للتجديد التلقائي بدون كمبيوتر وعبر Wi-Fi.",
+        "release_url": "https://github.com/mostafaelzanaty865-max/SignForge/releases/latest",
+        "default_ipa_name": "SignForge-AllInOne.ipa",
+        "default_ipa_url": "https://github.com/mostafaelzanaty865-max/SignForge/releases/latest/download/SignForge-AllInOne.ipa",
+    },
+    {
+        "id": "signforge_mobile",
+        "name": "SignForge Mobile (Standalone Hybrid Companion)",
+        "repo": "mostafaelzanaty865-max/SignForge",
+        "summary_en": "Lightweight standalone SignForge iPhone app: 1-tap Wi-Fi renewal via SignForge PC (zero VPN) + embedded pure-Rust Zero-PC signer over LocalDevVPN, Repo Store, Shortcuts auto-renew & alerts.",
+        "summary_ar": "نسخة SignForge Mobile المستقلة للآيفون: تجديد بضغطة زر عبر الكمبيوتر بدون VPN + محرك Rust مدمج للتجديد الذاتي بدون كمبيوتر، ومتجر السورسات والتنبيهات.",
         "release_url": "https://github.com/mostafaelzanaty865-max/SignForge/releases/latest",
         "default_ipa_name": "SignForge-iOS.ipa",
         "default_ipa_url": "https://github.com/mostafaelzanaty865-max/SignForge/releases/latest/download/SignForge-iOS.ipa",
@@ -88,10 +98,13 @@ async def get_zeropc_status() -> dict[str, Any]:
                         a for a in (data.get("assets") or []) if str(a.get("name", "")).lower().endswith(".ipa")
                     ]
                     ipa_asset = None
-                    if item["id"] == "livecontainer":
+                    desired_name = str(item.get("default_ipa_name") or "").lower()
+                    if desired_name:
+                        ipa_asset = next((a for a in assets if str(a.get("name", "")).lower() == desired_name), None)
+                    if not ipa_asset and item["id"] == "livecontainer":
                         # Prefer combined LiveContainer+SideStore IPA when published (1 slot for both!)
                         ipa_asset = next((a for a in assets if "sidestore" in str(a.get("name", "")).lower()), None)
-                    if not ipa_asset and assets:
+                    if not ipa_asset and assets and item["id"] not in ("signforge_allinone", "signforge_mobile"):
                         ipa_asset = assets[0]
                     if ipa_asset:
                         entry["ipa_name"] = ipa_asset.get("name")

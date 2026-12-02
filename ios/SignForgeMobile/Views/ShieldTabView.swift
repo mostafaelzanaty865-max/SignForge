@@ -52,6 +52,51 @@ struct ShieldTabView: View {
                             .opacity(store.activeMode == .offline ? 0.45 : 1.0)
                         }
 
+                        // Quick Self-Renew + Home Screen Icon Action Row
+                        HStack(spacing: 10) {
+                            Button {
+                                Task { await store.selfRenewSignForge() }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles")
+                                        .font(.caption.weight(.bold))
+                                    Text(l10n.t("تجديد SignForge ذاتياً", "Self-Renew SignForge"))
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(SFTheme.surface)
+                                .foregroundColor(SFTheme.violet)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(SFTheme.violet.opacity(0.35), lineWidth: 1)
+                                )
+                            }
+
+                            Button {
+                                store.addHomeScreenQuickRenewIcon()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "plus.app.fill")
+                                        .font(.caption.weight(.bold))
+                                    Text(l10n.t("أيقونة للشاشة الرئيسية", "Home Screen Icon"))
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(SFTheme.surface)
+                                .foregroundColor(SFTheme.cyan)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(SFTheme.cyan.opacity(0.35), lineWidth: 1)
+                                )
+                            }
+                        }
+
                         if store.apps.isEmpty {
                             emptyShieldCard(l10n: l10n)
                         } else {
@@ -74,6 +119,20 @@ struct ShieldTabView: View {
             }
             .navigationTitle(l10n.shieldTitle)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if ContainerBridge.isRunningInsideContainer {
+                        Button {
+                            ContainerBridge.returnToContainerLauncher()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "square.grid.2x2.fill")
+                                Text(l10n.t("الحاوية", "Container"))
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundColor(SFTheme.cyan)
+                        }
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         Task { await store.refreshHybridState() }

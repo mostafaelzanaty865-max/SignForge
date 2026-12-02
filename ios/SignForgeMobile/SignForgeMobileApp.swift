@@ -6,9 +6,12 @@ import UIKit
 
 @main
 struct SignForgeMobileApp: App {
-    @StateObject private var store = AppStore()
+    @ObservedObject private var store = AppStore.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        BackgroundRenewalScheduler.register()
+
         let tabAppearance = UITabBarAppearance()
         tabAppearance.configureWithOpaqueBackground()
         tabAppearance.backgroundColor = UIColor(red: 0.055, green: 0.060, blue: 0.072, alpha: 1.0)
@@ -35,6 +38,11 @@ struct SignForgeMobileApp: App {
                 }
                 .onOpenURL { url in
                     store.handleIncomingURL(url)
+                }
+                .onChange(of: scenePhase) { newPhase in
+                    if newPhase == .background {
+                        BackgroundRenewalScheduler.scheduleNext()
+                    }
                 }
         }
     }

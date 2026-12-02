@@ -1550,7 +1550,7 @@ def test_v110_companion_bridge_security_and_mobile_detection():
     )
     from core.ipa_studio import detect_special_app_in_ipa
 
-    # 1. Special app detection for SignForge Mobile
+    # 1. Special app detection for SignForge Mobile & SignForge All-in-One Container
     with tempfile.TemporaryDirectory() as td:
         sf_ipa = Path(td) / "SignForge-iOS.ipa"
         info = plistlib.dumps(
@@ -1566,6 +1566,31 @@ def test_v110_companion_bridge_security_and_mobile_detection():
             zf.writestr("Payload/SignForgeMobile.app/Info.plist", info)
             zf.writestr("Payload/SignForgeMobile.app/SignForgeMobile", b"\xcf\xfa\xed\xfe" + b"\x00" * 32)
         assert detect_special_app_in_ipa(sf_ipa) == "signforge_mobile"
+
+        aio_ipa = Path(td) / "SignForge-AllInOne.ipa"
+        lc_info = plistlib.dumps(
+            {
+                "CFBundleIdentifier": "com.kdt.livecontainer",
+                "CFBundleDisplayName": "SignForge",
+                "CFBundleExecutable": "LiveContainer",
+                "CFBundleShortVersionString": "1.1.0",
+            },
+            fmt=plistlib.FMT_XML,
+        )
+        fw_info = plistlib.dumps(
+            {
+                "CFBundleIdentifier": "com.SideStore.SideStore",
+                "CFBundleDisplayName": "SignForge Mobile",
+                "CFBundleExecutable": "SignForgeMobile",
+                "SFSignForgeEmbedded": True,
+            },
+            fmt=plistlib.FMT_XML,
+        )
+        with zipfile.ZipFile(aio_ipa, "w") as zf:
+            zf.writestr("Payload/LiveContainer.app/Info.plist", lc_info)
+            zf.writestr("Payload/LiveContainer.app/LiveContainer", b"\xcf\xfa\xed\xfe" + b"\x00" * 32)
+            zf.writestr("Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/Info.plist", fw_info)
+        assert detect_special_app_in_ipa(aio_ipa) == "signforge_allinone"
 
     # 2. SSRF guard blocks localhost, private LAN IPs, and non-HTTPS schemes
     for bad_url in (
