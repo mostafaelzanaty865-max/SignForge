@@ -1,0 +1,81 @@
+# Changelog
+
+All notable changes to **SignForge** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [1.4.0] - 2026-12-02
+
+### Added
+- **Simultaneous Multi-App Multitask (`PlugIns/LiveProcess.appex`):**
+  - Preserves and provisions `PlugIns/LiveProcess.appex` (`<main>.LiveProcess` App ID + shared App Group + 128 LiveContainer keychain access groups) during both **SignForge PC** and **Zero-PC (`mobile-core` Rust)** signing so users can run 2+ Container apps at the same time (e.g., modded Spotify + modded WhatsApp) inside 1 Free Apple ID slot while still stripping unused extensions (`ShareExtension`, `LaunchAppExtension`).
+  - Added 1-tap **Shared App Converter** in `ContainerBridge.swift` (atomic bundle + `LCDataUUID`/`LCContainers` migration with automatic rollback), global Multitask toggle, per-app `Multi` launch button, and `Shared`/`Multi` badges in `ShieldTabView`.
+- **Zero-Delay 3-Tier Container Notification System:**
+  - **Tier 1 (Native Hooks + Cold Launch):** Enforces `dontLoadTweakLoader = false` and `dontInjectTweakLoader = false` when enabling Container notifications; adds `@UIApplicationDelegateAdaptor(SignForgeAppDelegate.self)` with a thread-safe cold-launch tap queue (`markAppReadyAndFlushPending`) so tapping alerts when terminated launches the exact guest app cleanly.
+  - **Tier 2 (Real-Time Live SSE `< 200ms`):** Actor-isolated `NtfyRelayService` using `URLSession.bytes(for:)` with exponential reconnect backoff, iOS Keychain Bearer token support for private topics, native `?poll=1&since=<lastSeenId>` cursor polling, `.timeSensitive` interruption level, and lifecycle start/stop hooks on `scenePhase`.
+  - **Tier 3 (Locked-Screen APNs Bridge `< 0.5s`):** 1-tap `ntfy://` deep-link subscription in the official App Store `ntfy` app plus ready-to-copy `Click: signforge://livecontainer-launch?...` deep link and `curl` webhook snippets.
+- **Rust `mobile-core` Engine Upgrades:**
+  - Added `sf_cancel_job` and `sf_clear_credentials_cache` C FFI exports, 4 Tokio worker threads, panic-catching sideload supervisor, global `SIDELOAD_LOCK`, RAII temporary workspace cleanup (`TempDirGuard`), and `spawn_blocking` offload for extract/sign/cleanup so iOS `HeartbeatGuard` is never starved.
+  - Direct `apple-codesign-quick::sign_bundle` signing with `expand_entitlements_for_bundle` matching SignForge PC's wildcard and 128 LiveContainer keychain groups 1:1.
+  - Added 300s 2FA timeout, validate-before-consume `submit_2fa`, atomic `0o600` SPD cache writes, and `MaxCertsBehavior::Prompt` protecting `"SignForge PC"` certificates.
+- **PC Backend, Frontend, Tauri & CI Hardening:**
+  - Graceful `POST /api/system/shutdown` endpoint used by Tauri before force-kill so SQLite WAL flushes cleanly.
+  - Strict JSON `/api/health` validation and Win32 Job Object handle cleanup in `src-tauri/src/main.rs`.
+  - Dynamic engine version readout in Desktop `Sidebar`, exponential WebSocket reconnect backoff, drag-depth counter in `WorkbenchView`, and concurrent per-device action tracking in `DevicesView`.
+  - Pinned `dylibify` to immutable commit SHA + SHA-256 checksum verification, least-privilege GitHub Actions `permissions: contents: read`, and automated `MH_DYLIB` + `PlugIns/LiveProcess.appex` CI smoke checks.
+
+### Fixed
+- **Nested `.appex` Signing (`0xe8008015` on iOS 15–27):** Worked around an upstream `rcodesign 0.29.0` bug that preserved stale Slot 7 DER entitlements on nested `.appex` bundles during recursive signing by signing each extension as a primary bundle first and passing `--exclude <rel_ext>` on the parent pass.
+- **XcodeGen `Info.plist` Overwrite Bug:** Removed the `info:` generator block in `ios/project.yml` so Xcode compiles the checked-in `SignForgeMobile/Info.plist` with authentic `v1.4.0 (build 11)`, permissions, `BGTaskSchedulerPermittedIdentifiers`, and URL schemes intact in both `SignForge-iOS.ipa` and `SignForge-AllInOne.ipa`.
+- **Tri-State App Group Preservation (PC + Mobile):** Fixed renewal wiping App-Group-less apps (such as `AyuGram` on `/Library/AppGroupFallback`) on both PC and Zero-PC engines.
+- **Security Hardening:** Fixed `UnboundLocalError` in `auto_refresh.py`, replaced PowerShell toast string interpolation with environment variables, enforced `CompanionPatchOptions` allowlist (`extra="forbid"`, blocking `inject_dylibs`), tightened SSRF checks to `ip.is_global` (blocking CGNAT/Tailscale), stripped `companion_token_enc` from `GET /api/shield/apps`, guarded `hmac.compare_digest` against non-ASCII Bearer headers, and capped CgBI deflate-bomb expansion in Rust.
+- **iOS UX Fixes:** Fixed `selfRenewSignForge()` and `installRepoApp()` placeholder deadlock, fixed `Optional("...")` display in `PairingTabView`, fixed WebClip server fallback icon and `beginBackgroundTask` lifecycle, added explicit camera authorization handling in `QRScannerSheet`, and added LTR enforcement on technical inputs + OTP Done toolbar.
+
+---
+
+## [1.3.4] - 2026-12-01
+
+### Fixed
+- Preserved installed app `application-groups` during on-device Zero-PC renewal so `AyuGram` / Telegram forks never lose `/Library/AppGroupFallback` login data.
+
+## [1.3.3] - 2026-12-01
+
+### Fixed
+- Case-insensitive Apple Developer Portal App ID and App Group resolution for exact in-place Zero-PC renewals plus extension bundle ID patching.
+
+## [1.3.2] - 2026-12-01
+
+### Added
+- Persistent minimized floating job pill on iOS with auto-reopen when Apple 2FA is requested.
+- On-device Apple GrandSlam SPD session caching and job concurrency lock.
+
+## [1.3.1] - 2026-11-30
+
+### Added
+- iOS `HeartbeatGuard` keep-alive for `iOS 17.4–27` Wireless/Loopback installations.
+- Automatic `iOS 26.4+ / iOS 27` Wi-Fi subnet `/32` helper for `LocalDevVPN`.
+- Codemagic Apple Silicon `mac_mini_m2` CI workflow (`codemagic.yaml`).
+
+## [1.3.0] - 2026-11-30
+
+### Added
+- Unified Cobalt-Graphite iOS UI matching SignForge Windows Desktop 1:1 with custom machined SignForge App Icon (`SFAppIcon`).
+- Initial Container Notification Booster (`fixLocalNotification`, `fixBackgroundTaskIdentifiers`, `ntfy` relay polling) and exact in-place Zero-PC renewal.
+
+## [1.2.0] - 2026-11-29
+
+### Added
+- **SignForge All-in-One (`SignForge-AllInOne.ipa`):** Embedded dylibified `SignForge Mobile` inside the `LiveContainer` runtime with automatic JIT-less ZSign arming, Unified Container Launchpad, 1-tap Home Screen WebClip app icons, On-Device Pure-Rust IPA Studio & App Cloner, CgBI PNG Uncrusher, AltStore/SideStore JSON Repo Store, Apple Shortcuts `AppIntents`, `BGAppRefreshTask`, and concurrent Anisette v3 speed benchmarker.
+
+## [1.1.0] - 2026-11-28
+
+### Added
+- **SignForge Mobile Companion Bridge:** Opt-in LAN/Tailscale pairing server (`:18421`) with QR pairing, Bearer token auth, and parallel multi-interface auto-discovery from iPhone.
+- Embedded pure-Rust `mobile-core` static library (`aarch64-apple-ios`) for on-device Zero-PC signing over `LocalDevVPN`.
+
+## [1.0.0] - 2026-11-26
+
+### Added
+- Initial public release of **SignForge Desktop (Windows x64)**: Tauri v2 + React 19 + FastAPI engine, native `rcodesign` Slot 5/Slot 7/WWDR G3 signing, Exclusive Per-PC Private Anisette v3 + LockoutGuard, 7-Day Wi-Fi Auto-Refresh Tray Shield, Direct Wi-Fi mDNS discovery, IPA Inspector & Patcher, 1-Year `.p12` Vault, Zero-PC `RPPairing` export, System Doctor, and full Arabic (RTL) + English (LTR) interface.

@@ -16,7 +16,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 $Version = $Version.Trim().TrimStart("v")
 if ($Version -notmatch '^\d+\.\d+\.\d+([-\.][0-9A-Za-z\.]+)?$') {
-    throw "Invalid release version '$Version'. Expected semver such as 1.0.6."
+    throw "Invalid release version '$Version'. Expected semver such as 1.4.0."
 }
 $ZipOut = Join-Path $ReleaseRoot "SignForge-v$Version-Windows-x64-Portable.zip"
 
