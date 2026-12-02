@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from api.routes import router
 from core.auto_refresh import shield_daemon
+from core.companion import companion_bridge
 from core.config import APP_DATA_DIR, BACKEND_HOST, BACKEND_PORT, FRONTEND_DIST, TEMP_DIR, ensure_app_dirs
 
 ALLOWED_ORIGINS = [
@@ -65,14 +66,19 @@ async def lifespan(_app: FastAPI):
             pass
     shield_daemon.start()
     try:
+        await companion_bridge.start_if_enabled()
+    except Exception:
+        pass
+    try:
         yield
     finally:
+        await companion_bridge.shutdown()
         await shield_daemon.stop()
 
 
 app = FastAPI(
     title="SignForge Engine",
-    version="1.0.6",
+    version="1.1.0",
     lifespan=lifespan,
 )
 

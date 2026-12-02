@@ -227,3 +227,16 @@ export interface ZeroPcStatus {
   }[]
   ecosystem: ZeroPcEcosystemItem[]
 }
+
+export interface CompanionStatus {
+  enabled: boolean
+  running: boolean
+  port: number
+  pc_name: string
+  lan_ip: string
+  tailscale_ip: string | null
+  all_ips: string[]
+  token: string
+  pairing_uri: string
+  last_error: string | null
+}

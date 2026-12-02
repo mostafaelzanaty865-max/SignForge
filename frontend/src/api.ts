@@ -1,6 +1,7 @@
 import type {
   AppleAccount,
   CertificateRecord,
+  CompanionStatus,
   DeviceAppsResponse,
   DeviceInfo,
   DoctorReport,
@@ -229,6 +230,21 @@ export const api = {
     }),
 
   zeroPcStatus: () => req<ZeroPcStatus>('/api/zeropc/status'),
+
+  companionStatus: () => req<{ companion: CompanionStatus }>('/api/companion/status'),
+
+  companionEnable: (port?: number) =>
+    req<{ companion: CompanionStatus }>('/api/companion/enable', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(port ? { port } : {}),
+    }),
+
+  companionDisable: () =>
+    req<{ companion: CompanionStatus }>('/api/companion/disable', { method: 'POST' }),
+
+  companionRotateToken: () =>
+    req<{ companion: CompanionStatus }>('/api/companion/rotate-token', { method: 'POST' }),
 
   downloadEcosystemIpa: (url: string, filename: string) =>
     req<{ download: { file_path: string; file_name: string }; ipa: IpaMetadata }>(

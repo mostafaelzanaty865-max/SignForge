@@ -13,9 +13,12 @@ frontend/dist/
 frontend/.vite/
 *.tsbuildinfo
 
-# Rust / Tauri build artifacts
+# Rust / Tauri / iOS build artifacts
 src-tauri/target/
 src-tauri/gen/schemas/
+mobile-core/target/
+ios/*.xcodeproj/
+ios/build/
 
 # Compiled binaries & packaged releases (distributed via GitHub Releases)
 bin/

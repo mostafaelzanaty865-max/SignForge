@@ -142,6 +142,8 @@ class Database:
                 "anisette_url": DEFAULT_ANISETTE_SERVERS[0],
                 "anisette_servers": json.dumps(DEFAULT_ANISETTE_SERVERS),
                 "language": "ar",
+                "companion_enabled": "false",
+                "companion_port": "18421",
             }
             for k, v in defaults.items():
                 conn.execute(
@@ -219,7 +221,7 @@ class Database:
             k, v = row["key"], row["value"]
             if v in ("true", "false"):
                 out[k] = v == "true"
-            elif k in ("refresh_threshold_hours", "check_interval_seconds", "notify_low_expiry_hours"):
+            elif k in ("refresh_threshold_hours", "check_interval_seconds", "notify_low_expiry_hours", "companion_port"):
                 try:
                     out[k] = int(v)
                 except ValueError:

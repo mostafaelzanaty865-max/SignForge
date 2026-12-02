@@ -1447,3 +1447,23 @@ async def push_file_to_app_documents(
     src = Path(local_file_path)
     res = await push_files_to_app_documents(udid, bundle_id, src, [remote_filename or src.name])
     return res[0]
+
+
+async def push_bytes_map_to_app_documents(
+    udid: str,
+    bundle_id: str,
+    files: dict[str, bytes],
+) -> list[str]:
+    """Push multiple in-memory files into an installed iOS app's Documents/ folder in ONE session."""
+    prepared = [(_sanitize_remote_documents_path(name), payload) for name, payload in files.items()]
+    delivered: list[str] = []
+    async with _wifi_op_guard(udid):
+        async with await _connect_lockdown(udid) as client:
+            async with await HouseArrestService.create(client, bundle_id, documents_only=True) as ha:
+                for remote_path, data in prepared:
+                    parent_dir = posixpath.dirname(remote_path)
+                    if parent_dir and parent_dir != "/Documents":
+                        await asyncio.wait_for(ha.makedirs(parent_dir), timeout=20.0)
+                    await asyncio.wait_for(ha.set_file_contents(remote_path, data), timeout=30.0)
+                    delivered.append(remote_path)
+    return delivered

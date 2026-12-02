@@ -1,0 +1,30 @@
+[package]
+name = "signforge-core"
+version = "1.1.0"
+edition = "2024"
+authors = ["Mostafa Elzanaty <mostafaelzanaty865@gmail.com>"]
+license = "GPL-3.0-or-later"
+description = "SignForge Mobile on-device iOS sideloading and 7-Day Shield inspection engine (pure Rust, zero OpenSSL)"
+
+[lib]
+name = "signforge_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+isideload = { version = "0.5.2", default-features = false, features = ["install", "fs-storage", "tokio-mt"] }
+idevice = { version = "0.1.68", default-features = false, features = ["rustls", "ring", "tcp", "afc", "installation_proxy", "misagent", "heartbeat"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+plist = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1"
+rootcause = "0.12"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

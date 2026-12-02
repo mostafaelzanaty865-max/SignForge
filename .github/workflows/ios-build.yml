@@ -1,0 +1,106 @@
+name: iOS Companion Build (SignForge Mobile)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest stable Xcode
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Setup Rust toolchain (with aarch64-apple-ios target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust mobile-core dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mobile-core
+
+      - name: Run mobile-core Rust unit tests
+        working-directory: mobile-core
+        run: cargo test -- --nocapture
+
+      - name: Cross-compile mobile-core static library for aarch64-apple-ios
+        working-directory: mobile-core
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        run: |
+          cargo build --release --target aarch64-apple-ios
+          ls -lh target/aarch64-apple-ios/release/libsignforge_core.a
+          lipo -info target/aarch64-apple-ios/release/libsignforge_core.a
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned iOS Release .app (arm64)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project SignForgeMobile.xcodeproj \
+            -scheme SignForgeMobile \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+
+      - name: Package & smoke-check SignForge-iOS.ipa
+        run: |
+          set -euo pipefail
+          APP_DIR="ios/build/Build/Products/Release-iphoneos/SignForgeMobile.app"
+          test -d "$APP_DIR"
+          test -f "$APP_DIR/SignForgeMobile"
+          test -f "$APP_DIR/Info.plist"
+
+          echo "=== Inspecting Mach-O binary ==="
+          file "$APP_DIR/SignForgeMobile"
+          lipo -info "$APP_DIR/SignForgeMobile"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_DIR/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Info.plist"
+
+          echo "=== Packaging SignForge-iOS.ipa ==="
+          rm -rf release/ipa_stage
+          mkdir -p release/ipa_stage/Payload
+          cp -R "$APP_DIR" release/ipa_stage/Payload/SignForgeMobile.app
+          (cd release/ipa_stage && zip -qry ../SignForge-iOS.ipa Payload)
+          rm -rf release/ipa_stage
+
+          unzip -t release/SignForge-iOS.ipa > /dev/null
+          ls -lh release/SignForge-iOS.ipa
+
+      - name: Upload SignForge-iOS.ipa workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SignForge-iOS-IPA
+          path: release/SignForge-iOS.ipa
+          retention-days: 30
+
+      - name: Attach SignForge-iOS.ipa to GitHub Release (on tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/SignForge-iOS.ipa

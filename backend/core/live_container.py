@@ -22,6 +22,16 @@ _MAX_ECOSYSTEM_IPA_BYTES = 512 * 1024 * 1024  # 512 MB safety cap
 
 RECOMMENDED_ECOSYSTEM = [
     {
+        "id": "signforge_mobile",
+        "name": "SignForge Mobile (Hybrid Companion)",
+        "repo": "mostafaelzanaty865-max/SignForge",
+        "summary_en": "Official SignForge iPhone companion: 1-tap Wi-Fi renewal via SignForge PC (zero VPN) + built-in pure-Rust Zero-PC on-device signer over LocalDevVPN when away from PC, Repo Store & expiry notifications.",
+        "summary_ar": "رفيق SignForge الرسمي للآيفون: تجديد بضغطة زر عبر الكمبيوتر بدون VPN + محرك Rust مدمج للتوقيع والتجديد الذاتي على الآيفون بدون كمبيوتر عبر LocalDevVPN، ومتجر سورس وتنبيهات انتهاء.",
+        "release_url": "https://github.com/mostafaelzanaty865-max/SignForge/releases/latest",
+        "default_ipa_name": "SignForge-iOS.ipa",
+        "default_ipa_url": "https://github.com/mostafaelzanaty865-max/SignForge/releases/latest/download/SignForge-iOS.ipa",
+    },
+    {
         "id": "sidestore",
         "name": "SideStore",
         "repo": "SideStore/SideStore",

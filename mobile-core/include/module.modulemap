@@ -1,0 +1,4 @@
+module SignForgeCore {
+    header "signforge_core.h"
+    export *
+}

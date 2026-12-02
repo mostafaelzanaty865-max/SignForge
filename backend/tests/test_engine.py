@@ -1519,10 +1519,10 @@ def test_v106_config_rcodesign_priority_vault_validation_and_api_bounds():
         except ValueError:
             pass
 
-    # 3. API input bounds and 1.0.6 version check
+    # 3. API input bounds and 1.1.0 version check
     with TestClient(app) as client:
         h = client.get("/api/health").json()
-        assert h["version"] == "1.0.6"
+        assert h["version"] == "1.1.0"
         assert client.get("/api/jobs?limit=0").status_code == 422
         assert client.get("/api/jobs?limit=999").status_code == 422
         assert client.post(
@@ -1537,3 +1537,79 @@ def test_v106_config_rcodesign_priority_vault_validation_and_api_bounds():
             "/api/accounts/login",
             json={"email": "not-an-email", "password": "secret"},
         ).status_code == 422
+
+
+def test_v110_companion_bridge_security_and_mobile_detection():
+    from core.companion import (
+        _AUTH_FAILURES,
+        _get_or_create_companion_token,
+        _validate_public_https_url,
+        build_companion_config_payload,
+        build_pairing_uri,
+        create_companion_app,
+    )
+    from core.ipa_studio import detect_special_app_in_ipa
+
+    # 1. Special app detection for SignForge Mobile
+    with tempfile.TemporaryDirectory() as td:
+        sf_ipa = Path(td) / "SignForge-iOS.ipa"
+        info = plistlib.dumps(
+            {
+                "CFBundleIdentifier": "com.signforge.mobile",
+                "CFBundleDisplayName": "SignForge Mobile",
+                "CFBundleExecutable": "SignForgeMobile",
+                "CFBundleShortVersionString": "1.1.0",
+            },
+            fmt=plistlib.FMT_XML,
+        )
+        with zipfile.ZipFile(sf_ipa, "w") as zf:
+            zf.writestr("Payload/SignForgeMobile.app/Info.plist", info)
+            zf.writestr("Payload/SignForgeMobile.app/SignForgeMobile", b"\xcf\xfa\xed\xfe" + b"\x00" * 32)
+        assert detect_special_app_in_ipa(sf_ipa) == "signforge_mobile"
+
+    # 2. SSRF guard blocks localhost, private LAN IPs, and non-HTTPS schemes
+    for bad_url in (
+        "http://example.com/app.ipa",
+        "https://127.0.0.1/app.ipa",
+        "https://192.168.1.10/app.ipa",
+        "https://10.0.0.1/app.ipa",
+        "https://localhost/app.ipa",
+        "https://mybox.local/app.ipa",
+    ):
+        with pytest.raises(ValueError):
+            _validate_public_https_url(bad_url)
+    assert _validate_public_https_url("https://github.com/org/repo/releases/download/v1/app.ipa").startswith("https://")
+
+    # 3. Companion Bridge isolated FastAPI app enforces Bearer token & never exposes admin routes
+    _AUTH_FAILURES.clear()
+    token = _get_or_create_companion_token(rotate=False)
+    assert len(token) >= 32
+    cfg = build_companion_config_payload(udid=SAMPLE_UDID, ensure_token=True)
+    uri = build_pairing_uri(cfg)
+    assert uri.startswith("signforge://pair?")
+    assert "token=" in uri
+
+    c_app = create_companion_app()
+    with TestClient(c_app) as c_client:
+        # Missing or wrong Bearer token -> 401
+        assert c_client.get("/companion/ping").status_code == 401
+        assert c_client.get("/companion/ping", headers={"Authorization": "Bearer wrong-token"}).status_code == 401
+        # Admin routes must NOT exist on Companion Bridge
+        assert c_client.get("/api/health", headers={"Authorization": f"Bearer {token}"}).status_code == 404
+        # Valid Bearer token -> 200 and accounts/certs omit secrets
+        r_ping = c_client.get("/companion/ping", headers={"Authorization": f"Bearer {token}"})
+        assert r_ping.status_code == 200
+        assert r_ping.json()["ok"] is True
+        r_acc = c_client.get("/companion/accounts", headers={"Authorization": f"Bearer {token}"})
+        assert r_acc.status_code == 200
+        for acc in r_acc.json()["accounts"]:
+            assert "encrypted_secret_blob" not in acc
+            assert "session_json" not in acc
+        # Repo sideload URL rejects private IP SSRF even with valid Bearer token
+        r_ssrf = c_client.post(
+            "/companion/ipa/sideload-url",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"url": "https://127.0.0.1/evil.ipa", "device_udid": SAMPLE_UDID},
+        )
+        assert r_ssrf.status_code == 400
+    _AUTH_FAILURES.clear()

@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Check, Copy, Download, ExternalLink, FileKey2, ShieldCheck } from 'lucide-react'
+import QRCode from 'qrcode'
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  FileKey2,
+  Power,
+  RefreshCw,
+  ShieldCheck,
+  Smartphone,
+} from 'lucide-react'
 import { api } from '../api'
 import { formatBytes, getCopy } from '../i18n'
-import type { DeviceInfo, IpaMetadata, Lang, ZeroPcStatus } from '../types'
+import type { CompanionStatus, DeviceInfo, IpaMetadata, Lang, ZeroPcStatus } from '../types'
 
 interface ZeroPcViewProps {
   lang: Lang
@@ -14,6 +25,11 @@ interface ZeroPcViewProps {
 export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench }: ZeroPcViewProps) {
   const t = getCopy(lang)
   const [status, setStatus] = useState<ZeroPcStatus | null>(null)
+  const [companion, setCompanion] = useState<CompanionStatus | null>(null)
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
+  const [companionBusy, setCompanionBusy] = useState(false)
+  const [companionError, setCompanionError] = useState<string | null>(null)
+  const [copiedUri, setCopiedUri] = useState(false)
   const [loadingStatus, setLoadingStatus] = useState(true)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -23,6 +39,37 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
   const [copiedPath, setCopiedPath] = useState<string | null>(null)
 
   const pairedDevice = devices.find((d) => d.paired) || null
+
+  const loadCompanion = useCallback(async () => {
+    try {
+      const res = await api.companionStatus()
+      setCompanion(res.companion)
+    } catch (err) {
+      setCompanionError(err instanceof Error ? err.message : String(err))
+    }
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    if (companion?.running && companion.pairing_uri) {
+      QRCode.toDataURL(companion.pairing_uri, {
+        width: 192,
+        margin: 2,
+        color: { dark: '#0b0b0c', light: '#ededed' },
+      })
+        .then((url) => {
+          if (active) setQrDataUrl(url)
+        })
+        .catch(() => {
+          if (active) setQrDataUrl(null)
+        })
+    } else {
+      setQrDataUrl(null)
+    }
+    return () => {
+      active = false
+    }
+  }, [companion?.running, companion?.pairing_uri])
 
   const loadStatus = useCallback(async () => {
     setLoadingStatus(true)
@@ -39,7 +86,45 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
 
   useEffect(() => {
     loadStatus()
-  }, [loadStatus, engineOnline])
+    loadCompanion()
+  }, [loadStatus, loadCompanion, engineOnline])
+
+  async function handleToggleCompanion() {
+    setCompanionBusy(true)
+    setCompanionError(null)
+    try {
+      const res = companion?.running ? await api.companionDisable() : await api.companionEnable()
+      setCompanion(res.companion)
+    } catch (err) {
+      setCompanionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setCompanionBusy(false)
+    }
+  }
+
+  async function handleRotateCompanionToken() {
+    setCompanionBusy(true)
+    setCompanionError(null)
+    try {
+      const res = await api.companionRotateToken()
+      setCompanion(res.companion)
+    } catch (err) {
+      setCompanionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setCompanionBusy(false)
+    }
+  }
+
+  async function handleCopyPairingUri() {
+    if (!companion?.pairing_uri) return
+    try {
+      await navigator.clipboard.writeText(companion.pairing_uri)
+      setCopiedUri(true)
+      window.setTimeout(() => setCopiedUri(false), 1800)
+    } catch {
+      // Fallback ignored
+    }
+  }
 
   async function handleExportPairing() {
     if (!pairedDevice) return
@@ -77,6 +162,109 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
           {t.zeroPcTitle}
         </h1>
         <p className="text-[14px] text-[#a1a1a6] mt-1.5">{t.zeroPcSubtitle}</p>
+      </div>
+
+      {/* SignForge Mobile Companion Bridge (Opt-In LAN / Tailscale) */}
+      <div className="sf-card p-6 flex flex-col gap-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3 max-w-2xl">
+            <Smartphone size={20} strokeWidth={1.5} className="text-[#ededed] shrink-0 mt-0.5" />
+            <div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="text-[16px] font-medium text-[#ededed]">{t.companionTitle}</span>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${
+                    companion?.running
+                      ? 'bg-[#4cc38a]/12 text-[#4cc38a] border-[#4cc38a]/30'
+                      : 'bg-[#1a1a1c] text-[#85858b] border-[rgba(237,237,237,0.1)]'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      companion?.running ? 'bg-[#4cc38a]' : 'bg-[#85858b]'
+                    }`}
+                  />
+                  {companion?.running ? t.companionActiveBadge : t.companionOffBadge}
+                </span>
+              </div>
+              <p className="text-[13px] text-[#a1a1a6] mt-1">{t.companionSubtitle}</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={companionBusy || !engineOnline}
+              onClick={handleToggleCompanion}
+              className={`${
+                companion?.running ? 'sf-btn-secondary' : 'sf-btn-primary'
+              } h-9 px-4 text-[13px] flex items-center gap-2 cursor-pointer`}
+            >
+              <Power size={14} strokeWidth={1.5} />
+              <span>
+                {companionBusy
+                  ? '...'
+                  : companion?.running
+                    ? t.companionDisableBtn
+                    : t.companionEnableBtn}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {companionError && (
+          <div className="p-3 rounded-[8px] bg-[#e5484d]/10 border border-[#e5484d]/25 text-[12px] text-[#e5484d]" dir="ltr">
+            {companionError}
+          </div>
+        )}
+
+        {companion?.running && (
+          <div className="pt-4 border-t border-[rgba(237,237,237,0.08)] flex flex-col sm:flex-row items-start sm:items-center gap-5">
+            {qrDataUrl && (
+              <div className="p-2 rounded-[12px] bg-[#ededed] shrink-0 shadow-sm">
+                <img
+                  src={qrDataUrl}
+                  alt="SignForge Mobile Pairing QR"
+                  className="w-[152px] h-[152px] block rounded-[6px]"
+                />
+              </div>
+            )}
+            <div className="flex-1 min-w-0 flex flex-col gap-2.5">
+              <div className="text-[13px] text-[#ededed]">{t.companionScanHint}</div>
+              <div className="flex flex-wrap items-center gap-2 text-[12px] font-mono-tabular" dir="ltr">
+                <span className="sf-keycap">
+                  LAN: {companion.lan_ip}:{companion.port}
+                </span>
+                {companion.tailscale_ip && (
+                  <span className="sf-keycap text-[#4cc38a]">
+                    Tailscale: {companion.tailscale_ip}:{companion.port}
+                  </span>
+                )}
+                <span className="sf-keycap">{companion.pc_name}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleCopyPairingUri}
+                  className="sf-btn-secondary h-8 px-3 text-[12px] flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedUri ? <Check size={13} className="text-[#4cc38a]" /> : <Copy size={13} />}
+                  <span>{copiedUri ? t.companionCopied : t.companionCopyUri}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={companionBusy}
+                  onClick={handleRotateCompanionToken}
+                  className="sf-btn-secondary h-8 px-3 text-[12px] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw size={13} />
+                  <span>{t.companionRotateBtn}</span>
+                </button>
+              </div>
+              <div className="text-[11px] text-[#85858b]">{t.companionFirewallTip}</div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Step 1: Export Pairing File */}

@@ -39,12 +39,14 @@ Most Windows iOS sideloading tools force you to choose between closed-source uti
 | **iOS 17.4–27 Combined `RPPairing` (Ed25519) + Lockdown Auto-Push via USB** | Yes | No | No | Yes |
 | **IPA Inspector (Pure-Python CgBI Icon Uncrusher + Mach-O Arch) & Patcher** | Yes | Yes | No | No |
 | **1-Year `.p12` + `.mobileprovision` Vault (with Cert Fingerprint Match)** | Yes | No | No | No |
+| **Hybrid iOS Companion App (PC-First Wi-Fi + Embedded Rust Zero-PC)** | Yes | No | Partial | No |
 | **Full Arabic (RTL) & English (LTR) Native UI** | Yes | No | No | No |
 
 ---
 
 ## Key Features
 
+- **SignForge Mobile (Hybrid iOS Companion — `SignForge-iOS.ipa`):** Native SwiftUI iPhone companion (`iOS 15–27`, Arabic RTL + English LTR) with dual-engine hybrid failover: connects to SignForge PC's opt-in Bearer-authenticated Companion Bridge over Wi-Fi/Tailscale for 1-tap zero-VPN renewal & IPA installation, AND embeds a pure-Rust (`isideload` + `idevice` + `ring`) on-device signer over `LocalDevVPN` (`10.7.0.1`) so you can inspect `misagent` expiries, browse AltStore/SideStore JSON repos, and renew apps anywhere even when your PC is off.
 - **Native Cryptographic iOS Signing (`rcodesign`):** Signs arm64 bundles on Windows with Slot 5 XML Entitlements, Slot 7 DER Entitlements (required on iOS 15–27), Team ID in `CodeDirectory`, full Apple WWDR G3 certificate chain, wildcard entitlement expansion (`TEAMID.*`), and Unix `+x` (`0o755`) ZIP permissions — verified cryptographically before packaging.
 - **Exclusive Per-PC Private Anisette v3 + LockoutGuard:** Provisions a private, persistent per-PC Apple ADI identity stored locally in `%LOCALAPPDATA%\SignForge\anisette_v3.json` (so your PC never shares a public v1 machine ID with other users) and contacts mutually-compatible HTTPS Anisette v3 endpoints to mint fresh per-session OTPs, backed by a 60-second anti-lockout cooldown on risky Apple error codes.
 - **Zero-PC Independence Lab (`LiveContainer + SideStore`):** Automatically registers the Apple Developer Portal App Group (`APG3427HIY`), injects `ALTCertificate.p12` + `ALTDeviceID` + 128 isolated LiveContainer keychain access groups, enables `EnableWifiDebugging`, generates a combined **iOS 17.4–27 RemotePairing (`RPPairing` Ed25519) + Lockdown** pairing file, and delivers it straight into `/Documents/SideStore/Documents/ALTPairingFile.mobiledevicepairing` over USB.

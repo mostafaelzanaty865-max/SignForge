@@ -552,6 +552,8 @@ def detect_special_app_in_ipa(ipa_path: str | Path) -> str | None:
                 return None
             plist = plistlib.loads(zf.read(info_member))
             bid = str(plist.get("CFBundleIdentifier") or "")
+            if bid.startswith("com.signforge.mobile"):
+                return "signforge_mobile"
             if bid.startswith("com.SideStore.SideStore"):
                 return "sidestore"
             # Check for embedded SideStoreApp.framework (combined LiveContainer+SideStore)

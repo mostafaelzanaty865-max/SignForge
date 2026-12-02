@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import shutil
 import uuid
@@ -26,6 +27,7 @@ from .device_manager import (
     export_pairing_file,
     install_signed_ipa,
     norm_udid,
+    push_bytes_map_to_app_documents,
     push_files_to_app_documents,
 )
 from .ipa_studio import detect_special_app_in_ipa, inspect_ipa
@@ -414,9 +416,14 @@ class SideloadPipeline:
             special_app = await asyncio.to_thread(detect_special_app_in_ipa, vault_ipa_path)
             special_app_config: dict[str, Any] | None = {"special_app": special_app} if special_app else None
             if special_app:
+                sp_msg = (
+                    "Detected SignForge Mobile companion — will auto-deliver Zero-PC pairing file & PC Companion config"
+                    if special_app == "signforge_mobile"
+                    else f"Detected special app bundle ({special_app}) — enabling App Group + LiveContainer entitlements"
+                )
                 await self._log(
                     job_id,
-                    f"Detected special app bundle ({special_app}) — enabling App Group + LiveContainer entitlements",
+                    sp_msg,
                     stage="provision",
                     progress=28,
                 )
@@ -600,6 +607,37 @@ class SideloadPipeline:
                     progress_cb=_install_progress,
                     package_type=install_pkg_type,
                 )
+
+                # For SignForge Mobile, auto-push BOTH the Zero-PC pairing file AND PC Companion config in ONE session!
+                if special_app == "signforge_mobile":
+                    try:
+                        from .companion import build_companion_config_payload
+
+                        exported_pair = await export_pairing_file(udid)
+                        pair_bytes = await asyncio.to_thread(Path(exported_pair["file_path"]).read_bytes)
+                        comp_cfg = build_companion_config_payload(udid=udid, ensure_token=True)
+                        cfg_bytes = json.dumps(comp_cfg, indent=2).encode("utf-8")
+                        await push_bytes_map_to_app_documents(
+                            udid,
+                            target_bundle_id,
+                            {
+                                "ALTPairingFile.mobiledevicepairing": pair_bytes,
+                                "companion_config.json": cfg_bytes,
+                            },
+                        )
+                        await self._log(
+                            job_id,
+                            f"Pre-configured SignForge Mobile ({target_bundle_id}) with Zero-PC pairing file + PC Companion token",
+                            stage="install",
+                            progress=99,
+                        )
+                    except Exception as sf_exc:
+                        await self._log(
+                            job_id,
+                            f"Note: SignForge Mobile installed (auto-config push skipped: {sf_exc})",
+                            stage="install",
+                            progress=99,
+                        )
 
                 # For SideStore / LiveContainer+SideStore, auto-push pairing file under the same device lock!
                 if special_app in ("sidestore_lc", "sidestore"):

@@ -27,6 +27,7 @@ from core.apple_gsa import (
 )
 from core.auto_refresh import shield_daemon
 from core.cert_manager import parse_mobileprovision, parse_p12, verify_p12_matches_profile
+from core.companion import companion_bridge
 from core.config import CERTS_DIR, IPA_VAULT_DIR, PROFILES_DIR, TEMP_DIR, ensure_app_dirs, find_signer_binary
 from core.db import db
 from core.device_manager import (
@@ -163,6 +164,10 @@ class DownloadEcosystemRequest(BaseModel):
     filename: str = Field(min_length=1)
 
 
+class CompanionEnableRequest(BaseModel):
+    port: int | None = Field(default=None, ge=1024, le=65535)
+
+
 class SettingsPatchRequest(BaseModel):
     auto_refresh_enabled: bool | None = None
     refresh_threshold_hours: int | None = Field(default=None, ge=1, le=168)
@@ -201,10 +206,11 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "app": "SignForge",
-        "version": "1.0.6",
+        "version": "1.1.0",
         "signer": kind,
         "signer_ready": bool(path),
         "shield_daemon_running": shield_daemon.is_running,
+        "companion_running": companion_bridge.is_running,
     }
 
 
@@ -738,6 +744,40 @@ async def api_zeropc_download_ipa(body: DownloadEcosystemRequest) -> dict[str, A
         res = await download_ecosystem_ipa(body.url, body.filename)
         meta = await asyncio.to_thread(inspect_ipa, res["file_path"])
         return {"download": res, "ipa": meta}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- SignForge Mobile Companion Bridge (Opt-In LAN / Tailscale) ---
+@router.get("/api/companion/status")
+async def api_companion_status() -> dict[str, Any]:
+    return {"companion": companion_bridge.get_status()}
+
+
+@router.post("/api/companion/enable")
+async def api_companion_enable(body: CompanionEnableRequest | None = None) -> dict[str, Any]:
+    try:
+        port = body.port if body else None
+        status = await companion_bridge.start(port=port)
+        return {"companion": status}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/companion/disable")
+async def api_companion_disable() -> dict[str, Any]:
+    try:
+        status = await companion_bridge.stop()
+        return {"companion": status}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/companion/rotate-token")
+async def api_companion_rotate_token() -> dict[str, Any]:
+    try:
+        status = await companion_bridge.rotate_token()
+        return {"companion": status}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
