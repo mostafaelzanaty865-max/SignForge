@@ -1123,7 +1123,7 @@ final class AppStore: ObservableObject {
         // 2. Fallback to Zero-PC On-Device Engine (via LocalDevVPN — auto-probes same-subnet utun on iOS 26.4+/27)
         if modePreference != .pcOnly && !pairingPath.isEmpty {
             let candidates = localVpnProbeCandidates()
-            var connectedSnap: DeviceAppsSnapshotDTO?
+            var connectedSnap: RustDeviceAppsSnapshot?
             var connectedIp = normalizedLocalVpnIp
 
             for ip in candidates {
@@ -1173,7 +1173,7 @@ final class AppStore: ObservableObject {
                         isFree7Day: a.isFree7Day,
                         canRenewViaPc: false,
                         cachedLocalIpaPath: findCachedIpa(forBundleId: a.bundleId, displayName: a.displayName),
-                        sourceLabel: "Zero-PC (10.7.0.1)",
+                        sourceLabel: "Zero-PC (\(connectedIp))",
                         lastError: nil
                     )
                 }
