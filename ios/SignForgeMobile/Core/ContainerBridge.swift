@@ -43,7 +43,7 @@ enum ContainerBridge {
 
     /// Detects the active Apple App Group identifier (e.g. `group.com.SideStore.SideStore.<TEAMID>`).
     static func detectAppGroupID() -> String? {
-        if let lcUtils: AnyClass = NSClassFromString("LCSharedUtils") {
+        if let lcUtils = NSClassFromString("LCSharedUtils") as? NSObject.Type {
             let sel = NSSelectorFromString("appGroupID")
             if lcUtils.responds(to: sel),
                let res = lcUtils.perform(sel)?.takeUnretainedValue() as? String,
@@ -68,7 +68,6 @@ enum ContainerBridge {
             return URL(fileURLWithPath: lcHome).appendingPathComponent("Documents", isDirectory: true)
         }
         if let doc = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-            // Inside SideStore guest mode, doc is `<LC_HOME>/Documents/SideStore/Documents`
             let parent1 = doc.deletingLastPathComponent()
             if parent1.lastPathComponent == "SideStore" {
                 return parent1.deletingLastPathComponent()
@@ -140,7 +139,6 @@ enum ContainerBridge {
     }
 
     static func applyJitlessCertificate(p12Data: Data, password: String) {
-        // Write to host lcUserDefaults, standard defaults, AND shared App Group suite so LiveContainer always reads it
         if let hostUD = hostUserDefaults() {
             hostUD.set(p12Data, forKey: "LCCertificateData")
             hostUD.set(password, forKey: "LCCertificatePassword")
@@ -236,44 +234,46 @@ enum ContainerBridge {
         // 1. If we have a payloadURL, open host bundle via LSApplicationWorkspace with FrontBoard __PayloadURL option
         if let payloadURL = payloadURL,
            let hostBundleId = hostMainBundle()?.bundleIdentifier,
-           let wsClass: AnyClass = NSClassFromString("LSApplicationWorkspace"),
-           let cfgClass: AnyClass = NSClassFromString("_LSOpenConfiguration") {
+           let wsClass = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
+           let cfgClass = NSClassFromString("_LSOpenConfiguration") as? NSObject.Type {
             let defSel = NSSelectorFromString("defaultWorkspace")
             if wsClass.responds(to: defSel),
                let workspace = wsClass.perform(defSel)?.takeUnretainedValue() as? NSObject {
-                let config = (cfgClass as! NSObject.Type).init()
+                let config = cfgClass.init()
                 let fbOpts: NSDictionary = ["__PayloadURL": payloadURL]
                 config.setValue(fbOpts, forKey: "frontBoardOptions")
 
                 let openSel = NSSelectorFromString("openApplicationWithBundleIdentifier:configuration:completionHandler:")
-                typealias OpenFn = @convention(c) (NSObject, Selector, NSString, NSObject, @escaping @convention(block) (Bool, NSError?) -> Void) -> Void
+                typealias CompletionBlock = @convention(block) (Bool, NSError?) -> Void
+                typealias OpenFn = @convention(c) (AnyObject, Selector, NSString, AnyObject, AnyObject) -> Void
                 if let imp = class_getMethodImplementation(type(of: workspace), openSel) {
                     let fn = unsafeBitCast(imp, to: OpenFn.self)
-                    let block: @convention(block) (Bool, NSError?) -> Void = { _, _ in
-                        raise(SIGKILL)
+                    let block: CompletionBlock = { _, _ in
+                        Darwin.raise(SIGKILL)
                     }
-                    fn(workspace, openSel, hostBundleId as NSString, config, block)
+                    let blockObj = unsafeBitCast(block, to: AnyObject.self)
+                    fn(workspace, openSel, hostBundleId as NSString, config, blockObj)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                        raise(SIGKILL)
+                        Darwin.raise(SIGKILL)
                     }
                     return
                 }
             }
         }
 
-        // 2. Standard return to LiveContainer UI using LCSharedUtils.launchToGuestAppWithClassicMode(0)
-        if let lcUtils: AnyClass = NSClassFromString("LCSharedUtils") {
+        // 2. Standard return to LiveContainer UI using +[LCSharedUtils launchToGuestAppWithClassicMode:0]
+        if let lcUtils = NSClassFromString("LCSharedUtils") as? NSObject.Type {
             let sel = NSSelectorFromString("launchToGuestAppWithClassicMode:")
             if let metaCls = object_getClass(lcUtils),
                let imp = class_getMethodImplementation(metaCls, sel) {
-                typealias LaunchFn = @convention(c) (AnyClass, Selector, UInt) -> Bool
+                typealias LaunchFn = @convention(c) (AnyObject, Selector, UInt) -> Bool
                 let fn = unsafeBitCast(imp, to: LaunchFn.self)
-                _ = fn(lcUtils, sel, 0)
+                _ = fn(lcUtils as AnyObject, sel, 0)
                 return
             }
         }
 
         // 3. Fallback: clean exit so tapping SignForge reopens Container launcher
-        exit(0)
+        Darwin.exit(0)
     }
 }
