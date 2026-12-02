@@ -159,11 +159,28 @@ jobs:
           }
           (sf_fw / "LCAppInfo.plist").write_bytes(plistlib.dumps(lc_app_info, fmt=plistlib.FMT_XML))
 
-          # 3. Host Container Info.plist branding & signforge:// URL scheme
+          # 3. Host Container Info.plist branding, TCC privacy descriptions (Camera QR / Local Network), ATS & URL schemes
           lc_info_p = lc_app / "Info.plist"
           lc_pl = plistlib.loads(lc_info_p.read_bytes())
           lc_pl["CFBundleDisplayName"] = "SignForge"
           lc_pl["CFBundleName"] = "SignForge"
+          lc_pl["NSCameraUsageDescription"] = (
+              "SignForge uses the camera to scan your SignForge PC Companion pairing QR code."
+          )
+          lc_pl["NSLocalNetworkUsageDescription"] = (
+              "SignForge uses the local network to reach SignForge PC over Wi-Fi and LocalDevVPN (10.7.0.1) for on-device Zero-PC app renewal."
+          )
+          lc_pl["NSAppTransportSecurity"] = {
+              "NSAllowsArbitraryLoads": True,
+              "NSAllowsLocalNetworking": True,
+          }
+          lc_pl["UIFileSharingEnabled"] = True
+          lc_pl["LSSupportsOpeningDocumentsInPlace"] = True
+          queries = list(lc_pl.get("LSApplicationQueriesSchemes") or [])
+          for q in ("livecontainer", "signforge", "sidestore", "shortcuts"):
+              if q not in queries:
+                  queries.append(q)
+          lc_pl["LSApplicationQueriesSchemes"] = queries
           url_types = list(lc_pl.get("CFBundleURLTypes") or [])
           has_sf = any("signforge" in (u.get("CFBundleURLSchemes") or []) for u in url_types if isinstance(u, dict))
           if not has_sf:
