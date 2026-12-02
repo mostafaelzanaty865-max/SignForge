@@ -653,6 +653,28 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
     let mut stripped_plugins_logged = false;
     let mut stripped_watch_logged = false;
 
+    // Pre-read original main CFBundleIdentifier so PlugIns/*.appex bundle IDs stay synced
+    // whenever the main app Bundle ID is rewritten (critical for LiveProcess & in-place renewal).
+    let target_bundle_id = req
+        .bundle_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let original_bundle_id: Option<String> = if target_bundle_id.is_some() {
+        archive.by_name(&info_target).ok().and_then(|mut e| {
+            let mut raw = Vec::new();
+            e.read_to_end(&mut raw).ok()?;
+            let val = Value::from_reader(Cursor::new(&raw)).ok()?;
+            val.as_dictionary()?
+                .get("CFBundleIdentifier")?
+                .as_string()
+                .map(str::to_string)
+        })
+    } else {
+        None
+    };
+
     for i in 0..archive.len() {
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
@@ -753,6 +775,58 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
             }
             if let Err(e) = writer.write_all(&out_plist) {
                 return fail(format!("Failed writing patched Info.plist bytes: {e}"));
+            }
+        } else if name.starts_with(&plugins_prefix)
+            && name.ends_with(".appex/Info.plist")
+            && target_bundle_id.is_some()
+        {
+            let mut raw = Vec::new();
+            if let Err(e) = entry.read_to_end(&mut raw) {
+                return fail(format!("Failed reading extension Info.plist '{name}': {e}"));
+            }
+            let is_binary = raw.starts_with(b"bplist00");
+            let new_bid = target_bundle_id.as_deref().unwrap_or("");
+            let orig_bid = original_bundle_id.as_deref().unwrap_or("");
+            let mut final_bytes = raw.clone();
+
+            if !new_bid.is_empty() && !orig_bid.is_empty() && !new_bid.eq_ignore_ascii_case(orig_bid) {
+                if let Ok(mut val) = Value::from_reader(Cursor::new(&raw)) {
+                    if let Some(dict) = val.as_dictionary_mut() {
+                        if let Some(ext_bid) = dict
+                            .get("CFBundleIdentifier")
+                            .and_then(|v| v.as_string())
+                            .map(str::to_string)
+                        {
+                            let prefix = format!("{orig_bid}.");
+                            let updated = if ext_bid.starts_with(&prefix) {
+                                format!("{new_bid}.{}", &ext_bid[prefix.len()..])
+                            } else if let Some(last_seg) = ext_bid.rsplit('.').next() {
+                                format!("{new_bid}.{last_seg}")
+                            } else {
+                                ext_bid.clone()
+                            };
+                            if updated != ext_bid {
+                                dict.insert("CFBundleIdentifier".to_string(), Value::String(updated));
+                                let mut out_plist = Vec::new();
+                                let ok_ser = if is_binary {
+                                    val.to_writer_binary(&mut out_plist).is_ok()
+                                } else {
+                                    val.to_writer_xml(&mut out_plist).is_ok()
+                                };
+                                if ok_ser {
+                                    final_bytes = out_plist;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Err(e) = writer.start_file(&name, options) {
+                return fail(format!("Failed writing extension Info.plist '{name}': {e}"));
+            }
+            if let Err(e) = writer.write_all(&final_bytes) {
+                return fail(format!("Failed writing extension Info.plist bytes '{name}': {e}"));
             }
         } else {
             if let Err(e) = writer.start_file(&name, options) {

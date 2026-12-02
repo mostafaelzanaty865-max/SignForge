@@ -10,13 +10,23 @@ use isideload::{
     auth::apple_account::{
         AppleAccount, TrustedNumber, TwoFactorCallbackParams, TwoFactorCallbackResponse,
     },
-    dev::developer_session::DeveloperSession,
+    dev::{
+        app_groups::AppGroupsApi,
+        app_ids::{AppIdsApi, Profile},
+        developer_session::DeveloperSession,
+        devices::DevicesApi,
+        teams::TeamsApi,
+    },
     sideload::{
-        SideloaderBuilder, TeamSelection,
-        builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
+        application::{Application, SpecialApp},
+        builder::MaxCertsBehavior,
+        cert_identity::CertificateIdentity,
+        install as sideload_install,
+        sign as sideload_sign,
     },
     util::{
-        callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
+        callbacks::MaxCertsCallbackBox,
+        device::IdeviceInfo,
         fs_storage::FsStorage,
     },
 };
@@ -274,6 +284,29 @@ fn save_cached_spd(path: &Path, spd: &plist::Dictionary) {
     }
 }
 
+/// Extracts the `Entitlements` dictionary from a CMS-signed `.mobileprovision` blob.
+fn extract_profile_entitlements(raw_profile: &[u8]) -> plist::Dictionary {
+    let start = raw_profile
+        .windows(b"<?xml".len())
+        .position(|w| w == b"<?xml")
+        .or_else(|| raw_profile.windows(b"<plist".len()).position(|w| w == b"<plist"));
+    let end = raw_profile
+        .windows(b"</plist>".len())
+        .rposition(|w| w == b"</plist>")
+        .map(|i| i + b"</plist>".len());
+
+    if let (Some(s), Some(e)) = (start, end) {
+        if e > s {
+            if let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes(&raw_profile[s..e]) {
+                if let Some(ent) = dict.get("Entitlements").and_then(|v| v.as_dictionary()) {
+                    return ent.clone();
+                }
+            }
+        }
+    }
+    plist::Dictionary::new()
+}
+
 pub async fn run_sideload_job(
     store: Arc<JobStore>,
     job_id: String,
@@ -398,7 +431,7 @@ async fn run_sideload_inner(
     }
 
     // 2. Fall back to full Apple GrandSlam SRP + interactive 2FA login and cache fresh SPD.
-    let dev_session = match dev_session_opt {
+    let mut dev_session = match dev_session_opt {
         Some(sess) => sess,
         None => {
             let anisette_provider = RemoteV3AnisetteProvider::new(
@@ -447,26 +480,12 @@ async fn run_sideload_inner(
         }
     };
 
-    let mut sideloader = SideloaderBuilder::<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox>::new(
-        dev_session,
-        apple_id.clone(),
-    )
-    .team_selection(TeamSelection::First)
-    .max_certs_behavior(MaxCertsBehavior::Revoke)
-    .extensions_behavior(ExtensionsBehaviorSelection::Fixed(
-        ExtensionsBehavior::ReuseMain,
-    ))
-    .storage(Box::new(FsStorage::new(cert_store_dir)))
-    .machine_name(machine_name)
-    .delete_app_after_install(true)
-    .build();
-
     store.update(
         job_id,
         Some("sign"),
-        Some(44),
+        Some(40),
         Some(format!(
-            "Starting iOS Heartbeat & signing {} via local VPN ({device_ip})...",
+            "Starting iOS Heartbeat & preparing {} via local VPN ({device_ip})...",
             ipa_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -478,36 +497,273 @@ async fn run_sideload_inner(
     // so iOS 17–27 does not tear down Lockdown child services mid-transfer.
     let _heartbeat = start_heartbeat_guard(&provider).await?;
 
+    let device_info = IdeviceInfo::from_device(&provider)
+        .await
+        .map_err(|e| format!("Failed to read device info over LocalDevVPN: {e:?}"))?;
+
+    let teams = dev_session
+        .list_teams()
+        .await
+        .map_err(|e| format!("Failed to list Apple Developer teams: {e}"))?;
+    let team = teams
+        .into_iter()
+        .next()
+        .ok_or_else(|| "No Apple Developer teams available on this account".to_string())?;
+
+    dev_session
+        .ensure_device_registered(&team, &device_info.name, &device_info.udid, None)
+        .await
+        .map_err(|e| format!("Failed to register iPhone with Apple Developer Portal: {e}"))?;
+
+    let storage = FsStorage::new(cert_store_dir);
+    let max_certs_behavior: MaxCertsBehavior<MaxCertsCallbackBox> = MaxCertsBehavior::Revoke;
+    let cert_identity = CertificateIdentity::retrieve(
+        &machine_name,
+        &apple_id,
+        &mut dev_session,
+        &team,
+        &storage,
+        &max_certs_behavior,
+    )
+    .await
+    .map_err(|e| format!("Failed to retrieve signing certificate: {e}"))?;
+
+    store.update(
+        job_id,
+        Some("provision"),
+        Some(48),
+        Some("Signing certificate ready — resolving App ID & provisioning profile...".to_string()),
+    );
+
+    let mut app = Application::new(ipa_path.clone())
+        .map_err(|e| format!("Failed to extract IPA bundle: {e}"))?;
+    let special = app.get_special_app();
+    let main_bundle_id = app
+        .main_bundle_id()
+        .map_err(|e| format!("Failed to read CFBundleIdentifier from IPA: {e}"))?;
+    let main_app_name = app
+        .main_app_name()
+        .map_err(|e| format!("Failed to read app name from IPA: {e}"))?;
+
+    // Case-insensitive App ID lookup: Apple's Developer Portal enforces case-insensitive uniqueness
+    // while SignForge PC registers lowercase `.teamid` suffixes (e.g. `com.app.q6jupzxd56`). Matching
+    // case-insensitively reuses existing App IDs cleanly (preventing DeveloperError 9401) AND ensures
+    // exact case-preserving in-place renewal on iOS without data loss or duplicate icons!
+    let team_suffix = format!(".{}", team.team_id);
+    let base_bundle_id = if main_bundle_id
+        .to_ascii_lowercase()
+        .ends_with(&team_suffix.to_ascii_lowercase())
+    {
+        main_bundle_id[..main_bundle_id.len() - team_suffix.len()].to_string()
+    } else {
+        main_bundle_id.clone()
+    };
+    let expected_ci = format!("{}.{}", base_bundle_id, team.team_id);
+
+    let existing_ids = dev_session
+        .list_app_ids(&team, None)
+        .await
+        .map_err(|e| format!("Failed to list Apple App IDs: {e}"))?;
+
+    let mut main_app_id = if let Some(found) = existing_ids
+        .app_ids
+        .iter()
+        .find(|id| id.identifier.eq_ignore_ascii_case(&expected_ci))
+    {
+        store.update(
+            job_id,
+            Some("provision"),
+            Some(52),
+            Some(format!("Matched existing App ID '{}' for in-place renewal", found.identifier)),
+        );
+        found.clone()
+    } else {
+        let new_id = format!("{}.{}", base_bundle_id, team.team_id.to_lowercase());
+        store.update(
+            job_id,
+            Some("provision"),
+            Some(52),
+            Some(format!("Registering new App ID '{new_id}'...")),
+        );
+        dev_session
+            .add_app_id(&team, &main_app_name, &new_id, None)
+            .await
+            .map_err(|e| format!("Failed to register Apple App ID '{new_id}': {e}"))?
+    };
+
+    let main_app_id_str = main_app_id.identifier.clone();
+
+    // Update main bundle + all PlugIns extensions cleanly (even if an extension had a prior prefix)
+    for ext in app.bundle.app_extensions_mut().iter_mut() {
+        if let Some(ext_id) = ext.bundle_identifier().map(str::to_string) {
+            let new_ext_id = if ext_id.starts_with(&main_bundle_id) && ext_id.len() > main_bundle_id.len() {
+                format!("{}{}", main_app_id_str, &ext_id[main_bundle_id.len()..])
+            } else if let Some(last_seg) = ext_id.rsplit('.').next() {
+                format!("{main_app_id_str}.{last_seg}")
+            } else {
+                format!("{main_app_id_str}.ext")
+            };
+            ext.set_bundle_identifier(&new_ext_id);
+        }
+    }
+    app.bundle.set_bundle_identifier(&main_app_id_str);
+
+    // Case-insensitive App Group resolution (reuses SignForge PC's lowercase group if present)
+    let preferred_group = format!("group.{main_app_id_str}");
+    let fallback_ss_group = format!("group.com.SideStore.SideStore.{}", team.team_id);
+    let existing_groups = dev_session
+        .list_app_groups(&team, None)
+        .await
+        .map_err(|e| format!("Failed to list Apple App Groups: {e}"))?;
+
+    let app_group = if let Some(found) = existing_groups
+        .iter()
+        .find(|g| g.identifier.eq_ignore_ascii_case(&preferred_group))
+    {
+        found.clone()
+    } else if Some(SpecialApp::SideStoreLc) == special {
+        if let Some(found_ss) = existing_groups
+            .iter()
+            .find(|g| g.identifier.eq_ignore_ascii_case(&fallback_ss_group))
+        {
+            found_ss.clone()
+        } else {
+            dev_session
+                .add_app_group(&team, &main_app_name, &preferred_group, None)
+                .await
+                .map_err(|e| format!("Failed to register Apple App Group '{preferred_group}': {e}"))?
+        }
+    } else {
+        dev_session
+            .add_app_group(&team, &main_app_name, &preferred_group, None)
+            .await
+            .map_err(|e| format!("Failed to register Apple App Group '{preferred_group}': {e}"))?
+    };
+
+    main_app_id
+        .ensure_group_feature(&mut dev_session, &team)
+        .await
+        .map_err(|e| format!("Failed to enable App Groups feature on App ID: {e}"))?;
+
+    dev_session
+        .assign_app_group(&team, &app_group, &main_app_id, None)
+        .await
+        .map_err(|e| format!("Failed to assign App Group '{}': {e}", app_group.identifier))?;
+
+    if req.increased_memory_limit {
+        let _ = dev_session
+            .add_increased_memory_limit(&team, &main_app_id)
+            .await;
+    }
+
+    app.apply_special_app_behavior(
+        &special,
+        &app_group.identifier,
+        &cert_identity,
+        Some(pairing_bytes.as_slice()),
+        Some(&device_info.udid),
+    )
+    .await
+    .map_err(|e| format!("Failed to prepare app container metadata: {e}"))?;
+
+    let main_provisioning_profile = dev_session
+        .download_team_provisioning_profile(&team, &main_app_id, None)
+        .await
+        .map_err(|e| format!("Failed to download provisioning profile: {e}"))?;
+
+    let main_entitlements = extract_profile_entitlements(main_provisioning_profile.encoded_profile.as_ref());
+    let mut provisioning_profiles: Vec<(String, Profile, plist::Dictionary)> = app
+        .bundle
+        .app_extensions()
+        .iter()
+        .map(|ext| {
+            (
+                ext.bundle_identifier().unwrap_or_default().to_string(),
+                main_provisioning_profile.clone(),
+                main_entitlements.clone(),
+            )
+        })
+        .collect();
+
+    app.bundle
+        .write_info()
+        .map_err(|e| format!("Failed writing main Info.plist: {e}"))?;
+    for ext in app.bundle.app_extensions_mut() {
+        ext.write_info()
+            .map_err(|e| format!("Failed writing extension Info.plist: {e}"))?;
+    }
+    for fw in app.bundle.frameworks_mut() {
+        fw.write_info()
+            .map_err(|e| format!("Failed writing framework Info.plist: {e}"))?;
+    }
+
+    store.update(
+        job_id,
+        Some("sign"),
+        Some(58),
+        Some(format!("Signing {main_app_id_str} with Apple Development certificate...")),
+    );
+
     let store_prog = store.clone();
     let job_id_prog = job_id.to_string();
-    let progress_cb = move |fraction: f32| {
+    let sign_cb = move |fraction: f32| {
         let s = store_prog.clone();
         let jid = job_id_prog.clone();
         async move {
-            let pct = (45.0 + fraction.clamp(0.0, 1.0) * 50.0) as u8;
-            let stage = if fraction < 0.6 { "sign" } else { "install" };
-            s.update(
-                &jid,
-                Some(stage),
-                Some(pct),
-                Some(format!("On-device signing progress: {}%", (fraction * 100.0) as u8)),
-            );
+            let pct = (58.0 + fraction.clamp(0.0, 1.0) * 14.0) as u8;
+            s.update(&jid, Some("sign"), Some(pct), None);
         }
     };
 
-    sideloader
-        .install_app(
-            &provider,
-            ipa_path.clone(),
-            req.increased_memory_limit,
-            Some(progress_cb),
-            Some(pairing_bytes.as_slice()),
-        )
-        .await
-        .map_err(|e| format!("On-device sign & install failed: {e:?}"))?;
+    sideload_sign::sign(
+        &mut app,
+        &cert_identity,
+        &main_provisioning_profile,
+        &mut provisioning_profiles,
+        &special,
+        &team,
+        Some(sign_cb),
+    )
+    .await
+    .map_err(|e| format!("On-device code signing failed: {e}"))?;
+
+    store.update(
+        job_id,
+        Some("install"),
+        Some(74),
+        Some(format!("Uploading & installing {main_app_id_str} over LocalDevVPN ({device_ip})...")),
+    );
+
+    let store_inst = store.clone();
+    let job_id_inst = job_id.to_string();
+    let last_pct = Arc::new(Mutex::new(0u64));
+    let install_res = sideload_install::install_app(&provider, &app.bundle.bundle_dir, move |pct| {
+        let mapped = (74 + (pct.min(100) * 24 / 100)) as u8;
+        let should_log = if let Ok(mut guard) = last_pct.lock() {
+            if pct >= *guard + 20 || pct == 100 {
+                *guard = pct;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let log_line = if should_log {
+            Some(format!("iOS install progress: {pct}%"))
+        } else {
+            None
+        };
+        store_inst.update(&job_id_inst, Some("install"), Some(mapped), log_line);
+    })
+    .await;
+
+    let _ = std::fs::remove_dir_all(&app.bundle.bundle_dir);
+
+    install_res.map_err(|e| format!("On-device install failed: {e:?}"))?;
 
     Ok(format!(
-        "Successfully signed and installed {} on-device (Zero-PC mode)",
+        "Successfully signed and installed {} ({main_app_id_str}) on-device (Zero-PC mode)",
         ipa_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
