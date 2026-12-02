@@ -509,7 +509,7 @@ def sign_ipa_sync(
             ephemeral_pem, has_wwdr = _export_p12_to_ephemeral_pem(
                 Path(p12_path), p12_password, work_dir / "signing.pem"
             )
-            cmd = [
+            base_sign_flags = [
                 binary,
                 "sign",
                 "--pem-file",
@@ -523,16 +523,53 @@ def sign_ipa_sync(
                     os.chmod(wwdr_copy, 0o666)
                 except OSError:
                     pass
-                cmd.extend(["--pem-file", wwdr_copy.name])
+                base_sign_flags.extend(["--pem-file", wwdr_copy.name])
 
             if team_id:
-                cmd.extend(["--team-name", team_id])
+                base_sign_flags.extend(["--team-name", team_id])
+
+            # IMPORTANT: rcodesign 0.29.0 preserves stale Slot 7 DER entitlements on nested .appex bundles
+            # during recursive signing, causing iOS installd 0xe8008015 rejections!
+            # Sign each nested .appex FIRST as a primary bundle so BOTH Slot 5 XML & Slot 7 DER are freshly
+            # generated, then sign the parent .app with `--exclude <rel_ext>` so parent CodeResources seals
+            # the freshly signed extension untouched!
+            for rel_ext_in_app, ext_ent_path, ext_dir, _ in scoped_ext_entitlements:
+                rel_ext_from_work = ext_dir.relative_to(work_dir).as_posix()
+                ext_cmd = [
+                    *base_sign_flags,
+                    "--entitlements-xml-file",
+                    ext_ent_path.name,
+                    "--timestamp-url",
+                    "none",
+                    rel_ext_from_work,
+                ]
+                _log(f"Signing nested extension {rel_ext_in_app} with dedicated entitlements (Slot 5 + Slot 7 DER)")
+                try:
+                    ext_proc = subprocess.run(
+                        ext_cmd,
+                        cwd=str(work_dir),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=120,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise SigningError(f"rcodesign timed out signing nested extension {rel_ext_in_app}") from exc
+                except OSError as exc:
+                    raise SigningError(f"Failed to launch rcodesign for {rel_ext_in_app}: {exc}") from exc
+                if ext_proc.returncode != 0:
+                    err_tail = (ext_proc.stderr or ext_proc.stdout or "").strip()[-800:]
+                    raise SigningError(
+                        f"rcodesign failed signing nested extension {rel_ext_in_app} (exit {ext_proc.returncode}): {err_tail}"
+                    )
 
             # IMPORTANT: Pass colon-free relative filename with cwd=work_dir so Windows drive letters (C:)
             # never trigger rcodesign's <scope>:<value> parser (which otherwise omits Slot 5 & Slot 7!).
-            cmd.extend(["--entitlements-xml-file", entitlements_path.name])
-            for rel_ext_in_app, ext_ent_path, _, _ in scoped_ext_entitlements:
-                cmd.extend(["--entitlements-xml-file", f"{rel_ext_in_app}:{ext_ent_path.name}"])
+            cmd = [*base_sign_flags, "--entitlements-xml-file", entitlements_path.name]
+            for rel_ext_in_app, _, _, _ in scoped_ext_entitlements:
+                cmd.extend(["--exclude", rel_ext_in_app])
             cmd.extend(["--timestamp-url", "none", rel_app_dir])
         else:
             # Stage short ASCII local copies for zsign to avoid Windows non-ASCII / long-path failures,
