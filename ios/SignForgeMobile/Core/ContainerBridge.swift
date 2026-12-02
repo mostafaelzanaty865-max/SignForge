@@ -486,21 +486,25 @@ enum ContainerBridge {
 
     /// Relaunches the host LiveContainer process (optionally delivering a `__PayloadURL` like a local `.ipa` or `signforge://install?url=...`).
     private static func relaunchHostContainer(payloadURL: URL?, classicMode: UInt) {
+        // 1. Optional FrontBoard __PayloadURL handoff (for direct local IPA or URL install into Container)
         if let payloadURL = payloadURL,
            let hostBundleId = hostMainBundle()?.bundleIdentifier,
            let wsClass = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
            let cfgClass = NSClassFromString("_LSOpenConfiguration") as? NSObject.Type {
             let defSel = NSSelectorFromString("defaultWorkspace")
+            let setFbSel = NSSelectorFromString("setFrontBoardOptions:")
+            let openSel = NSSelectorFromString("openApplicationWithBundleIdentifier:configuration:completionHandler:")
             if wsClass.responds(to: defSel),
-               let workspace = wsClass.perform(defSel)?.takeUnretainedValue() as? NSObject {
+               let workspace = wsClass.perform(defSel)?.takeUnretainedValue() as? NSObject,
+               workspace.responds(to: openSel) {
                 let config = cfgClass.init()
-                let fbOpts: NSDictionary = ["__PayloadURL": payloadURL]
-                config.setValue(fbOpts, forKey: "frontBoardOptions")
+                if config.responds(to: setFbSel),
+                   let imp = class_getMethodImplementation(type(of: workspace), openSel) {
+                    let fbOpts: NSDictionary = ["__PayloadURL": payloadURL]
+                    config.setValue(fbOpts, forKey: "frontBoardOptions")
 
-                let openSel = NSSelectorFromString("openApplicationWithBundleIdentifier:configuration:completionHandler:")
-                typealias CompletionBlock = @convention(block) (Bool, NSError?) -> Void
-                typealias OpenFn = @convention(c) (AnyObject, Selector, NSString, AnyObject, AnyObject) -> Void
-                if let imp = class_getMethodImplementation(type(of: workspace), openSel) {
+                    typealias CompletionBlock = @convention(block) (Bool, NSError?) -> Void
+                    typealias OpenFn = @convention(c) (AnyObject, Selector, NSString, AnyObject, AnyObject) -> Void
                     let fn = unsafeBitCast(imp, to: OpenFn.self)
                     let block: CompletionBlock = { _, _ in
                         Darwin.raise(SIGKILL)
@@ -515,17 +519,29 @@ enum ContainerBridge {
             }
         }
 
-        if let lcUtils = NSClassFromString("LCSharedUtils") as? NSObject.Type {
-            let sel = NSSelectorFromString("launchToGuestAppWithClassicMode:")
-            if let metaCls = object_getClass(lcUtils),
-               let imp = class_getMethodImplementation(metaCls, sel) {
-                typealias LaunchFn = @convention(c) (AnyObject, Selector, UInt) -> Bool
-                let fn = unsafeBitCast(imp, to: LaunchFn.self)
-                _ = fn(lcUtils as AnyObject, sel, classicMode)
+        // 2. Host Container relaunch via LCSharedUtils — always check responds(to:) first so we never hit _objc_msgForward!
+        if let lcUtils = NSClassFromString("LCSharedUtils") as? NSObject.Type,
+           let metaCls = object_getClass(lcUtils) {
+            let classicSel = NSSelectorFromString("launchToGuestAppWithClassicMode:")
+            if lcUtils.responds(to: classicSel),
+               let imp = class_getMethodImplementation(metaCls, classicSel) {
+                typealias ClassicLaunchFn = @convention(c) (AnyObject, Selector, UInt) -> Bool
+                let fn = unsafeBitCast(imp, to: ClassicLaunchFn.self)
+                _ = fn(lcUtils as AnyObject, classicSel, classicMode)
+                return
+            }
+
+            let legacySel = NSSelectorFromString("launchToGuestApp")
+            if lcUtils.responds(to: legacySel),
+               let imp = class_getMethodImplementation(metaCls, legacySel) {
+                typealias LegacyLaunchFn = @convention(c) (AnyObject, Selector) -> Bool
+                let fn = unsafeBitCast(imp, to: LegacyLaunchFn.self)
+                _ = fn(lcUtils as AnyObject, legacySel)
                 return
             }
         }
 
+        // 3. Safe fallback: clean exit so tapping SignForge reopens the selected Container target
         Darwin.exit(0)
     }
 }
