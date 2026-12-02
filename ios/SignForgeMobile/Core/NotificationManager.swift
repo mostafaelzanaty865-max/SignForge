@@ -188,8 +188,9 @@ actor NtfyRelayService {
         for app in apps {
             guard let cfg = configs[app.folderName], !cfg.ntfyUrl.isEmpty else { continue }
             let folder = app.folderName
-            let task = Task { [weak self] in
-                await self?.runStreamLoop(for: app)
+            let task = Task<Void, Never> { [weak self] in
+                guard let self = self else { return }
+                await self.runStreamLoop(for: app)
             }
             streamTasks[folder] = task
         }
