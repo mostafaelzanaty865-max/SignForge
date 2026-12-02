@@ -18,12 +18,20 @@
 
 ## Screenshots
 
+### Native iOS App (`SignForge-AllInOne` v1.4.0 — iOS 15–27)
+
+| 7-Day Shield & Multi-App | 3-Tier Zero-Delay Alerts | System Doctor & Anisette | العربية (RTL) — درع التجديد |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/ios-shield-en.png" alt="SignForge iOS 7-Day Shield and LiveProcess Multi-App" width="205" /> | <img src="docs/screenshots/ios-notifications-en.png" alt="SignForge iOS 3-Tier Zero-Delay Container Notifications" width="205" /> | <img src="docs/screenshots/ios-settings-en.png" alt="SignForge iOS System Doctor and Anisette v3 Benchmark" width="205" /> | <img src="docs/screenshots/ios-shield-ar.png" alt="SignForge iOS Arabic RTL Renewal Shield" width="205" /> |
+
+### Windows Desktop Studio (v1.4.0 — Windows x64)
+
 | 7-Day Renewal Shield (EN) | Zero-PC & Companion Bridge Lab |
 | :---: | :---: |
 | ![7-Day Renewal Shield](docs/screenshots/shield-en.png) | ![Zero-PC Lab](docs/screenshots/zeropc-en.png) |
 
 <details open>
-<summary><strong>Full Native Arabic Interface (RTL) — الواجهة العربية الكاملة</strong></summary>
+<summary><strong>Full Native Arabic Desktop Interface (RTL) — واجهة الكمبيوتر العربية الكاملة</strong></summary>
 <br />
 
 ![SignForge Arabic RTL](docs/screenshots/shield-ar.png)

@@ -25,11 +25,19 @@ Normally, a container host can only run one guest app process at a time. Startin
    - اضغط قائمة **`•••`** جنب التطبيق ← اختار **«تحويل لتطبيق مشترك (Shared)»** *(مرة واحدة فقط — بينقل ملفات وبيانات التطبيق بأمان بدون ما تفقد تسجيل الدخول)*.
 4. اضغط زرار **«متعدد / Multi»** على التطبيق الأول (أو فعّل خيار **«فتح تطبيقات الحاوية بوضع النوافذ المتعددة تلقائياً»**)، ثم افتح التطبيق التاني — الاتنين هيفضلوا شغالين مع بعض في نفس الوقت داخل نفس الـ Slot الواحد!
 
+| English (`LiveProcess Ready`) | العربية (`درع التجديد`) |
+| :---: | :---: |
+| <img src="screenshots/ios-shield-en.png" alt="LiveProcess Multi-App in SignForge iOS" width="240" /> | <img src="screenshots/ios-shield-ar.png" alt="SignForge iOS Arabic RTL Shield" width="240" /> |
+
 ---
 
 ## 2. Zero-Delay 3-Tier Container Notifications
 
 Apple restricts remote **APNs** push entitlements to paid Apple Developer accounts (`$99/yr`) and strips them from Free Personal Team provisioning profiles. SignForge v1.4.0 solves this with a **3-Tier Zero-Delay Notification Engine**:
+
+<p align="center">
+  <img src="screenshots/ios-notifications-en.png" alt="SignForge 3-Tier Zero-Delay Container Notifications Sheet" width="260" />
+</p>
 
 ### Tier 1 — Native Container Local Hooks + TweakLoader (`< 50ms`)
 - Open any Container app's **Alerts (`إشعارات`)** sheet in SignForge and toggle **Enable Notification Hooks + TweakLoader**.
