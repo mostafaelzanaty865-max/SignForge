@@ -7,6 +7,7 @@ import UIKit
 struct ShieldTabView: View {
     @EnvironmentObject private var store: AppStore
     @State private var appPendingDelete: ContainerAppItem?
+    @State private var appForNotifications: ContainerAppItem?
 
     var body: some View {
         let l10n = store.l10n
@@ -111,6 +112,10 @@ struct ShieldTabView: View {
                     )
                 )
             }
+            .sheet(item: $appForNotifications) { target in
+                ContainerNotificationsSheet(app: target)
+                    .environmentObject(store)
+            }
         }
         .navigationViewStyle(.stack)
     }
@@ -182,6 +187,10 @@ struct ShieldTabView: View {
                             onHomeIcon: {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 store.addHomeScreenIcon(for: app)
+                            },
+                            onNotify: {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                appForNotifications = app
                             },
                             onDelete: { appPendingDelete = app }
                         )
@@ -382,34 +391,37 @@ private struct ContainerAppRow: View {
     let l10n: L10n
     let onLaunch: () -> Void
     let onHomeIcon: () -> Void
+    let onNotify: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
+        let notifsActive = app.fixLocalNotification && app.fixBackgroundTaskIdentifiers
+
+        HStack(spacing: 10) {
             if let data = app.iconData, let img = UIImage(data: data) {
                 Image(uiImage: img)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
-                    .frame(width: 44, height: 44)
-                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .frame(width: 42, height: 42)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(SFTheme.surfaceRaised)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 42, height: 42)
                     Image(systemName: "app")
-                        .font(.system(size: 18, weight: .medium))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundColor(SFTheme.textSecondary)
                 }
             }
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(app.displayName)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundColor(SFTheme.textPrimary)
                     .lineLimit(1)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Text("v\(app.version)")
                     if app.totalSizeBytes > 0 {
                         Text("· \(l10n.formatBytes(app.totalSizeBytes))")
@@ -423,21 +435,34 @@ private struct ContainerAppRow: View {
                 .lineLimit(1)
             }
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
             Button(action: onLaunch) {
                 Text(l10n.t("تشغيل", "Open"))
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundColor(SFTheme.bg)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 10)
                     .frame(height: 32)
                     .background(SFTheme.textPrimary)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
+            Button(action: onNotify) {
+                Image(systemName: notifsActive ? "bell.fill" : "bell")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundColor(notifsActive ? SFTheme.positive : SFTheme.textSecondary)
+                    .frame(width: 32, height: 32)
+                    .background(SFTheme.surfaceRaised)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(notifsActive ? SFTheme.positive.opacity(0.35) : SFTheme.border, lineWidth: 1)
+                    )
+            }
+
             Button(action: onHomeIcon) {
                 Image(systemName: "plus.app")
-                    .font(.system(size: 15, weight: .regular))
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundColor(SFTheme.textSecondary)
                     .frame(width: 32, height: 32)
                     .background(SFTheme.surfaceRaised)
@@ -450,9 +475,9 @@ private struct ContainerAppRow: View {
 
             Button(action: onDelete) {
                 Image(systemName: "trash")
-                    .font(.system(size: 14, weight: .regular))
+                    .font(.system(size: 13, weight: .regular))
                     .foregroundColor(SFTheme.textMuted)
-                    .frame(width: 30, height: 32)
+                    .frame(width: 26, height: 32)
             }
         }
         .padding(10)
@@ -462,6 +487,132 @@ private struct ContainerAppRow: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(SFTheme.border, lineWidth: 1)
         )
+    }
+}
+
+private struct ContainerNotificationsSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    let app: ContainerAppItem
+
+    @State private var hooksEnabled: Bool
+    @State private var relayUrl: String = ""
+
+    init(app: ContainerAppItem) {
+        self.app = app
+        self._hooksEnabled = State(initialValue: app.fixLocalNotification || app.fixBackgroundTaskIdentifiers)
+    }
+
+    var body: some View {
+        let l10n = store.l10n
+
+        NavigationView {
+            ZStack {
+                SFTheme.bg.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        // 1. Native Container Local Notifications & iOS 27 Background Tasks
+                        VStack(alignment: .leading, spacing: 12) {
+                            Toggle(isOn: $hooksEnabled) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(l10n.t("إشعارات الحاوية ومهام الخلفية (iOS 27)", "Container notifications & background tasks"))
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(SFTheme.textPrimary)
+                                    Text(l10n.t("يفعّل fixLocalNotification وfixBackgroundTaskIdentifiers لهذا التطبيق داخل الحاوية", "Enables fixLocalNotification & fixBackgroundTaskIdentifiers in LCAppInfo.plist"))
+                                        .font(.system(size: 12, weight: .regular))
+                                        .foregroundColor(SFTheme.textMuted)
+                                }
+                            }
+                            .tint(SFTheme.positive)
+                            .onChange(of: hooksEnabled) { newVal in
+                                Task { await store.toggleContainerNotifications(for: app, enabled: newVal) }
+                            }
+
+                            Button {
+                                store.sendTestContainerNotification(for: app)
+                            } label: {
+                                Text(l10n.t("إرسال إشعار تجريبي (يفتح التطبيق عند الضغط)", "Send test notification (tap to launch app)"))
+                            }
+                            .buttonStyle(SFSecondaryButtonStyle(height: 40))
+                        }
+                        .sfCard()
+
+                        // 2. Smart Push Relay (ntfy.sh / Webhook -> Tap-to-Open Container App)
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(l10n.t("جسر الإشعارات الذكي (ntfy / Webhook)", "Smart Notification Relay (ntfy / Webhook)"))
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(SFTheme.textPrimary)
+
+                            Text(
+                                l10n.t(
+                                    "اربط قناة ntfy.sh أو خادمك الخاص ليصلك إشعار حقيقي يفتح \(app.displayName) مباشرة عند الضغط عليه",
+                                    "Connect an ntfy.sh topic or JSON relay so incoming alerts open \(app.displayName) directly on tap"
+                                )
+                            )
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundColor(SFTheme.textSecondary)
+
+                            TextField("https://ntfy.sh/my-private-topic", text: $relayUrl)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .keyboardType(.URL)
+                                .font(.system(size: 13, weight: .regular, design: .monospaced))
+                                .foregroundColor(SFTheme.textPrimary)
+                                .padding(.horizontal, 12)
+                                .frame(height: 40)
+                                .background(SFTheme.surfaceRaised)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(SFTheme.border, lineWidth: 1)
+                                )
+
+                            Button {
+                                Task { await store.saveContainerNotificationRelay(for: app, ntfyUrl: relayUrl) }
+                            } label: {
+                                Text(l10n.t("حفظ وفحص الإشعارات الآن", "Save & poll relay now"))
+                            }
+                            .buttonStyle(SFPrimaryButtonStyle())
+                        }
+                        .sfCard()
+
+                        // 3. Honest Remote APNs Advice for Social / Chat Apps on Free Apple ID
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(l10n.t("معلومة مهمة لإشعارات السوشيال شات (بحساب مجاني)", "Remote push tip for Free Apple IDs"))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(SFTheme.textPrimary)
+
+                            Text(
+                                l10n.t(
+                                    "أبل تمنع إشعارات الخادم الفورية (APNs) على الحسابات المجانية. أفضل حيلة مجانية لتطبيقات مثل Telegram/AyuGram وInstagram وYouTube وX هي تثبيت النسخة الرسمية من App Store وإخفائها في مكتبة التطبيقات لتستلم الإشعارات الفورية، بينما تستخدم النسخة المعدّلة يومياً من أيقونتها على الشاشة الرئيسية.",
+                                    "Apple blocks remote APNs tokens on Free Apple IDs. For instant push banners in Telegram/AyuGram, Instagram, YouTube, or X, keep the free App Store app signed in and hidden in App Library for instant notifications while using your Container app from its Home Screen icon."
+                                )
+                            )
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundColor(SFTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .sfCard()
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle(app.displayName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button(l10n.t("تم", "Done")) {
+                        dismiss()
+                    }
+                    .foregroundColor(SFTheme.textPrimary)
+                }
+            }
+            .onAppear {
+                relayUrl = store.relayUrl(for: app)
+            }
+        }
+        .navigationViewStyle(.stack)
     }
 }
 

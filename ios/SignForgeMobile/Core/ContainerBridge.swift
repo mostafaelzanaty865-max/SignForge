@@ -27,6 +27,21 @@ enum ContainerBridge {
         return ud
     }
 
+    /// Returns the actual host bundle identifier (e.g. `com.signforge.allinone.q6jupzxd56`).
+    static var hostBundleIdentifier: String? {
+        hostMainBundle()?.bundleIdentifier ?? Bundle.main.bundleIdentifier
+    }
+
+    /// Strips a trailing 10-character Apple Team ID suffix (e.g. `.q6jupzxd56`) so Zero-PC renewal matches in-place.
+    static func stripTeamIdSuffix(from bundleId: String) -> String {
+        let parts = bundleId.split(separator: ".")
+        if parts.count >= 3, let last = parts.last, last.count == 10,
+           last.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+            return parts.dropLast().joined(separator: ".")
+        }
+        return bundleId
+    }
+
     /// Access LiveContainer's real host main bundle (`NSUserDefaults.lcMainBundle`).
     private static func hostMainBundle() -> Bundle? {
         let sel = NSSelectorFromString("lcMainBundle")
@@ -128,12 +143,12 @@ enum ContainerBridge {
         }
 
         let immutableRoots = roots
-        var discovered: [(folderName: String, appURL: URL, dataRoot: URL, isShared: Bool, displayName: String, bundleId: String, version: String, dataUUID: String?, iconPath: String?, classicMode: UInt, sizeBytes: Int64)] = []
+        var discovered: [(folderName: String, appURL: URL, dataRoot: URL, isShared: Bool, displayName: String, bundleId: String, version: String, dataUUID: String?, iconPath: String?, classicMode: UInt, sizeBytes: Int64, fixLocalNotif: Bool, fixBgTasks: Bool)] = []
         var seenFolders = Set<String>()
 
         let scanSnapshot = await Task.detached(priority: .utility) {
             let fm = FileManager.default
-            var rawItems: [(String, URL, URL, Bool, String, String, String, String?, String?, UInt, Int64)] = []
+            var rawItems: [(String, URL, URL, Bool, String, String, String, String?, String?, UInt, Int64, Bool, Bool)] = []
             var seen = Set<String>()
 
             for (appsDir, dataRoot, isShared) in immutableRoots {
@@ -164,6 +179,8 @@ enum ContainerBridge {
                         ?? (info["CFBundleVersion"] as? String)
                         ?? "1.0"
                     let dataUUID = lcInfo["LCDataUUID"] as? String
+                    let fixLocalNotif = (lcInfo["fixLocalNotification"] as? Bool) ?? false
+                    let fixBgTasks = (lcInfo["fixBackgroundTaskIdentifiers"] as? Bool) ?? false
 
                     var classicMode: UInt = 0
                     if (lcInfo["classicMode"] as? Bool) == true,
@@ -179,7 +196,7 @@ enum ContainerBridge {
                         totalSize += Self.fastDirectorySize(dURL)
                     }
 
-                    rawItems.append((folderName, appURL, dataRoot, isShared, displayName, bundleId, version, dataUUID, iconPath, classicMode, totalSize))
+                    rawItems.append((folderName, appURL, dataRoot, isShared, displayName, bundleId, version, dataUUID, iconPath, classicMode, totalSize, fixLocalNotif, fixBgTasks))
                 }
             }
             return rawItems
@@ -188,7 +205,7 @@ enum ContainerBridge {
         for row in scanSnapshot {
             if seenFolders.contains(row.0) { continue }
             seenFolders.insert(row.0)
-            discovered.append((row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10))
+            discovered.append((row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10, row.11, row.12))
         }
 
         var results: [ContainerAppItem] = []
@@ -213,7 +230,9 @@ enum ContainerBridge {
                     totalSizeBytes: item.sizeBytes,
                     iconData: iconData,
                     isShared: item.isShared,
-                    classicMode: item.classicMode
+                    classicMode: item.classicMode,
+                    fixLocalNotification: item.fixLocalNotif,
+                    fixBackgroundTaskIdentifiers: item.fixBgTasks
                 )
             )
         }
@@ -331,6 +350,21 @@ enum ContainerBridge {
             identifierSuffix: app.bundleId,
             completion: completion
         )
+    }
+
+    /// Enables or disables LiveContainer's native local notification & iOS 26/27 background task hooks for a guest app.
+    static func setContainerNotifications(for app: ContainerAppItem, enabled: Bool) -> Bool {
+        let plistURL = URL(fileURLWithPath: app.bundlePath).appendingPathComponent("LCAppInfo.plist")
+        var dict = (NSDictionary(contentsOf: plistURL) as? [String: Any]) ?? [:]
+        dict["fixLocalNotification"] = enabled
+        dict["fixBackgroundTaskIdentifiers"] = enabled
+        do {
+            let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+            try data.write(to: plistURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Deletes a Container app bundle cleanly.

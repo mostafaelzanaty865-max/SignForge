@@ -238,10 +238,11 @@ final class AppStore: ObservableObject {
                 isError: false
             )
         }
-        ContainerBridge.refreshHostSideStoreIconCacheIfNeeded(currentVersion: "1.2.0")
+        ContainerBridge.refreshHostSideStoreIconCacheIfNeeded(currentVersion: "1.2.2")
         importAutoPushedFilesFromDocuments()
         await refreshPairingValidation()
         await refreshContainerApps()
+        await pollContainerNotificationRelays()
         await refreshHybridState()
         await refreshAllSources()
     }
@@ -412,6 +413,53 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func toggleContainerNotifications(for app: ContainerAppItem, enabled: Bool) async {
+        if ContainerBridge.setContainerNotifications(for: app, enabled: enabled) {
+            NotificationManager.requestPermission()
+            await refreshContainerApps()
+            showBanner(
+                enabled
+                    ? l10n.t("تم تفعيل إشعارات الحاوية ومهام الخلفية لتطبيق \(app.displayName)", "Enabled Container notifications & iOS 27 background tasks for \(app.displayName)")
+                    : l10n.t("تم إيقاف إشعارات الحاوية لتطبيق \(app.displayName)", "Disabled Container notification hooks for \(app.displayName)"),
+                isError: false
+            )
+        } else {
+            showBanner(l10n.t("تعذّر تعديل إعدادات الإشعارات في الحاوية", "Could not update Container notification flags"), isError: true)
+        }
+    }
+
+    func relayUrl(for app: ContainerAppItem) -> String {
+        NotificationManager.loadRelayConfigs()[app.folderName]?.ntfyUrl ?? ""
+    }
+
+    func saveContainerNotificationRelay(for app: ContainerAppItem, ntfyUrl: String) async {
+        NotificationManager.requestPermission()
+        NotificationManager.saveRelayConfig(folderName: app.folderName, ntfyUrl: ntfyUrl)
+        let delivered = await NotificationManager.pollConfiguredRelays(for: [app])
+        let clean = ntfyUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty {
+            showBanner(l10n.t("تم مسح رابط جسر الإشعارات", "Cleared notification relay URL"), isError: false)
+        } else if delivered > 0 {
+            showBanner(l10n.t("تم الربط واستلام \(delivered) إشعار جديد", "Relay saved — delivered \(delivered) notification(s)"), isError: false)
+        } else {
+            showBanner(l10n.t("تم حفظ جسر الإشعارات لتطبيق \(app.displayName)", "Saved notification relay for \(app.displayName)"), isError: false)
+        }
+    }
+
+    func sendTestContainerNotification(for app: ContainerAppItem) {
+        NotificationManager.requestPermission()
+        NotificationManager.scheduleContainerTestNotification(for: app, lang: language)
+        showBanner(
+            l10n.t("سيصلك إشعار تجريبي خلال 3 ثوانٍ — اضغط عليه لفتح \(app.displayName) مباشرة", "Test notification arrives in 3s — tap it to open \(app.displayName)"),
+            isError: false
+        )
+    }
+
+    func pollContainerNotificationRelays() async {
+        guard !containerApps.isEmpty else { return }
+        _ = await NotificationManager.pollConfiguredRelays(for: containerApps)
+    }
+
     // MARK: - On-Device IPA Inspector, Studio Patcher & Direct URL Downloader (v1.2.0)
 
     func selectIpa(_ url: URL) {
@@ -566,13 +614,58 @@ final class AppStore: ObservableObject {
 
     // MARK: - Self-Renewal & Home Screen WebClip Shortcut
 
+    /// Ensures an IPA's CFBundleIdentifier matches the exact target app before Zero-PC renewal so it ALWAYS updates
+    /// in-place (preserving 100% of app data & chats and never colliding with another LiveContainer installation).
+    private func prepareIpaForInPlaceRenewal(ipaPath: String, targetInstalledBundleId: String?) async -> String {
+        guard let rawTarget = targetInstalledBundleId, !rawTarget.isEmpty else { return ipaPath }
+        let desiredBaseId = ContainerBridge.stripTeamIdSuffix(from: rawTarget)
+        guard !desiredBaseId.isEmpty else { return ipaPath }
+
+        let meta = await RustCoreBridge.shared.inspectIpa(path: ipaPath)
+        guard meta.ok else { return ipaPath }
+        let currentId = (meta.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let needsIdPatch = currentId.caseInsensitiveCompare(desiredBaseId) != .orderedSame
+        let needsStrip = meta.hasWatchApp
+
+        if !needsIdPatch && !needsStrip {
+            return ipaPath
+        }
+
+        let cacheDir = supportDirectory.appendingPathComponent("renew_cache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let safeOut = desiredBaseId.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+        let outURL = cacheDir.appendingPathComponent("\(safeOut)_inplace.ipa")
+
+        let patched = await RustCoreBridge.shared.patchIpa(
+            sourcePath: ipaPath,
+            outputPath: outURL.path,
+            displayName: nil,
+            bundleId: needsIdPatch ? desiredBaseId : nil,
+            version: nil,
+            minimumOsVersion: nil,
+            enableFileSharing: false,
+            removeSupportedDevices: false,
+            stripPlugins: false,
+            stripWatch: needsStrip
+        )
+        return patched.ok ? patched.outputPath : ipaPath
+    }
+
     func selfRenewSignForge() async {
         let isAllInOne = ContainerBridge.isRunningInsideContainer
         let ipaName = isAllInOne ? "SignForge-AllInOne.ipa" : "SignForge-iOS.ipa"
+        let hostId = ContainerBridge.hostBundleIdentifier
+        let baseHostId = hostId.map { ContainerBridge.stripTeamIdSuffix(from: $0) } ?? ""
         let releaseUrlStr = "https://github.com/mostafaelzanaty865-max/SignForge/releases/latest/download/\(ipaName)"
 
-        if let existing = vaultItems.first(where: { $0.fileName.caseInsensitiveCompare(ipaName) == .orderedSame }) {
-            await startZeroPcSideload(ipaPath: existing.filePath, title: ipaName)
+        if let existing = vaultItems.first(where: { item in
+            let f = item.fileName.lowercased()
+            return f == ipaName.lowercased()
+                || (!baseHostId.isEmpty && f.contains(baseHostId.lowercased()))
+                || (isAllInOne && f.contains("signforge-allinone"))
+        }) {
+            let readyPath = await prepareIpaForInPlaceRenewal(ipaPath: existing.filePath, targetInstalledBundleId: hostId)
+            await startZeroPcSideload(ipaPath: readyPath, title: "SignForge")
             return
         }
 
@@ -597,7 +690,8 @@ final class AppStore: ObservableObject {
             guard let cached = cacheIpaToVault(from: tmpUrl, customName: ipaName) else {
                 throw URLError(.cannotCreateFile)
             }
-            await startZeroPcSideload(ipaPath: cached.path, title: ipaName)
+            let readyPath = await prepareIpaForInPlaceRenewal(ipaPath: cached.path, targetInstalledBundleId: hostId)
+            await startZeroPcSideload(ipaPath: readyPath, title: "SignForge")
         } catch {
             activeJob?.status = "failed"
             activeJob?.stage = "error"
@@ -887,10 +981,19 @@ final class AppStore: ObservableObject {
 
     private func findCachedIpa(forBundleId bundleId: String, displayName: String) -> String? {
         let lowBid = bundleId.lowercased()
+        let baseBid = ContainerBridge.stripTeamIdSuffix(from: bundleId).lowercased()
         let lowName = displayName.lowercased().replacingOccurrences(of: " ", with: "")
+        let isOwnHost = (ContainerBridge.hostBundleIdentifier?.caseInsensitiveCompare(bundleId) == .orderedSame)
+
         return vaultItems.first(where: { item in
             let f = item.fileName.lowercased().replacingOccurrences(of: " ", with: "")
-            return f.contains(lowBid) || (!lowName.isEmpty && f.contains(lowName))
+            if f.contains(lowBid) || (!baseBid.isEmpty && f.contains(baseBid)) {
+                return true
+            }
+            if isOwnHost && (f.contains("signforge-allinone") || f.contains("signforge.allinone")) {
+                return true
+            }
+            return !lowName.isEmpty && f.contains(lowName)
         })?.filePath
     }
 
@@ -1093,8 +1196,9 @@ final class AppStore: ObservableObject {
         var succeeded = 0
         for (idx, app) in queue.enumerated() {
             guard let path = app.cachedLocalIpaPath else { continue }
+            let readyPath = await prepareIpaForInPlaceRenewal(ipaPath: path, targetInstalledBundleId: app.bundleId)
             let batchLabel = queue.count > 1 ? "[\(idx + 1)/\(queue.count)] \(app.displayName)" : app.displayName
-            let ok = await runZeroPcSideloadAndWait(ipaPath: path, title: batchLabel)
+            let ok = await runZeroPcSideloadAndWait(ipaPath: readyPath, title: batchLabel)
             if ok {
                 succeeded += 1
             } else {
@@ -1123,7 +1227,8 @@ final class AppStore: ObservableObject {
         }
 
         if let localPath = app.cachedLocalIpaPath {
-            await startZeroPcSideload(ipaPath: localPath, title: app.displayName)
+            let readyPath = await prepareIpaForInPlaceRenewal(ipaPath: localPath, targetInstalledBundleId: app.bundleId)
+            await startZeroPcSideload(ipaPath: readyPath, title: app.displayName)
         } else {
             showBanner(
                 l10n.t(

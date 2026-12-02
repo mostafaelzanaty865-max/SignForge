@@ -10,6 +10,7 @@ struct SignForgeMobileApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        NotificationManager.installDelegate()
         BackgroundRenewalScheduler.register()
 
         let tabAppearance = UITabBarAppearance()

@@ -270,7 +270,7 @@ struct SettingsTabView: View {
                                 .foregroundColor(SFTheme.textPrimary)
                                 .padding(.bottom, 4)
 
-                            diagRow("Version", "SignForge Mobile v1.2.1")
+                            diagRow("Version", "SignForge Mobile v1.2.2")
                             diagRow("Mode", inContainer ? "All-in-One Container" : "Standalone")
                             if inContainer {
                                 diagRow("JIT-less ZSign", ContainerBridge.hasJitlessCertificate ? "Armed" : "Pending")

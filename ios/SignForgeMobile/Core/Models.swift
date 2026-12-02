@@ -444,6 +444,13 @@ struct ContainerAppItem: Identifiable, Equatable {
     let iconData: Data?
     let isShared: Bool
     let classicMode: UInt
+    let fixLocalNotification: Bool
+    let fixBackgroundTaskIdentifiers: Bool
+}
+
+struct ContainerRelayConfig: Codable, Equatable {
+    var ntfyUrl: String
+    var lastSeenId: String?
 }
 
 // MARK: - Unified App Shield Card (Combines PC Companion + Zero-PC On-Device!)

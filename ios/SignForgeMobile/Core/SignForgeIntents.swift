@@ -109,6 +109,7 @@ enum BackgroundRenewalScheduler {
         let work = Task { @MainActor in
             let store = AppStore.shared
             await store.refreshHybridState()
+            await store.pollContainerNotificationRelays()
             let hasDue = store.apps.contains { ($0.hoursRemaining ?? 999) <= 48 }
             if hasDue && store.activeMode != .offline {
                 await store.renewAllApps()

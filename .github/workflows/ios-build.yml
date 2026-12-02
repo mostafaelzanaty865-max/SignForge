@@ -181,8 +181,8 @@ jobs:
           lc_pl = plistlib.loads(lc_info_p.read_bytes())
           lc_pl["CFBundleDisplayName"] = "SignForge"
           lc_pl["CFBundleName"] = "SignForge"
-          lc_pl["CFBundleShortVersionString"] = "1.2.1"
-          lc_pl["CFBundleVersion"] = "4"
+          lc_pl["CFBundleShortVersionString"] = "1.2.2"
+          lc_pl["CFBundleVersion"] = "5"
           lc_pl.pop("CFBundleIconName", None)
           # Point SpringBoard directly to our unique SFAppIcon PNGs instead of old LiveContainer Assets.car icon
           lc_pl["CFBundleIcons"] = {
