@@ -8,9 +8,13 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-ios:
-    runs-on: macos-latest
+    runs-on: macos-26
     permissions:
       contents: write
     steps:
