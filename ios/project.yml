@@ -30,8 +30,6 @@ targets:
         excludes:
           - "**/*.md"
           - "Info.plist"
-    info:
-      path: SignForgeMobile/Info.plist
     settings:
       base:
         PRODUCT_NAME: SignForgeMobile

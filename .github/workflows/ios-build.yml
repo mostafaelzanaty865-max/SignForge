@@ -93,7 +93,9 @@ jobs:
           file "$APP_DIR/SignForgeMobile"
           lipo -info "$APP_DIR/SignForgeMobile"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_DIR/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Info.plist"
+          BUILT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Info.plist")
+          echo "Built version: $BUILT_VER"
+          test "$BUILT_VER" != "1.0"
 
           echo "=== Packaging SignForge-iOS.ipa ==="
           rm -rf release/ipa_stage
