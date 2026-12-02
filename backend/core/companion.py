@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from .auto_refresh import shield_daemon
 from .config import (
+    APP_VERSION,
     DEFAULT_ANISETTE_SERVERS,
     IPA_VAULT_DIR,
     PAIRINGS_DIR,
@@ -100,29 +101,42 @@ def _detect_local_addresses() -> dict[str, Any]:
 
 
 def _validate_public_https_url(raw_url: str) -> str:
-    """Validate an external repo IPA download URL and block SSRF into private/loopback/link-local hosts."""
+    """Validate an external repo IPA download URL and block SSRF into non-global/private/CGNAT/loopback hosts."""
     clean = (raw_url or "").strip()
     parsed = urlparse(clean)
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError("Repo IPA URL must use https:// with a valid hostname")
-    host = parsed.hostname.lower()
-    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+    host = parsed.hostname.lower().strip(".")
+    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local") or host.endswith(".internal"):
         raise ValueError("Localhost and local network addresses are not permitted")
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            raise ValueError("Private or reserved IP addresses are not permitted")
+        if not ip.is_global:
+            raise ValueError("Private, CGNAT, or reserved IP addresses are not permitted")
+        return clean
     except ValueError as exc:
         if "not permitted" in str(exc):
             raise
+    # Resolve hostname and verify every returned IP is globally routable (blocks DNS rebinding + Tailscale/CGNAT)
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+    except OSError:
+        infos = []
+    for info in infos:
+        addr = info[4][0]
+        try:
+            resolved_ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if not resolved_ip.is_global:
+            raise ValueError("Hostname resolved to a private, CGNAT, or reserved IP address (not permitted)")
     return clean
 
 
 def _get_or_create_companion_token(rotate: bool = False) -> str:
     """Retrieve (or generate/rotate) the DPAPI-protected 256-bit Companion Bearer token."""
-    settings = db.get_settings()
     if not rotate:
-        enc = settings.get("companion_token_enc")
+        enc = db.get_raw_setting("companion_token_enc")
         if isinstance(enc, str) and enc.strip():
             try:
                 token = unprotect_secret(enc)
@@ -181,7 +195,7 @@ def build_companion_config_payload(udid: str | None = None, *, ensure_token: boo
     port = get_companion_port()
     token = _get_or_create_companion_token(rotate=False) if ensure_token else None
     if not token:
-        enc = settings.get("companion_token_enc")
+        enc = db.get_raw_setting("companion_token_enc")
         if isinstance(enc, str) and enc.strip():
             try:
                 token = unprotect_secret(enc)
@@ -218,6 +232,21 @@ def build_pairing_uri(cfg: dict[str, Any]) -> str:
     return f"signforge://pair?{urlencode(params)}"
 
 
+class CompanionPatchOptions(BaseModel):
+    """Strict allowlist for remote LAN Companion patch options (blocks local filesystem inject_dylibs)."""
+
+    model_config = {"extra": "forbid"}
+
+    display_name: str | None = None
+    bundle_id: str | None = None
+    version: str | None = None
+    minimum_os_version: str | None = None
+    enable_file_sharing: bool | None = None
+    remove_supported_devices: bool | None = None
+    strip_plugins: bool | None = None
+    strip_watch: bool | None = None
+
+
 class CompanionSideloadUrlRequest(BaseModel):
     url: str = Field(min_length=8)
     filename: str = Field(default="repo_app.ipa")
@@ -227,7 +256,7 @@ class CompanionSideloadUrlRequest(BaseModel):
     account_id: str | None = None
     cert_id: str | None = None
     auto_refresh: bool = True
-    patch_options: dict[str, Any] = Field(default_factory=dict)
+    patch_options: CompanionPatchOptions = Field(default_factory=CompanionPatchOptions)
 
 
 def _check_rate_limit(client_ip: str) -> None:
@@ -253,7 +282,7 @@ def _record_auth_failure(client_ip: str) -> None:
 
 def create_companion_app() -> FastAPI:
     """Create the isolated least-privilege FastAPI app served ONLY when Companion Bridge is enabled."""
-    c_app = FastAPI(title="SignForge Companion Bridge", version="1.2.0", docs_url=None, redoc_url=None)
+    c_app = FastAPI(title="SignForge Companion Bridge", version=APP_VERSION, docs_url=None, redoc_url=None)
 
     async def require_bearer(
         request: Request,
@@ -267,7 +296,7 @@ def create_companion_app() -> FastAPI:
             _record_auth_failure(client_ip)
             raise HTTPException(status_code=401, detail="Missing Companion Bearer token")
         provided = authorization[7:].strip()
-        if not provided or not hmac.compare_digest(provided, expected):
+        if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
             _record_auth_failure(client_ip)
             raise HTTPException(status_code=401, detail="Invalid Companion Bearer token")
 
@@ -281,7 +310,7 @@ def create_companion_app() -> FastAPI:
         return {
             "ok": True,
             "app": "SignForge",
-            "version": "1.2.0",
+            "version": APP_VERSION,
             "pc_name": net["pc_name"],
             "lan_ip": net["lan_ip"],
             "tailscale_ip": net["tailscale_ip"],
@@ -446,7 +475,7 @@ def create_companion_app() -> FastAPI:
                 follow_redirects=True,
                 event_hooks={"response": [_check_redirect]},
             ) as client:
-                async with client.stream("GET", clean_url, headers={"User-Agent": "SignForge/1.2"}) as resp:
+                async with client.stream("GET", clean_url, headers={"User-Agent": f"SignForge/{APP_VERSION}"}) as resp:
                     resp.raise_for_status()
                     _validate_public_https_url(str(resp.url))
                     with tmp_dest.open("wb") as fp:
@@ -472,7 +501,7 @@ def create_companion_app() -> FastAPI:
                 "account_id": resolved_acc,
                 "cert_id": resolved_cert,
                 "auto_refresh": bool(body.auto_refresh),
-                "patch_options": body.patch_options,
+                "patch_options": body.patch_options.model_dump(exclude_none=True),
             }
         )
         return {"job": _sanitize_job(job)}

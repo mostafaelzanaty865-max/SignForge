@@ -66,6 +66,7 @@ export function AccountsCertsView({
   const [provisioningV3, setProvisioningV3] = useState(false)
 
   useEffect(() => {
+    if (!engineOnline) return
     api.anisetteIdentity().then(setIdentity).catch(() => {})
   }, [engineOnline])
 
@@ -529,7 +530,7 @@ export function AccountsCertsView({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="p-3 rounded-[8px] bg-[#141415] border border-[rgba(237,237,237,0.08)] hover:border-[rgba(237,237,237,0.16)] transition-colors cursor-pointer flex items-center gap-2.5 text-[13px] text-[#a1a1a6]">
+              <label className="p-3 rounded-[8px] bg-[#141415] border border-[rgba(237,237,237,0.08)] hover:border-[rgba(237,237,237,0.16)] focus-within:border-[#3b82f6] transition-colors cursor-pointer flex items-center gap-2.5 text-[13px] text-[#a1a1a6]">
                 <Upload size={15} strokeWidth={1.5} className="shrink-0" />
                 <span className="truncate" dir={p12File ? 'ltr' : undefined}>
                   {p12File ? p12File.name : t.p12File}
@@ -538,12 +539,12 @@ export function AccountsCertsView({
                   ref={p12InputRef}
                   type="file"
                   accept=".p12,.pfx"
-                  className="hidden"
+                  className="sr-only"
                   onChange={(e) => setP12File(e.target.files?.[0] || null)}
                 />
               </label>
 
-              <label className="p-3 rounded-[8px] bg-[#141415] border border-[rgba(237,237,237,0.08)] hover:border-[rgba(237,237,237,0.16)] transition-colors cursor-pointer flex items-center gap-2.5 text-[13px] text-[#a1a1a6]">
+              <label className="p-3 rounded-[8px] bg-[#141415] border border-[rgba(237,237,237,0.08)] hover:border-[rgba(237,237,237,0.16)] focus-within:border-[#3b82f6] transition-colors cursor-pointer flex items-center gap-2.5 text-[13px] text-[#a1a1a6]">
                 <Upload size={15} strokeWidth={1.5} className="shrink-0" />
                 <span className="truncate" dir={profileFile ? 'ltr' : undefined}>
                   {profileFile ? profileFile.name : t.profileFile}
@@ -552,7 +553,7 @@ export function AccountsCertsView({
                   ref={profInputRef}
                   type="file"
                   accept=".mobileprovision"
-                  className="hidden"
+                  className="sr-only"
                   onChange={(e) => setProfileFile(e.target.files?.[0] || null)}
                 />
               </label>

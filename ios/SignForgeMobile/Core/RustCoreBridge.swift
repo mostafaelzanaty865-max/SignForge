@@ -6,7 +6,8 @@ import SignForgeCore
 
 final class RustCoreBridge {
     static let shared = RustCoreBridge()
-    private let decoder = JSONDecoder()
+    private let initLock = NSLock()
+    private var didInitialize = false
 
     private init() {}
 
@@ -20,7 +21,25 @@ final class RustCoreBridge {
 
     private func decodeJSON<T: Decodable>(_ raw: String, as type: T.Type) -> T? {
         guard let data = raw.data(using: .utf8) else { return nil }
-        return try? decoder.decode(type, from: data)
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    @discardableResult
+    func ensureInitialized(dataDir: String) -> Bool {
+        initLock.lock()
+        if didInitialize {
+            initLock.unlock()
+            return true
+        }
+        initLock.unlock()
+
+        let ok = initialize(dataDir: dataDir)
+        if ok {
+            initLock.lock()
+            didInitialize = true
+            initLock.unlock()
+        }
+        return ok
     }
 
     func initialize(dataDir: String) -> Bool {
@@ -31,6 +50,11 @@ final class RustCoreBridge {
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let ok = dict["ok"] as? Bool else {
             return false
+        }
+        if ok {
+            initLock.lock()
+            didInitialize = true
+            initLock.unlock()
         }
         return ok
     }
@@ -145,6 +169,39 @@ final class RustCoreBridge {
             let ok = (obj["ok"] as? Bool) ?? false
             let err = obj["error"] as? String
             return (ok, err)
+        }.value
+    }
+
+    func cancelJob(jobId: String) async -> (Bool, String?) {
+        await Task.detached(priority: .userInitiated) {
+            let raw = jobId.withCString { idPtr in
+                self.consumeCString(sf_cancel_job(idPtr))
+            }
+            guard let d = raw.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+                return (false, "Invalid response from Rust core")
+            }
+            return ((obj["ok"] as? Bool) ?? false, obj["error"] as? String)
+        }.value
+    }
+
+    @discardableResult
+    func clearCredentialsCache(appleId: String? = nil) async -> Int {
+        await Task.detached(priority: .utility) {
+            let raw: String
+            if let email = appleId, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                raw = email.withCString { ptr in
+                    self.consumeCString(sf_clear_credentials_cache(ptr))
+                }
+            } else {
+                raw = self.consumeCString(sf_clear_credentials_cache(nil))
+            }
+            guard let d = raw.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  let removed = obj["removed"] as? Int else {
+                return 0
+            }
+            return removed
         }.value
     }
 

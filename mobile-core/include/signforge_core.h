@@ -80,6 +80,19 @@ char *sf_get_job(const char *job_id);
 char *sf_submit_2fa(const char *job_id, const char *response_json);
 
 /**
+ * Request cancellation of an active sideload job (including jobs waiting for 2FA).
+ * Caller must release the returned pointer with sf_free_string().
+ */
+char *sf_cancel_job(const char *job_id);
+
+/**
+ * Delete cached Apple GrandSlam SPD session file(s) from the SignForge data directory.
+ * Pass NULL or empty string to clear all cached Apple sessions.
+ * Caller must release the returned pointer with sf_free_string().
+ */
+char *sf_clear_credentials_cache(const char *apple_id);
+
+/**
  * Free a string previously returned by any sf_* function.
  */
 void sf_free_string(char *ptr);

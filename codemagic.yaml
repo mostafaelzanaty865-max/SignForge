@@ -18,10 +18,10 @@ workflows:
       - name: Setup Rust toolchain (aarch64-apple-ios)
         script: |
           set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           fi
-          export PATH="$HOME/.cargo/bin:$PATH"
           rustup target add aarch64-apple-ios
           rustc --version
           cargo --version
@@ -83,7 +83,8 @@ workflows:
           curl -fsSL --retry 5 --retry-delay 2 --connect-timeout 15 --max-time 90 -o "$WORK/LiveContainer+SideStore.ipa" \
             "https://github.com/LiveContainer/LiveContainer/releases/download/3.8.0/LiveContainer+SideStore.ipa"
           curl -fsSL --retry 5 --retry-delay 2 --connect-timeout 15 --max-time 60 -o "$WORK/dylibify_main.m" \
-            "https://raw.githubusercontent.com/LiveContainer/dylibify/master/main.m"
+            "https://raw.githubusercontent.com/LiveContainer/dylibify/5daf713df9fb07724510490c88aa8e00061be14a/main.m"
+          echo "0c30a8bd4088aa891eb172c5d3a3e185cc9d00572b60c7b29f30e08c6245acd8  $WORK/dylibify_main.m" | shasum -a 256 -c -
           clang "$WORK/dylibify_main.m" -framework Foundation -fobjc-arc -o "$WORK/dylibify"
           chmod +x "$WORK/dylibify"
 
@@ -101,6 +102,7 @@ workflows:
           "$WORK/dylibify" "$SF_FW/SignForgeMobile" "$SF_FW/SignForgeMobile.dylib"
           mv "$SF_FW/SignForgeMobile.dylib" "$SF_FW/SignForgeMobile"
           ldid -S"" "$SF_FW/SignForgeMobile"
+          file "$SF_FW/SignForgeMobile" | grep -q "dynamically linked shared library"
 
           ICON_SRC="ios/SignForgeMobile/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
           rm -f "$LC_APP"/AppIcon*.png "$LC_APP"/SFAppIcon*.png "$LC_APP"/DefaultIcon.png
@@ -121,6 +123,8 @@ workflows:
 
           fw_info_p = sf_fw / "Info.plist"
           fw_pl = plistlib.loads(fw_info_p.read_bytes())
+          sf_version = str(fw_pl.get("CFBundleShortVersionString") or "1.4.0")
+          sf_build = str(fw_pl.get("CFBundleVersion") or "11")
           fw_pl["CFBundleIdentifier"] = "com.SideStore.SideStore"
           fw_pl["CFBundleDisplayName"] = "SignForge Mobile"
           fw_pl["SFSignForgeEmbedded"] = True
@@ -148,8 +152,8 @@ workflows:
           lc_pl = plistlib.loads(lc_info_p.read_bytes())
           lc_pl["CFBundleDisplayName"] = "SignForge"
           lc_pl["CFBundleName"] = "SignForge"
-          lc_pl["CFBundleShortVersionString"] = "1.3.4"
-          lc_pl["CFBundleVersion"] = "10"
+          lc_pl["CFBundleShortVersionString"] = sf_version
+          lc_pl["CFBundleVersion"] = sf_build
           lc_pl.pop("CFBundleIconName", None)
           lc_pl["CFBundleIcons"] = {
               "CFBundlePrimaryIcon": {
@@ -184,7 +188,7 @@ workflows:
               bg_ids.append("com.signforge.mobile.autorefresh")
           lc_pl["BGTaskSchedulerPermittedIdentifiers"] = bg_ids
           queries = list(lc_pl.get("LSApplicationQueriesSchemes") or [])
-          for q in ("livecontainer", "signforge", "sidestore", "shortcuts"):
+          for q in ("livecontainer", "livecontainer2", "livecontainer3", "signforge", "sidestore", "shortcuts", "ntfy"):
               if q not in queries:
                   queries.append(q)
           lc_pl["LSApplicationQueriesSchemes"] = queries
@@ -207,15 +211,16 @@ workflows:
                       item["Title"] = "Open SignForge Mobile"
               settings_p.write_bytes(plistlib.dumps(sp, fmt=plistlib.FMT_XML))
 
-          print("Patched SignForge-AllInOne v1.3.1 plists and SignForge AppIcon cleanly!")
+          print(f"Patched SignForge-AllInOne v{sf_version} (build {sf_build}) plists and SignForge AppIcon cleanly!")
           PYEOF
 
-          rm -rf "$LC_APP/_CodeSignature" "$SF_FW/_CodeSignature"
+          rm -rf "$LC_APP/_CodeSignature" "$SF_FW/_CodeSignature" "$LC_APP/PlugIns/LiveProcess.appex/_CodeSignature"
           (cd "$WORK/extracted" && zip -qry ../../SignForge-AllInOne.ipa Payload)
           rm -rf "$WORK"
 
           unzip -t release/SignForge-AllInOne.ipa > /dev/null
           unzip -l release/SignForge-AllInOne.ipa | grep -E "SideStoreApp\.framework/SignForgeMobile|SideStoreApp\.framework/LCAppInfo\.plist"
+          unzip -l release/SignForge-AllInOne.ipa | grep -q "PlugIns/LiveProcess\.appex/Info\.plist"
           ls -lh release/SignForge-AllInOne.ipa
 
     artifacts:

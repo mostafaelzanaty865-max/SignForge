@@ -31,7 +31,7 @@ private final class StreamingIpaDownloader: NSObject, URLSessionDownloadDelegate
             self.session = s
 
             var req = URLRequest(url: url)
-            req.setValue("SignForgeMobile/1.2", forHTTPHeaderField: "User-Agent")
+            req.setValue("SignForgeMobile/\(AppMetadata.appVersion)", forHTTPHeaderField: "User-Agent")
             s.downloadTask(with: req).resume()
         }
     }
@@ -93,6 +93,9 @@ private final class StreamingIpaDownloader: NSObject, URLSessionDownloadDelegate
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error = error {
             completeOnce(.failure(error))
+        } else {
+            // Safety fallback if didFinishDownloadingTo was never invoked on an empty/aborted transfer
+            completeOnce(.failure(URLError(.badServerResponse)))
         }
     }
 }
@@ -138,6 +141,8 @@ final class AppStore: ObservableObject {
     // Unified Container Launchpad (Inside SignForge-AllInOne)
     @Published var containerApps: [ContainerAppItem] = []
     @Published var isScanningContainerApps: Bool = false
+    @Published var isGlobalMultitaskEnabled: Bool = ContainerBridge.isGlobalMultitaskEnabled
+    @Published var activeRelayStreamCount: Int = 0
 
     // PC Companion Settings
     @Published var pcHost: String = ""
@@ -197,14 +202,14 @@ final class AppStore: ObservableObject {
     }
 
     func cancelActiveJob() async {
-        if let job = activeJob, job.isRustJob, job.status == "awaiting_2fa" {
-            _ = await RustCoreBridge.shared.submitTwoFactor(jobId: job.id, action: "cancel", code: "", phoneId: nil)
+        if let job = activeJob, job.isRustJob {
+            _ = await RustCoreBridge.shared.cancelJob(jobId: job.id)
         }
         jobPollTask?.cancel()
         jobPollTask = nil
         isJobSheetPresented = false
         activeJob = nil
-        showBanner(l10n.t("تم إغلاق متابعة العملية", "Cancelled active job tracking"), isError: false)
+        showBanner(l10n.t("تم إلغاء العملية بنجاح", "Cancelled active job"), isError: false)
     }
 
     private let companionClient = CompanionClient()
@@ -251,13 +256,14 @@ final class AppStore: ObservableObject {
             self.notificationsEnabled = true
         }
 
+        _ = RustCoreBridge.shared.ensureInitialized(dataDir: supportDirectory.path)
         loadPersistedSettings()
         loadSources()
         scanLocalIpaVault()
     }
 
     func bootstrap() async {
-        _ = RustCoreBridge.shared.initialize(dataDir: supportDirectory.path)
+        _ = RustCoreBridge.shared.ensureInitialized(dataDir: supportDirectory.path)
         self.rustVersion = RustCoreBridge.shared.versionInfo()
         NotificationManager.requestPermission()
         BackgroundRenewalScheduler.scheduleNext()
@@ -268,14 +274,38 @@ final class AppStore: ObservableObject {
                 isError: false
             )
         }
-        ContainerBridge.refreshHostSideStoreIconCacheIfNeeded(currentVersion: "1.3.4")
+        if ContainerBridge.isLiveProcessInstalled {
+            ContainerBridge.configureOptimalMultitaskDefaults()
+        }
+        isGlobalMultitaskEnabled = ContainerBridge.isGlobalMultitaskEnabled
+        ContainerBridge.refreshHostSideStoreIconCacheIfNeeded(currentVersion: AppMetadata.appVersion)
         refreshLocalNetworkSnapshot()
         importAutoPushedFilesFromDocuments()
         await refreshPairingValidation()
-        await refreshContainerApps()
-        await pollContainerNotificationRelays()
         await refreshHybridState()
+        await pollContainerNotificationRelays()
+        await startLiveNotificationStreams()
+        SignForgeNotificationDelegate.shared.markAppReadyAndFlushPending()
         await refreshAllSources()
+    }
+
+    func onAppBecameActive() async {
+        refreshLocalNetworkSnapshot()
+        isGlobalMultitaskEnabled = ContainerBridge.isGlobalMultitaskEnabled
+        if !containerApps.isEmpty {
+            await pollContainerNotificationRelays()
+            await startLiveNotificationStreams()
+        }
+    }
+
+    func startLiveNotificationStreams() async {
+        guard !containerApps.isEmpty else {
+            activeRelayStreamCount = 0
+            return
+        }
+        await NtfyRelayService.shared.startLiveStreams(for: containerApps)
+        let configured = NotificationManager.loadRelayConfigs()
+        activeRelayStreamCount = containerApps.filter { configured[$0.folderName] != nil }.count
     }
 
     // MARK: - Persistence & Auto-Pushed Documents Discovery
@@ -326,11 +356,15 @@ final class AppStore: ObservableObject {
     }
 
     func clearZeroPcAppleCredentials() {
+        let prevEmail = appleIdEmail
         appleIdEmail = ""
         appleIdPassword = ""
         UserDefaults.standard.removeObject(forKey: "sf_apple_email")
         KeychainStore.delete(forKey: "apple_id_password")
-        showBanner(l10n.t("تم مسح بيانات Apple ID من Keychain", "Cleared Apple ID credentials from Keychain"), isError: false)
+        Task {
+            await RustCoreBridge.shared.clearCredentialsCache(appleId: prevEmail.isEmpty ? nil : prevEmail)
+        }
+        showBanner(l10n.t("تم مسح بيانات وجلسة Apple ID من Keychain", "Cleared Apple ID credentials & cached session"), isError: false)
     }
 
     func currentCompanionConfig() -> CompanionConfig {
@@ -409,6 +443,62 @@ final class AppStore: ObservableObject {
         ContainerBridge.launchContainerApp(app)
     }
 
+    func launchContainerAppInMultitask(_ app: ContainerAppItem) {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        guard ContainerBridge.isLiveProcessInstalled else {
+            showBanner(
+                l10n.t(
+                    "ميزة تعدد التطبيقات (LiveProcess) تحتاج إعادة تثبيت SignForge v1.4.0 مع تفعيل LiveProcess",
+                    "Multi-App Multitask requires SignForge v1.4.0 signed with LiveProcess.appex"
+                ),
+                isError: true
+            )
+            return
+        }
+        isGlobalMultitaskEnabled = true
+        ContainerBridge.launchContainerAppInMultitask(app)
+    }
+
+    func toggleGlobalMultitask(_ enabled: Bool) {
+        ContainerBridge.isGlobalMultitaskEnabled = enabled
+        isGlobalMultitaskEnabled = enabled
+        showBanner(
+            enabled
+                ? l10n.t("تم تفعيل وضع تشغيل أكثر من تطبيق معاً (Multitask)", "Enabled Simultaneous Multi-App Multitask mode")
+                : l10n.t("تم إيقاف وضع النوافذ المتعددة الافتراضي", "Disabled default Multitask mode"),
+            isError: false
+        )
+    }
+
+    func setContainerAppMultitask(for app: ContainerAppItem, mode: Int) async {
+        if ContainerBridge.setAppMultitaskMode(for: app, mode: mode) {
+            await refreshContainerApps()
+            showBanner(
+                mode == 2
+                    ? l10n.t("سيُفتح \(app.displayName) دائماً في نافذة متعددة مع التطبيقات الأخرى", "\(app.displayName) set to Always open in Multitask window")
+                    : l10n.t("تم تحديث وضع تعدد التطبيقات لـ \(app.displayName)", "Updated Multitask mode for \(app.displayName)"),
+                isError: false
+            )
+        }
+    }
+
+    func convertContainerAppToShared(_ app: ContainerAppItem) async {
+        let res = ContainerBridge.convertAppToShared(app)
+        switch res {
+        case .success:
+            await refreshContainerApps()
+            showBanner(
+                l10n.t(
+                    "تم تحويل \(app.displayName) إلى تطبيق مشترك (Shared) — جاهز للتشغيل المتزامن مع التطبيقات الأخرى!",
+                    "Converted \(app.displayName) to Shared App — ready for simultaneous Multitask & Dual-Container!"
+                ),
+                isError: false
+            )
+        case .failure(let err):
+            showBanner(err.localizedDescription, isError: true)
+        }
+    }
+
     func addHomeScreenIcon(for app: ContainerAppItem) {
         ContainerBridge.createHomeScreenIcon(for: app) { [weak self] result in
             Task { @MainActor in
@@ -463,17 +553,26 @@ final class AppStore: ObservableObject {
         NotificationManager.loadRelayConfigs()[app.folderName]?.ntfyUrl ?? ""
     }
 
-    func saveContainerNotificationRelay(for app: ContainerAppItem, ntfyUrl: String) async {
+    func relayToken(for app: ContainerAppItem) -> String {
+        NotificationManager.relayAuthToken(for: app.folderName) ?? ""
+    }
+
+    func hasRelayConfigured(for app: ContainerAppItem) -> Bool {
+        !(NotificationManager.loadRelayConfigs()[app.folderName]?.ntfyUrl.isEmpty ?? true)
+    }
+
+    func saveContainerNotificationRelay(for app: ContainerAppItem, ntfyUrl: String, authToken: String = "") async {
         NotificationManager.requestPermission()
-        NotificationManager.saveRelayConfig(folderName: app.folderName, ntfyUrl: ntfyUrl)
+        NotificationManager.saveRelayConfig(folderName: app.folderName, ntfyUrl: ntfyUrl, authToken: authToken)
         let delivered = await NotificationManager.pollConfiguredRelays(for: [app])
+        await startLiveNotificationStreams()
         let clean = ntfyUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.isEmpty {
             showBanner(l10n.t("تم مسح رابط جسر الإشعارات", "Cleared notification relay URL"), isError: false)
         } else if delivered > 0 {
-            showBanner(l10n.t("تم الربط واستلام \(delivered) إشعار جديد", "Relay saved — delivered \(delivered) notification(s)"), isError: false)
+            showBanner(l10n.t("تم الربط الفوري (SSE) واستلام \(delivered) إشعار جديد", "Live SSE connected — delivered \(delivered) notification(s)"), isError: false)
         } else {
-            showBanner(l10n.t("تم حفظ جسر الإشعارات لتطبيق \(app.displayName)", "Saved notification relay for \(app.displayName)"), isError: false)
+            showBanner(l10n.t("تم تفعيل جسر الإشعارات الفوري (SSE) لتطبيق \(app.displayName)", "Live SSE notification relay active for \(app.displayName)"), isError: false)
         }
     }
 
@@ -505,7 +604,11 @@ final class AppStore: ObservableObject {
         }
         isInspectingIpa = true
         defer { isInspectingIpa = false }
-        inspectedIpa = await RustCoreBridge.shared.inspectIpa(path: url.path)
+        let res = await RustCoreBridge.shared.inspectIpa(path: url.path)
+        inspectedIpa = res
+        if res.ok, let bid = res.bundleId, !bid.isEmpty {
+            recordVaultBundleId(fileName: url.lastPathComponent, bundleId: bid)
+        }
     }
 
     func applyOnDeviceIpaPatch(
@@ -683,6 +786,15 @@ final class AppStore: ObservableObject {
     }
 
     func selfRenewSignForge() async {
+        if hasRunningJob {
+            openJobSheet()
+            showBanner(
+                l10n.t("توجد عملية توقيع شغّالة بالفعل — تم فتح نافذة المتابعة", "A signing job is already running — reopening progress"),
+                isError: false
+            )
+            return
+        }
+
         let isAllInOne = ContainerBridge.isRunningInsideContainer
         let ipaName = isAllInOne ? "SignForge-AllInOne.ipa" : "SignForge-iOS.ipa"
         let hostId = ContainerBridge.hostBundleIdentifier
@@ -704,7 +816,7 @@ final class AppStore: ObservableObject {
         activeJob = ActiveJobState(
             id: "self-renew-dl",
             title: ipaName,
-            engineLabel: "Zero-PC Self-Renewal (10.7.0.1)",
+            engineLabel: "Zero-PC Self-Renewal (\(normalizedLocalVpnIp))",
             isRustJob: false,
             status: "running",
             stage: "download",
@@ -713,8 +825,10 @@ final class AppStore: ObservableObject {
             error: nil,
             twoFactor: nil
         )
+        isJobSheetPresented = true
         do {
             let (tmpUrl, response) = try await URLSession.shared.download(from: dlUrl)
+            defer { try? FileManager.default.removeItem(at: tmpUrl) }
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 throw URLError(.badServerResponse)
             }
@@ -722,7 +836,7 @@ final class AppStore: ObservableObject {
                 throw URLError(.cannotCreateFile)
             }
             let readyPath = await prepareIpaForInPlaceRenewal(ipaPath: cached.path, targetInstalledBundleId: hostId)
-            await startZeroPcSideload(ipaPath: readyPath, title: "SignForge")
+            await startZeroPcSideload(ipaPath: readyPath, title: "SignForge", replacingPlaceholder: true)
         } catch {
             activeJob?.status = "failed"
             activeJob?.stage = "error"
@@ -735,7 +849,7 @@ final class AppStore: ObservableObject {
 
     func addHomeScreenQuickRenewIcon() {
         let label = l10n.t("تجديد SignForge", "Renew SignForge")
-        let iconPNG = UIImage(named: "AppIcon")?.pngData()
+        let iconPNG = WebClipProfileServer.fallbackAppIconPNG()
         WebClipProfileServer.shared.presentWebClipInSafari(
             label: label,
             launchURL: "signforge://auto-renew",
@@ -833,10 +947,13 @@ final class AppStore: ObservableObject {
             return
         }
 
-        let dict = Dictionary(uniqueKeysWithValues: items.compactMap { item -> (String, String)? in
-            guard let val = item.value else { return nil }
-            return (item.name.lowercased(), val)
-        })
+        let dict = Dictionary(
+            items.compactMap { item -> (String, String)? in
+                guard let val = item.value else { return nil }
+                return (item.name.lowercased(), val)
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
 
         guard let host = dict["host"], !host.isEmpty,
               let token = dict["token"], !token.isEmpty else {
@@ -872,10 +989,14 @@ final class AppStore: ObservableObject {
 
         let dest = documentsDirectory.appendingPathComponent("ALTPairingFile.mobiledevicepairing")
         do {
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
+            let canonSrc = sourceURL.resolvingSymlinksInPath()
+            let canonDst = dest.resolvingSymlinksInPath()
+            if canonSrc != canonDst {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: sourceURL, to: dest)
             }
-            try FileManager.default.copyItem(at: sourceURL, to: dest)
             pairingPath = dest.path
             UserDefaults.standard.set(pairingPath, forKey: "sf_pairing_path")
             Task {
@@ -1003,16 +1124,38 @@ final class AppStore: ObservableObject {
         }
     }
 
+    private static let vaultIndexKey = "sf_vault_bundle_index"
+
+    private func loadVaultBundleIndex() -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: Self.vaultIndexKey) as? [String: String] ?? [:]
+    }
+
+    private func recordVaultBundleId(fileName: String, bundleId: String) {
+        var idx = loadVaultBundleIndex()
+        idx[fileName] = bundleId
+        UserDefaults.standard.set(idx, forKey: Self.vaultIndexKey)
+    }
+
     func cacheIpaToVault(from sourceURL: URL, customName: String? = nil) -> URL? {
         let rawName = customName ?? sourceURL.lastPathComponent
         let cleanName = rawName.lowercased().hasSuffix(".ipa") ? rawName : "\(rawName).ipa"
         let dest = ipaVaultDirectory.appendingPathComponent(cleanName)
         do {
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
+            let canonSrc = sourceURL.resolvingSymlinksInPath()
+            let canonDst = dest.resolvingSymlinksInPath()
+            if canonSrc != canonDst {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: sourceURL, to: dest)
             }
-            try FileManager.default.copyItem(at: sourceURL, to: dest)
             scanLocalIpaVault()
+            Task {
+                let meta = await RustCoreBridge.shared.inspectIpa(path: dest.path)
+                if meta.ok, let bid = meta.bundleId, !bid.isEmpty {
+                    self.recordVaultBundleId(fileName: cleanName, bundleId: bid)
+                }
+            }
             return dest
         } catch {
             showBanner("Vault cache failed: \(error.localizedDescription)", isError: true)
@@ -1066,6 +1209,17 @@ final class AppStore: ObservableObject {
         let lowName = displayName.lowercased().replacingOccurrences(of: " ", with: "")
         let isOwnHost = (ContainerBridge.hostBundleIdentifier?.caseInsensitiveCompare(bundleId) == .orderedSame)
 
+        // 1. Exact bundle-ID match from inspected Vault index (works even when the user renamed the IPA file!)
+        let idx = loadVaultBundleIndex()
+        if let exact = vaultItems.first(where: { item in
+            guard let storedBid = idx[item.fileName]?.lowercased(), !storedBid.isEmpty else { return false }
+            let storedBase = ContainerBridge.stripTeamIdSuffix(from: storedBid).lowercased()
+            return storedBid == lowBid || (!baseBid.isEmpty && (storedBid == baseBid || storedBase == baseBid))
+        }) {
+            return exact.filePath
+        }
+
+        // 2. Fallback to filename heuristics
         return vaultItems.first(where: { item in
             let f = item.fileName.lowercased().replacingOccurrences(of: " ", with: "")
             if f.contains(lowBid) || (!baseBid.isEmpty && f.contains(baseBid)) {
@@ -1212,6 +1366,7 @@ final class AppStore: ObservableObject {
         }
 
         activeMode = .offline
+        localVpnStatus = nil
     }
 
     private func computePercent(hours: Double?, isFree: Bool) -> Double {
@@ -1448,8 +1603,8 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func startZeroPcSideload(ipaPath: String, title: String) async {
-        if hasRunningJob {
+    func startZeroPcSideload(ipaPath: String, title: String, replacingPlaceholder: Bool = false) async {
+        if hasRunningJob && !replacingPlaceholder {
             openJobSheet()
             showBanner(
                 l10n.t("توجد عملية توقيع شغّالة بالفعل — تم فتح نافذة المتابعة", "A signing job is already running — reopening progress"),
@@ -1458,11 +1613,19 @@ final class AppStore: ObservableObject {
             return
         }
         guard !pairingPath.isEmpty else {
+            if replacingPlaceholder {
+                activeJob = nil
+                isJobSheetPresented = false
+            }
             showBanner(l10n.t("ملف الاقتران (.mobiledevicepairing) غير موجود — استورده من تبويب الربط", "Missing .mobiledevicepairing file — import it in the Pairing tab"), isError: true)
             selectedTab = 3
             return
         }
         guard !appleIdEmail.isEmpty, !appleIdPassword.isEmpty else {
+            if replacingPlaceholder {
+                activeJob = nil
+                isJobSheetPresented = false
+            }
             showBanner(l10n.t("أدخل حساب Apple ID في تبويب الربط (محفظة Keychain) للتوقيع بدون كمبيوتر", "Enter your Apple ID in the Pairing tab (Keychain) for on-device Zero-PC signing"), isError: true)
             selectedTab = 3
             return
@@ -1584,10 +1747,12 @@ final class AppStore: ObservableObject {
         let cfg = currentCompanionConfig()
         jobPollTask = Task { [weak self] in
             guard let self = self else { return }
+            var consecutiveErrors = 0
             while !Task.isCancelled {
                 guard self.activeJob?.id == jobId else { break }
                 do {
                     let dto = try await self.companionClient.fetchJob(config: cfg, jobId: jobId)
+                    consecutiveErrors = 0
                     let lines = (dto.logs ?? []).map { $0.msg }
                     self.activeJob?.status = dto.status
                     self.activeJob?.stage = dto.stage
@@ -1602,7 +1767,17 @@ final class AppStore: ObservableObject {
                         break
                     }
                 } catch {
-                    self.activeJob?.logs.append("Poll warning: \(error.localizedDescription)")
+                    consecutiveErrors += 1
+                    self.activeJob?.logs.append("Poll warning (\(consecutiveErrors)/20): \(error.localizedDescription)")
+                    if consecutiveErrors >= 20 {
+                        self.activeJob?.status = "failed"
+                        self.activeJob?.stage = "error"
+                        self.activeJob?.error = self.l10n.t(
+                            "انقطع الاتصال بكمبيوتر SignForge أثناء متابعة العملية: \(error.localizedDescription)",
+                            "Lost connection to SignForge PC while tracking job: \(error.localizedDescription)"
+                        )
+                        break
+                    }
                 }
                 try? await Task.sleep(nanoseconds: 700_000_000)
             }
@@ -1613,10 +1788,12 @@ final class AppStore: ObservableObject {
         jobPollTask?.cancel()
         jobPollTask = Task { [weak self] in
             guard let self = self else { return }
+            var consecutiveMisses = 0
             while !Task.isCancelled {
                 guard self.activeJob?.id == jobId else { break }
                 let env = await RustCoreBridge.shared.getJob(jobId: jobId)
                 if env.ok, let snap = env.job {
+                    consecutiveMisses = 0
                     let prevStatus = self.activeJob?.status
                     self.activeJob?.status = snap.status
                     self.activeJob?.stage = snap.stage
@@ -1634,6 +1811,14 @@ final class AppStore: ObservableObject {
                         if snap.status == "completed" {
                             await self.refreshHybridState()
                         }
+                        break
+                    }
+                } else {
+                    consecutiveMisses += 1
+                    if consecutiveMisses >= 25 {
+                        self.activeJob?.status = "failed"
+                        self.activeJob?.stage = "error"
+                        self.activeJob?.error = env.error ?? "Lost track of on-device signing job"
                         break
                     }
                 }
@@ -1707,8 +1892,13 @@ final class AppStore: ObservableObject {
     func refreshAllSources() async {
         loadingSources = true
         defer { loadingSources = false }
-        for rec in sources {
-            await fetchSingleSource(rec)
+        let snapshot = sources
+        await withTaskGroup(of: Void.self) { group in
+            for rec in snapshot {
+                group.addTask { [weak self] in
+                    await self?.fetchSingleSource(rec)
+                }
+            }
         }
     }
 
@@ -1716,7 +1906,7 @@ final class AppStore: ObservableObject {
         guard let url = URL(string: rec.url) else { return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 12.0
-        req.setValue("SignForgeMobile/1.2", forHTTPHeaderField: "User-Agent")
+        req.setValue("SignForgeMobile/\(AppMetadata.appVersion)", forHTTPHeaderField: "User-Agent")
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return }
@@ -1734,6 +1924,14 @@ final class AppStore: ObservableObject {
     }
 
     func installRepoApp(_ app: AltStoreRepoApp) async {
+        if hasRunningJob {
+            openJobSheet()
+            showBanner(
+                l10n.t("توجد عملية تثبيت شغّالة بالفعل — تم فتح نافذة المتابعة", "An install job is already running — reopening progress"),
+                isError: false
+            )
+            return
+        }
         guard let dlStr = app.effectiveDownloadURL, let dlUrl = URL(string: dlStr) else {
             showBanner("No download URL available for \(app.name)", isError: true)
             return
@@ -1761,6 +1959,7 @@ final class AppStore: ObservableObject {
                     error: nil,
                     twoFactor: nil
                 )
+                isJobSheetPresented = true
                 do {
                     let job = try await companionClient.sideloadRepoURL(
                         config: currentCompanionConfig(),
@@ -1782,7 +1981,7 @@ final class AppStore: ObservableObject {
         activeJob = ActiveJobState(
             id: "repo-dl",
             title: app.name,
-            engineLabel: "Zero-PC Rust Engine (10.7.0.1)",
+            engineLabel: "Zero-PC Rust Engine (\(normalizedLocalVpnIp))",
             isRustJob: false,
             status: "running",
             stage: "download",
@@ -1791,16 +1990,18 @@ final class AppStore: ObservableObject {
             error: nil,
             twoFactor: nil
         )
+        isJobSheetPresented = true
 
         do {
             let (tmpUrl, response) = try await URLSession.shared.download(from: dlUrl)
+            defer { try? FileManager.default.removeItem(at: tmpUrl) }
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 throw URLError(.badServerResponse)
             }
             guard let cached = cacheIpaToVault(from: tmpUrl, customName: safeFile) else {
                 throw URLError(.cannotCreateFile)
             }
-            await startZeroPcSideload(ipaPath: cached.path, title: app.name)
+            await startZeroPcSideload(ipaPath: cached.path, title: app.name, replacingPlaceholder: true)
         } catch {
             activeJob?.status = "failed"
             activeJob?.stage = "error"

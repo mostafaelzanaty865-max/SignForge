@@ -11,9 +11,37 @@ final class WebClipProfileServer {
     static let shared = WebClipProfileServer()
     private var listener: NWListener?
     private var currentPayload: Data?
+    private var stopWorkItem: DispatchWorkItem?
+    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     private let queue = DispatchQueue(label: "com.signforge.webclip.server")
 
     private init() {}
+
+    /// Loads SignForge's real pre-rendered PNG app icon from the bundle when an app icon isn't available
+    /// (`UIImage(named: "AppIcon")` returns nil on iOS for AppIcon asset sets).
+    static func fallbackAppIconPNG() -> Data? {
+        let candidates = [
+            "SFAppIcon60x60@3x.png",
+            "AppIcon60x60@3x.png",
+            "DefaultIcon.png",
+            "SFAppIcon60x60@2x.png",
+            "AppIcon60x60@2x.png"
+        ]
+        var bundles: [Bundle] = [Bundle.main]
+        let hostDir = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+        if let hostBundle = Bundle(url: hostDir) {
+            bundles.append(hostBundle)
+        }
+        for bundle in bundles {
+            for name in candidates {
+                let url = bundle.bundleURL.appendingPathComponent(name)
+                if let data = try? Data(contentsOf: url), !data.isEmpty {
+                    return data
+                }
+            }
+        }
+        return UIImage(named: "AppIcon")?.pngData()
+    }
 
     /// Build an Apple `.mobileconfig` XML plist containing a full-screen WebClip icon pointing to `launchURL`.
     static func buildMobileConfig(
@@ -42,7 +70,7 @@ final class WebClipProfileServer {
             "Precomposed": true,
             "URL": launchURL
         ]
-        if let iconData = iconPNG, !iconData.isEmpty {
+        if let iconData = iconPNG ?? fallbackAppIconPNG(), !iconData.isEmpty {
             webClip["Icon"] = iconData
         }
 
@@ -61,7 +89,8 @@ final class WebClipProfileServer {
         return try? PropertyListSerialization.data(fromPropertyList: rootProfile, format: .xml, options: 0)
     }
 
-    /// Starts a temporary localhost HTTP server and opens Safari to download the Home Screen Icon profile.
+    /// Starts a temporary localhost HTTP server (protected with a UIKit background task while Safari fetches)
+    /// and opens Safari to download the Home Screen Icon profile.
     func presentWebClipInSafari(
         label: String,
         launchURL: String,
@@ -75,64 +104,102 @@ final class WebClipProfileServer {
             iconPNG: iconPNG,
             identifierSuffix: identifierSuffix
         ) else {
-            completion(.failure(NSError(domain: "SignForgeWebClip", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to build .mobileconfig profile"])))
+            DispatchQueue.main.async {
+                completion(.failure(NSError(domain: "SignForgeWebClip", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to build .mobileconfig profile"])))
+            }
             return
         }
 
-        stop()
-        currentPayload = profileData
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.stopOnQueue()
+            self.currentPayload = profileData
 
-        do {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            let nwListener = try NWListener(using: params, on: .any)
-            self.listener = nwListener
-
-            nwListener.stateUpdateHandler = { [weak self] state in
+            DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                switch state {
-                case .ready:
-                    guard let port = nwListener.port?.rawValue else { return }
-                    let targetStr = "http://127.0.0.1:\(port)/signforge.mobileconfig"
-                    DispatchQueue.main.async {
-                        if let url = URL(string: targetStr) {
-                            UIApplication.shared.open(url)
-                            completion(.success(()))
-                        }
-                    }
-                    // Auto-stop local server after 90 seconds
-                    self.queue.asyncAfter(deadline: .now() + 90) { [weak self] in
-                        self?.stop()
-                    }
-                case .failed(let err):
-                    DispatchQueue.main.async {
-                        completion(.failure(err))
-                    }
-                default:
-                    break
+                let taskId = UIApplication.shared.beginBackgroundTask(withName: "SignForgeWebClipServer") { [weak self] in
+                    self?.stop()
+                }
+                self.queue.async {
+                    self.bgTaskId = taskId
                 }
             }
 
-            nwListener.newConnectionHandler = { [weak self] conn in
-                self?.handleConnection(conn)
+            do {
+                let params = NWParameters.tcp
+                params.allowLocalEndpointReuse = true
+                let nwListener = try NWListener(using: params, on: .any)
+                self.listener = nwListener
+
+                var completed = false
+                nwListener.stateUpdateHandler = { [weak self] state in
+                    guard let self = self else { return }
+                    switch state {
+                    case .ready:
+                        guard !completed, let port = nwListener.port?.rawValue else { return }
+                        completed = true
+                        let targetStr = "http://127.0.0.1:\(port)/signforge.mobileconfig"
+                        DispatchQueue.main.async {
+                            if let url = URL(string: targetStr) {
+                                UIApplication.shared.open(url)
+                                completion(.success(()))
+                            }
+                        }
+                        let workItem = DispatchWorkItem { [weak self] in
+                            self?.stopOnQueue()
+                        }
+                        self.stopWorkItem = workItem
+                        self.queue.asyncAfter(deadline: .now() + 90, execute: workItem)
+                    case .failed(let err):
+                        guard !completed else { return }
+                        completed = true
+                        self.stopOnQueue()
+                        DispatchQueue.main.async {
+                            completion(.failure(err))
+                        }
+                    default:
+                        break
+                    }
+                }
+
+                nwListener.newConnectionHandler = { [weak self] conn in
+                    self?.handleConnection(conn)
+                }
+                nwListener.start(queue: self.queue)
+            } catch {
+                self.stopOnQueue()
+                DispatchQueue.main.async {
+                    completion(.failure(error))
+                }
             }
-            nwListener.start(queue: queue)
-        } catch {
-            completion(.failure(error))
         }
     }
 
     private func handleConnection(_ conn: NWConnection) {
         conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] _, _, _, _ in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
             guard let self = self, let body = self.currentPayload else {
                 conn.cancel()
                 return
             }
+            let reqLine = data.flatMap { String(data: $0, encoding: .utf8) }?
+                .components(separatedBy: "\r\n")
+                .first ?? ""
+            let isProfileRequest = reqLine.contains("/signforge.mobileconfig")
+
+            if !isProfileRequest {
+                let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(notFound.utf8), completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                return
+            }
+
             let header = [
                 "HTTP/1.1 200 OK",
                 "Content-Type: application/x-apple-aspen-config",
                 "Content-Disposition: attachment; filename=\"SignForge.mobileconfig\"",
+                "Cache-Control: no-store",
                 "Content-Length: \(body.count)",
                 "Connection: close",
                 "",
@@ -146,8 +213,24 @@ final class WebClipProfileServer {
         }
     }
 
-    func stop() {
+    private func stopOnQueue() {
+        stopWorkItem?.cancel()
+        stopWorkItem = nil
         listener?.cancel()
         listener = nil
+        currentPayload = nil
+        let taskId = bgTaskId
+        bgTaskId = .invalid
+        if taskId != .invalid {
+            DispatchQueue.main.async {
+                UIApplication.shared.endBackgroundTask(taskId)
+            }
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.stopOnQueue()
+        }
     }
 }

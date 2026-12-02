@@ -20,12 +20,18 @@ from .apple_gsa import (
     dump_session_json,
     load_session_json,
 )
-from .cert_manager import parse_mobileprovision, parse_p12, verify_p12_matches_profile
+from .cert_manager import (
+    parse_mobileprovision,
+    parse_p12,
+    repack_p12_with_password,
+    verify_p12_matches_profile,
+)
 from .config import CERTS_DIR, DEFAULT_ANISETTE_SERVERS, IPA_VAULT_DIR, PROFILES_DIR, TEMP_DIR, ensure_app_dirs
 from .db import db, utc_now_iso
 from .device_manager import (
     canonical_udid,
     export_pairing_file,
+    get_installed_apps_and_profiles,
     install_signed_ipa,
     norm_udid,
     push_bytes_map_to_app_documents,
@@ -202,10 +208,11 @@ class SideloadPipeline:
         target_bundle_id: str,
         target_display_name: str,
         special_app: str | None = None,
-    ) -> tuple[Path, str, Path, str, dict[str, Any] | None]:
-        """Register device, App ID, App Group (for SideStore/LiveContainer), dev cert, and download fresh profile."""
+        keep_liveprocess: bool = False,
+    ) -> tuple[Path, str, Path, str, dict[str, Any] | None, dict[str, Path]]:
+        """Register device, App ID, App Group (preserving installed state), optional LiveProcess.appex, dev cert, and fresh profile(s)."""
 
-        async def _run_portal(apple: AppleSession) -> tuple[Path, str, Path, str, dict[str, Any] | None]:
+        async def _run_portal(apple: AppleSession) -> tuple[Path, str, Path, str, dict[str, Any] | None, dict[str, Path]]:
             team_id = acc.get("team_id")
             team_name = acc.get("team_name")
             account_type = acc.get("account_type", "free")
@@ -226,32 +233,94 @@ class SideloadPipeline:
                 await apple.add_device(team_id, udid, device_name)
 
             suffix = team_id.lower()
-            effective_bundle_id = (
+            requested_bundle_id = (
                 target_bundle_id
                 if target_bundle_id.lower().endswith("." + suffix)
                 else f"{target_bundle_id}.{suffix}"
             )
 
-            await self._log(job_id, f"Provisioning App ID {effective_bundle_id}", stage="provision", progress=38)
-            app_id_id = await apple.ensure_app_id(team_id, effective_bundle_id, target_display_name)
+            await self._log(job_id, f"Provisioning App ID {requested_bundle_id}", stage="provision", progress=38)
+            app_id_id, effective_bundle_id, portal_features = await apple.ensure_app_id_detail(
+                team_id, requested_bundle_id, target_display_name
+            )
 
-            # Configure Apple Portal App Group for SideStore / LiveContainer+SideStore / SignForge All-in-One BEFORE profile download
+            # Tri-state check of installed app entitlements on iPhone so in-place renewal NEVER switches
+            # an app like AyuGram off `/Library/AppGroupFallback` or wipes existing App Groups!
+            installed_groups: list[str] | None = None
+            device_query_ok = False
+            try:
+                dev_snap = await get_installed_apps_and_profiles(udid)
+                device_query_ok = True
+                for dapp in dev_snap.get("apps") or []:
+                    if str(dapp.get("bundle_id") or "").lower() == effective_bundle_id.lower():
+                        installed_groups = list(dapp.get("application_groups") or [])
+                        break
+            except Exception:
+                device_query_ok = False
+
+            is_special_container = special_app in ("sidestore_lc", "sidestore", "signforge_allinone", "livecontainer")
+            target_groups: list[str] | None
+            if is_special_container:
+                if installed_groups:
+                    target_groups = list(installed_groups)
+                elif special_app in ("sidestore_lc", "signforge_allinone"):
+                    target_groups = [f"group.com.SideStore.SideStore.{team_id}"]
+                else:
+                    target_groups = [f"group.{effective_bundle_id}"]
+            elif installed_groups is not None:
+                target_groups = list(installed_groups)  # Empty list = explicitly keep APG3427HIY off!
+            elif device_query_ok:
+                target_groups = []  # Not installed normal app -> no forced App Group
+            else:
+                target_groups = None  # Query failed -> do NOT mutate Portal APG3427HIY
+
             group_identifier: str | None = None
-            if special_app in ("sidestore_lc", "sidestore", "signforge_allinone"):
-                group_identifier = (
-                    f"group.com.SideStore.SideStore.{team_id}"
-                    if special_app in ("sidestore_lc", "signforge_allinone")
-                    else f"group.{effective_bundle_id}"
-                )
+            assigned_group_ids: list[str] = []
+            if target_groups:
+                await apple.enable_app_groups_on_app_id(team_id, app_id_id)
+                for grp_ident in target_groups:
+                    await self._log(
+                        job_id,
+                        f"Configuring Apple App Group {grp_ident}",
+                        stage="provision",
+                        progress=41,
+                    )
+                    app_group_id = await apple.ensure_app_group(team_id, target_display_name, grp_ident)
+                    await apple.assign_app_group_to_app_id(team_id, app_id_id, app_group_id)
+                    if group_identifier is None:
+                        group_identifier = grp_ident
+                    assigned_group_ids.append(app_group_id)
+            elif target_groups == [] and portal_features.get("APG3427HIY") is True:
+                try:
+                    await apple.disable_app_groups_on_app_id(team_id, app_id_id)
+                    await self._log(
+                        job_id,
+                        f"Kept App Groups disabled on {effective_bundle_id} to preserve private app data container",
+                        stage="provision",
+                        progress=41,
+                    )
+                except Exception:
+                    pass
+
+            # Provision dedicated <effective_bundle_id>.LiveProcess extension App ID + shared App Group
+            # when signing SignForge All-in-One / LiveContainer (unlocks Simultaneous Multi-App Multitask!).
+            liveprocess_app_id_id: str | None = None
+            liveprocess_bundle_id: str | None = None
+            if keep_liveprocess:
+                lp_req_id = f"{effective_bundle_id}.LiveProcess"
                 await self._log(
                     job_id,
-                    f"Configuring Apple App Group {group_identifier} for {special_app}",
+                    f"Provisioning Multitask extension App ID {lp_req_id}",
                     stage="provision",
-                    progress=41,
+                    progress=42,
                 )
-                app_group_id = await apple.ensure_app_group(team_id, target_display_name, group_identifier)
-                await apple.enable_app_groups_on_app_id(team_id, app_id_id)
-                await apple.assign_app_group_to_app_id(team_id, app_id_id, app_group_id)
+                liveprocess_app_id_id, liveprocess_bundle_id, _ = await apple.ensure_app_id_detail(
+                    team_id, lp_req_id, f"{target_display_name} LiveProcess"
+                )
+                if assigned_group_ids:
+                    await apple.enable_app_groups_on_app_id(team_id, liveprocess_app_id_id)
+                    for grp_id in assigned_group_ids:
+                        await apple.assign_app_group_to_app_id(team_id, liveprocess_app_id_id, grp_id)
 
             # Refresh real App ID quota count in DB
             try:
@@ -334,6 +403,38 @@ class SideloadPipeline:
                         "Apple Portal returned a provisioning profile that does not contain the newly issued signing certificate."
                     )
 
+            extension_profiles: dict[str, Path] = {}
+            if liveprocess_app_id_id and liveprocess_bundle_id:
+                safe_lp_bid = _safe_filename_stem(liveprocess_bundle_id, "liveprocess", 90)
+                lp_profile_path = (PROFILES_DIR / f"{safe_team}_{safe_lp_bid}.mobileprovision").resolve()
+                if not lp_profile_path.is_relative_to(PROFILES_DIR.resolve()):
+                    raise RuntimeError("Invalid extension provisioning profile path")
+                lp_matched = False
+                for lp_try in range(2):
+                    tmp_lp = lp_profile_path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+                    try:
+                        await apple.download_provisioning_profile(team_id, liveprocess_app_id_id, tmp_lp)
+                        tmp_lp.replace(lp_profile_path)
+                    finally:
+                        tmp_lp.unlink(missing_ok=True)
+                    lp_meta = parse_mobileprovision(lp_profile_path.read_bytes())
+                    if verify_p12_matches_profile(p12_meta, lp_meta):
+                        lp_matched = True
+                        break
+                    if lp_try == 0:
+                        await asyncio.sleep(1.5)
+                if not lp_matched:
+                    raise RuntimeError(
+                        "Apple Portal returned a LiveProcess extension profile that does not contain our active signing certificate."
+                    )
+                extension_profiles[liveprocess_bundle_id] = lp_profile_path
+                await self._log(
+                    job_id,
+                    f"Downloaded verified Multitask profile for {liveprocess_bundle_id}",
+                    stage="provision",
+                    progress=47,
+                )
+
             special_cfg: dict[str, Any] | None = None
             if special_app:
                 machine_id: str | None = None
@@ -352,7 +453,7 @@ class SideloadPipeline:
                 }
 
             await self._log(job_id, "Downloaded verified provisioning profile from Apple", stage="provision", progress=48)
-            return p12_path, p12_password, profile_path, effective_bundle_id, special_cfg
+            return p12_path, p12_password, profile_path, effective_bundle_id, special_cfg, extension_profiles
 
         # Serialize Apple GSA + Portal provisioning per account to prevent concurrent cert revocations or login races
         async with _get_account_lock(acc["email"]):
@@ -435,6 +536,7 @@ class SideloadPipeline:
             account_id: str | None = payload.get("account_id")
             cert_id: str | None = payload.get("cert_id")
             install_pkg_type: str | None = "Developer"
+            extension_profiles: dict[str, Path] = {}
 
             if signing_mode == "certificate":
                 if not cert_id:
@@ -528,8 +630,26 @@ class SideloadPipeline:
                     raise RuntimeError("Selected Apple ID account not found")
                 settings = db.get_settings()
 
-                # Single-profile Apple ID signing cannot install unprovisioned .appex extensions or Watch apps
-                if meta.get("app_extensions_count", 0) > 0 and not patch_options.get("strip_plugins"):
+                # For SignForge All-in-One / LiveContainer: KEEP PlugIns/LiveProcess.appex so Simultaneous
+                # Multi-App Multitask works (running Spotify + WhatsApp together in 1 slot!) while stripping
+                # any other unused plugins. For normal apps: strip all PlugIns/ and Watch/.
+                has_liveprocess = any(
+                    str(p).lower() == "liveprocess.appex" for p in (meta.get("plugins") or [])
+                )
+                keep_liveprocess = (
+                    special_app in ("signforge_allinone", "sidestore_lc", "livecontainer")
+                    and has_liveprocess
+                )
+                if keep_liveprocess:
+                    patch_options["strip_plugins"] = True
+                    patch_options["keep_plugins"] = ["LiveProcess.appex"]
+                    await self._log(
+                        job_id,
+                        "Preserving PlugIns/LiveProcess.appex for Simultaneous Multi-App Multitask mode",
+                        stage="provision",
+                        progress=31,
+                    )
+                elif meta.get("app_extensions_count", 0) > 0 and not patch_options.get("strip_plugins"):
                     patch_options["strip_plugins"] = True
                     await self._log(
                         job_id,
@@ -546,7 +666,14 @@ class SideloadPipeline:
                         progress=31,
                     )
 
-                p12_path, p12_password, profile_path, effective_bundle_id, special_app_config = await self._provision_with_apple_id(
+                (
+                    p12_path,
+                    p12_password,
+                    profile_path,
+                    effective_bundle_id,
+                    special_app_config,
+                    extension_profiles,
+                ) = await self._provision_with_apple_id(
                     job_id,
                     acc,
                     settings,
@@ -555,6 +682,7 @@ class SideloadPipeline:
                     target_bundle_id,
                     target_display_name,
                     special_app=special_app,
+                    keep_liveprocess=keep_liveprocess,
                 )
                 patch_options["bundle_id"] = effective_bundle_id
                 target_bundle_id = effective_bundle_id
@@ -578,6 +706,7 @@ class SideloadPipeline:
                 output_ipa_path=signed_out,
                 patch_options=patch_options,
                 special_app_config=special_app_config,
+                extension_profiles=extension_profiles or None,
                 log_cb=_sync_log,
             )
             await self._log(
@@ -620,7 +749,9 @@ class SideloadPipeline:
                         cfg_bytes = json.dumps(comp_cfg, indent=2).encode("utf-8")
 
                         if special_app == "signforge_allinone":
-                            p12_bytes = await asyncio.to_thread(p12_path.read_bytes)
+                            p12_bytes = await asyncio.to_thread(
+                                repack_p12_with_password, p12_path, p12_password, p12_password
+                            )
                             jitless_payload = json.dumps(
                                 {
                                     "p12_b64": base64.b64encode(p12_bytes).decode("ascii"),

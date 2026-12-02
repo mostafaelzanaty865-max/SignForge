@@ -17,6 +17,7 @@ interface SidebarProps {
   onSelectTab: (tab: NavTab) => void
   devices: DeviceInfo[]
   engineOnline: boolean
+  engineVersion?: string
   expiringCount: number
 }
 
@@ -26,6 +27,7 @@ export function Sidebar({
   onSelectTab,
   devices,
   engineOnline,
+  engineVersion,
   expiringCount,
 }: SidebarProps) {
   const t = getCopy(lang)
@@ -197,7 +199,7 @@ export function Sidebar({
             <span>{engineOnline ? t.engineOnline : t.engineOffline}</span>
           </span>
           <span className="font-mono-tabular" dir="ltr">
-            v1.0.6
+            v{engineVersion || '1.4.0'}
           </span>
         </div>
       </div>

@@ -56,7 +56,7 @@ pub async fn start_heartbeat_guard(provider: &TcpProvider) -> Result<HeartbeatGu
         .await
         .map_err(|e| format!("Failed to start iOS Heartbeat keep-alive: {}", format_idevice_error(&e)))?;
 
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let handle = tokio::spawn(async move {
         let mut ready_tx = Some(ready_tx);
         let mut interval: u64 = 15;
@@ -64,20 +64,39 @@ pub async fn start_heartbeat_guard(provider: &TcpProvider) -> Result<HeartbeatGu
             match hb.get_marco(interval + 5).await {
                 Ok(next_interval) => {
                     interval = next_interval.clamp(5, 60);
-                    if hb.send_polo().await.is_err() {
+                    if let Err(e) = hb.send_polo().await {
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Err(format!("Heartbeat polo failed: {}", format_idevice_error(&e))));
+                        }
                         break;
                     }
                     if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(());
+                        let _ = tx.send(Ok(()));
                     }
                 }
-                Err(_) => break,
+                Err(e) => {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err(format!("Heartbeat marco failed: {}", format_idevice_error(&e))));
+                    }
+                    break;
+                }
             }
         }
     });
 
-    // Give iOS up to 450ms to exchange the initial Marco/Polo ping before spawning child services.
-    let _ = tokio::time::timeout(Duration::from_millis(450), ready_rx).await;
+    // Give iOS up to 450ms to exchange the initial Marco/Polo ping before spawning child services;
+    // fail fast if the Heartbeat session immediately terminated.
+    match tokio::time::timeout(Duration::from_millis(450), ready_rx).await {
+        Ok(Ok(Err(err))) => {
+            handle.abort();
+            return Err(err);
+        }
+        Ok(Err(_)) if handle.is_finished() => {
+            return Err("iOS Heartbeat keep-alive terminated unexpectedly".to_string());
+        }
+        _ => {}
+    }
+
     Ok(HeartbeatGuard { handle })
 }
 
@@ -180,12 +199,12 @@ pub async fn check_local_vpn(pairing_path: &Path, device_ip: &str) -> LocalVpnSt
             })?;
 
         // Probe unencrypted GetValue first so we can cleanly detect iOS 26.4+/27's subnet reset
-        // (on iOS 26.4+/27, lockdownd immediately resets connections from 10.7.0.x because it
-        // falls outside the active Wi-Fi subnet).
+        // (on iOS 26.4+/27, lockdownd immediately resets connections from an out-of-subnet VPN IP
+        // such as 10.7.0.x or a stale Wi-Fi IP after switching networks).
         if let Err(e) = lockdown.get_value(Some("ProductVersion"), None).await {
-            if is_subnet_reset_error(&e) && effective_ip.starts_with("10.7.") {
+            if is_subnet_reset_error(&e) {
                 return Err(format!(
-                    "iOS 26.4+/27 rejected {effective_ip} because it is outside your Wi-Fi subnet ({}). Open LocalDevVPN -> Settings -> Network Configuration, set Tunnel IP & Device IP to two unused /32 addresses in your Wi-Fi subnet, enable Allow Intermediate Addresses, Save & Apply, then enter the new Device IP here.",
+                    "iOS 26.4+/27 rejected {effective_ip} because it is outside your active Wi-Fi subnet ({}). Open LocalDevVPN -> Settings -> Network Configuration, set Tunnel IP & Device IP to two unused /32 addresses in your current Wi-Fi subnet, enable Allow Intermediate Addresses, Save & Apply, then update Device IP here.",
                     format_idevice_error(&e)
                 ));
             }
@@ -195,9 +214,9 @@ pub async fn check_local_vpn(pairing_path: &Path, device_ip: &str) -> LocalVpnSt
             .start_session(&provider.pairing_file)
             .await
             .map_err(|e| {
-                if is_subnet_reset_error(&e) && effective_ip.starts_with("10.7.") {
+                if is_subnet_reset_error(&e) {
                     format!(
-                        "iOS 26.4+/27 rejected {effective_ip} because it is outside your Wi-Fi subnet ({}). Set LocalDevVPN Tunnel IP & Device IP to two unused /32 addresses in your Wi-Fi subnet + Allow Intermediate Addresses, then update Device IP here.",
+                        "iOS 26.4+/27 reset Lockdown TLS on {effective_ip} (out-of-subnet VPN IP or stale pairing: {}). Verify LocalDevVPN Tunnel/Device IPs match your current Wi-Fi /32 subnet + Allow Intermediate Addresses, or re-pair in SignForge PC.",
                         format_idevice_error(&e)
                     )
                 } else {
@@ -384,13 +403,37 @@ pub async fn inspect_device_apps(pairing_path: &Path, device_ip: &str) -> Device
                 .unwrap_or("1.0")
                 .to_string();
 
-            // Match the freshest provisioning profile (preferring exact bundle_id match over wildcard)
+            let is_app_store_signed = signer_identity
+                .as_deref()
+                .map(|s| s.contains("Apple iPhone OS Application Signing"))
+                .unwrap_or(false);
+            if is_app_store_signed {
+                continue;
+            }
+
+            let is_dev_signed = signer_identity
+                .as_deref()
+                .map(|s| {
+                    s.contains("Apple Development")
+                        || s.contains("iPhone Developer")
+                        || s.contains("iPhone Distribution")
+                        || s.contains("Apple Distribution")
+                })
+                .unwrap_or(false);
+
+            // Match the freshest provisioning profile (preferring exact bundle_id match over wildcard).
+            // Never allow a global wildcard `*` profile alone to mark non-dev-signed apps as sideloaded!
             let mut matching: Vec<&ParsedProfile> = profiles
                 .iter()
                 .filter(|p| {
                     p.bundle_id_pattern
                         .as_deref()
-                        .map(|pat| profile_matches_bundle_id(pat, &bundle_id))
+                        .map(|pat| {
+                            if pat == "*" && !is_dev_signed {
+                                return false;
+                            }
+                            profile_matches_bundle_id(pat, &bundle_id)
+                        })
                         .unwrap_or(false)
                 })
                 .collect();
@@ -404,15 +447,6 @@ pub async fn inspect_device_apps(pairing_path: &Path, device_ip: &str) -> Device
             });
 
             let best_profile = matching.first().copied();
-            let is_dev_signed = signer_identity
-                .as_deref()
-                .map(|s| {
-                    s.contains("Apple Development")
-                        || s.contains("iPhone Developer")
-                        || s.contains("iPhone Distribution")
-                        || s.contains("Apple Distribution")
-                })
-                .unwrap_or(false);
 
             if best_profile.is_none() && !is_dev_signed {
                 continue;

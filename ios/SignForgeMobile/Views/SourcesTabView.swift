@@ -32,6 +32,7 @@ struct SourcesTabView: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled(true)
                                 .keyboardType(.URL)
+                                .environment(\.layoutDirection, .leftToRight)
                                 .font(.system(size: 14, weight: .regular))
                                 .foregroundColor(SFTheme.textPrimary)
                                 .padding(.horizontal, 14)

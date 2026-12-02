@@ -61,6 +61,7 @@ export function WorkbenchView({
   const t = getCopy(lang)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const logsEndRef = useRef<HTMLDivElement | null>(null)
+  const dragDepthRef = useRef(0)
 
   const [dragging, setDragging] = useState(false)
   const [localPath, setLocalPath] = useState('')
@@ -233,13 +234,22 @@ export function WorkbenchView({
         <div className="xl:col-span-7 flex flex-col gap-4">
           {!activeIpa ? (
             <div
-              onDragOver={(e) => {
+              onDragEnter={(e) => {
                 e.preventDefault()
+                dragDepthRef.current += 1
                 setDragging(true)
               }}
-              onDragLeave={() => setDragging(false)}
+              onDragOver={(e) => {
+                e.preventDefault()
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault()
+                dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+                if (dragDepthRef.current === 0) setDragging(false)
+              }}
               onDrop={(e) => {
                 e.preventDefault()
+                dragDepthRef.current = 0
                 setDragging(false)
                 const f = e.dataTransfer.files?.[0]
                 if (f) handleFileSelect(f)
@@ -261,7 +271,7 @@ export function WorkbenchView({
                   ref={fileInputRef}
                   type="file"
                   accept=".ipa"
-                  className="hidden"
+                  className="sr-only"
                   onChange={(e) => {
                     const f = e.target.files?.[0]
                     if (f) handleFileSelect(f)
@@ -660,7 +670,7 @@ export function WorkbenchView({
               <button
                 type="button"
                 onClick={() => onSetSigningMode('apple_id')}
-                className="h-8 rounded-[6px] text-[13px] font-medium transition-colors cursor-pointer"
+                className="min-h-9 py-1.5 rounded-[6px] text-[13px] font-medium transition-colors cursor-pointer"
                 style={{
                   backgroundColor: signingMode === 'apple_id' ? '#232325' : 'transparent',
                   color: signingMode === 'apple_id' ? '#ededed' : '#85858b',
@@ -671,7 +681,7 @@ export function WorkbenchView({
               <button
                 type="button"
                 onClick={() => onSetSigningMode('certificate')}
-                className="h-8 rounded-[6px] text-[13px] font-medium transition-colors cursor-pointer"
+                className="min-h-9 py-1.5 rounded-[6px] text-[13px] font-medium transition-colors cursor-pointer"
                 style={{
                   backgroundColor: signingMode === 'certificate' ? '#232325' : 'transparent',
                   color: signingMode === 'certificate' ? '#ededed' : '#85858b',

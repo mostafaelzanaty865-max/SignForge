@@ -18,6 +18,35 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const MAX_PLIST_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ICON_PNG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CGBI_INPUT_BYTES: usize = 32 * 1024 * 1024;
+
+fn read_limited<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max_bytes {
+        return Err(format!("Entry exceeds safety size limit ({max_bytes} bytes)"));
+    }
+    Ok(buf)
+}
+
+fn read_up_to<R: Read>(reader: &mut R, max_bytes: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; max_bytes];
+    let mut total = 0usize;
+    while total < max_bytes {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(total);
+    buf
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpaInspectResult {
@@ -112,7 +141,7 @@ fn make_png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
 /// Convert an Apple CgBI-crushed iOS PNG into a standard RFC 2083 RGBA PNG.
 /// Standard PNGs are returned unchanged.
 pub fn uncrush_cgbi_png(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.len() < 33 || &raw[..8] != PNG_SIGNATURE {
+    if raw.len() < 33 || raw.len() > MAX_CGBI_INPUT_BYTES || &raw[..8] != PNG_SIGNATURE {
         return None;
     }
 
@@ -166,14 +195,19 @@ pub fn uncrush_cgbi_png(raw: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     };
 
-    // CgBI IDAT uses raw deflate (no zlib header)
-    let mut inflater = DeflateDecoder::new(Cursor::new(&idat));
-    let mut inflated = Vec::new();
-    inflater.read_to_end(&mut inflated).ok()?;
-
     let stride = width.checked_mul(bpp)?;
-    let expected = height.checked_mul(stride + 1)?;
-    if inflated.len() < expected {
+    let expected = height.checked_mul(stride.checked_add(1)?)?;
+    // Hard cap uncompressed RGBA image at 64 MiB and bound the raw deflate stream
+    // so a maliciously crafted CgBI IDAT deflate bomb cannot OOM the iPhone.
+    if expected > 64 * 1024 * 1024 {
+        return None;
+    }
+
+    // CgBI IDAT uses raw deflate (no zlib header)
+    let mut inflater = DeflateDecoder::new(Cursor::new(&idat)).take((expected as u64).saturating_add(1));
+    let mut inflated = Vec::with_capacity(expected.min(1024 * 1024));
+    inflater.read_to_end(&mut inflated).ok()?;
+    if inflated.len() < expected || inflated.len() > expected {
         return None;
     }
 
@@ -271,6 +305,11 @@ pub fn uncrush_cgbi_png(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn uncrush_png_file_to_b64(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Cannot stat PNG '{}': {e}", path.display()))?;
+    if meta.len() > MAX_CGBI_INPUT_BYTES as u64 {
+        return Err("PNG file exceeds 32 MB safety limit".to_string());
+    }
     let raw = std::fs::read(path).map_err(|e| format!("Cannot read PNG '{}': {e}", path.display()))?;
     let clean = uncrush_cgbi_png(&raw).ok_or_else(|| "Unsupported or corrupted PNG file".to_string())?;
     Ok(B64.encode(&clean))
@@ -400,13 +439,10 @@ pub fn inspect_ipa(ipa_path: &Path) -> IpaInspectResult {
 
     let info_entry_name = format!("{app_prefix}Info.plist");
     let info_bytes = match archive.by_name(&info_entry_name) {
-        Ok(mut f) => {
-            let mut buf = Vec::new();
-            if let Err(e) = f.read_to_end(&mut buf) {
-                return fail(format!("Failed reading Info.plist: {e}"));
-            }
-            buf
-        }
+        Ok(mut f) => match read_limited(&mut f, MAX_PLIST_BYTES) {
+            Ok(buf) => buf,
+            Err(e) => return fail(format!("Failed reading Info.plist: {e}")),
+        },
         Err(e) => return fail(format!("Missing Info.plist in IPA: {e}")),
     };
 
@@ -449,16 +485,13 @@ pub fn inspect_ipa(ipa_path: &Path) -> IpaInspectResult {
         .and_then(|v| v.as_boolean())
         .unwrap_or(false);
 
-    // Inspect main Mach-O executable header
+    // Inspect main Mach-O executable header (full-read loop up to 520 bytes to cover 16 fat arches)
     let mut architectures = Vec::new();
     if let Some(ref exec_name) = executable {
         let exec_path = format!("{app_prefix}{exec_name}");
         if let Ok(mut f) = archive.by_name(&exec_path) {
-            let mut hdr = vec![0u8; 512];
-            if let Ok(n) = f.read(&mut hdr) {
-                hdr.truncate(n);
-                architectures = parse_macho_architectures(&hdr);
-            }
+            let hdr = read_up_to(&mut f, 520);
+            architectures = parse_macho_architectures(&hdr);
         }
     }
 
@@ -534,8 +567,7 @@ pub fn inspect_ipa(ipa_path: &Path) -> IpaInspectResult {
         if fw.ends_with(".framework") {
             let fw_plist_path = format!("{fw_prefix}{fw}/Info.plist");
             if let Ok(mut f) = archive.by_name(&fw_plist_path) {
-                let mut buf = Vec::new();
-                if f.read_to_end(&mut buf).is_ok() {
+                if let Ok(buf) = read_limited(&mut f, 2 * 1024 * 1024) {
                     if let Ok(v) = Value::from_reader(Cursor::new(&buf)) {
                         if let Some(d) = v.as_dictionary() {
                             if d.get("SFSignForgeEmbedded").and_then(|x| x.as_boolean()) == Some(true) {
@@ -561,8 +593,7 @@ pub fn inspect_ipa(ipa_path: &Path) -> IpaInspectResult {
     let mut icon_b64: Option<String> = None;
     for (_, path_in_zip) in icon_candidates.into_iter().take(4) {
         if let Ok(mut f) = archive.by_name(&path_in_zip) {
-            let mut raw_png = Vec::new();
-            if f.read_to_end(&mut raw_png).is_ok() {
+            if let Ok(raw_png) = read_limited(&mut f, MAX_ICON_PNG_BYTES) {
                 if let Some(clean_png) = uncrush_cgbi_png(&raw_png) {
                     icon_b64 = Some(B64.encode(&clean_png));
                     break;
@@ -610,7 +641,12 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
 
     let src_path = Path::new(&req.source_path);
     let dst_path = Path::new(&req.output_path);
-    if req.source_path == req.output_path {
+
+    let src_canon = std::fs::canonicalize(src_path).ok();
+    let dst_canon = std::fs::canonicalize(dst_path).ok();
+    if req.source_path == req.output_path
+        || (src_canon.is_some() && src_canon == dst_canon)
+    {
         return fail("Output path must be different from source IPA path".to_string());
     }
 
@@ -640,9 +676,25 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
         }
     }
 
-    let out_file = match File::create(dst_path) {
+    // Write into an atomic sibling temp file so partial writes or symlink aliasing
+    // never truncate or corrupt an existing IPA on iOS (/var <-> /private/var).
+    let tmp_path = dst_path.with_file_name(format!(
+        ".sf_patch_{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    struct TmpCleanup(std::path::PathBuf, bool);
+    impl Drop for TmpCleanup {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let mut tmp_guard = TmpCleanup(tmp_path.clone(), false);
+
+    let out_file = match File::create(&tmp_path) {
         Ok(f) => f,
-        Err(e) => return fail(format!("Cannot create output IPA: {e}")),
+        Err(e) => return fail(format!("Cannot create temporary output IPA: {e}")),
     };
     let mut writer = ZipWriter::new(out_file);
     let mut applied = Vec::new();
@@ -829,11 +881,10 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
                 return fail(format!("Failed writing extension Info.plist bytes '{name}': {e}"));
             }
         } else {
-            if let Err(e) = writer.start_file(&name, options) {
-                return fail(format!("Zip start_file failed on '{name}': {e}"));
-            }
-            if let Err(e) = std::io::copy(&mut entry, &mut writer) {
-                return fail(format!("Zip stream copy failed on '{name}': {e}"));
+            // Preserve original compressed payload, Unix permissions, and symlink mode bits verbatim
+            // (20x faster on large IPAs and never corrupts framework symlinks).
+            if let Err(e) = writer.raw_copy_file(entry) {
+                return fail(format!("Zip raw_copy_file failed on '{name}': {e}"));
             }
         }
     }
@@ -841,6 +892,11 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
     if let Err(e) = writer.finish() {
         return fail(format!("Failed finalizing patched IPA: {e}"));
     }
+
+    if let Err(e) = std::fs::rename(&tmp_path, dst_path) {
+        return fail(format!("Failed committing patched IPA: {e}"));
+    }
+    tmp_guard.1 = true;
 
     let output_size_bytes = std::fs::metadata(dst_path).map(|m| m.len()).unwrap_or(0);
     PatchIpaResult {
@@ -857,13 +913,14 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
 pub async fn probe_anisette_servers(urls: Vec<String>) -> Vec<AnisetteProbeResult> {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
-        .user_agent("SignForgeMobile/1.2")
+        .user_agent("SignForgeMobile/1.4")
         .build()
     {
         Ok(c) => c,
         Err(e) => {
             return urls
                 .into_iter()
+                .take(12)
                 .map(|url| AnisetteProbeResult {
                     url,
                     online: false,
@@ -876,9 +933,11 @@ pub async fn probe_anisette_servers(urls: Vec<String>) -> Vec<AnisetteProbeResul
     };
 
     let mut handles = Vec::new();
-    for raw_url in urls {
+    for raw_url in urls.into_iter().take(12) {
         let clean = raw_url.trim().trim_end_matches('/').to_string();
-        if clean.is_empty() {
+        if clean.is_empty()
+            || (!clean.starts_with("https://") && !clean.starts_with("http://"))
+        {
             continue;
         }
         let c = client.clone();

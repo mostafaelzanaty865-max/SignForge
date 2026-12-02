@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Battery,
@@ -34,11 +34,26 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
   const [copied, setCopied] = useState(false)
   const [pairingPath, setPairingPath] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [busyActions, setBusyActions] = useState<Set<string>>(() => new Set())
   const [confirmUninstall, setConfirmUninstall] = useState<string | null>(null)
 
   const activeDevice =
     devices.find((d) => d.udid === selectedUdid) || devices.find((d) => d.paired) || devices[0] || null
+  const activeUdidRef = useRef<string>(activeDevice?.udid || '')
+  activeUdidRef.current = activeDevice?.udid || ''
+
+  function setActionBusy(key: string, busy: boolean) {
+    setBusyActions((prev) => {
+      const next = new Set(prev)
+      if (busy) next.add(key)
+      else next.delete(key)
+      return next
+    })
+  }
+
+  function isActionBusy(key: string): boolean {
+    return busyActions.has(key)
+  }
 
   // Reset per-device transient state when switching between connected iPhones
   useEffect(() => {
@@ -87,58 +102,73 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
   }
 
   async function handlePairDevice(udid: string) {
-    setBusyAction('pair')
+    setActionBusy('pair', true)
     setActionError(null)
     try {
       await api.pairDevice(udid)
       await onRefreshDevices()
       setReloadSeq((n) => n + 1)
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err))
+      if (activeUdidRef.current === udid) {
+        setActionError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusyAction(null)
+      setActionBusy('pair', false)
     }
   }
 
   async function handleExportPairing(udid: string) {
-    setBusyAction('pairing')
+    setActionBusy('pairing', true)
     setPairingPath(null)
     setActionError(null)
     try {
       const res = await api.exportPairing(udid)
-      setPairingPath(res.file_path)
+      if (activeUdidRef.current === udid) {
+        setPairingPath(res.file_path)
+      }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err))
+      if (activeUdidRef.current === udid) {
+        setActionError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusyAction(null)
+      setActionBusy('pairing', false)
     }
   }
 
   async function handleEnableWifi(udid: string) {
-    setBusyAction('wifi')
+    setActionBusy('wifi', true)
     setActionError(null)
     try {
       await api.enableWifiSync(udid, true)
       await onRefreshDevices()
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err))
+      if (activeUdidRef.current === udid) {
+        setActionError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusyAction(null)
+      setActionBusy('wifi', false)
     }
   }
 
   async function handleUninstall(udid: string, bundleId: string) {
-    setBusyAction(bundleId)
+    const busyKey = `${udid}:${bundleId}`
+    setActionBusy(busyKey, true)
     setActionError(null)
     try {
       await api.uninstallApp(udid, bundleId)
-      setConfirmUninstall(null)
+      if (activeUdidRef.current === udid) {
+        setConfirmUninstall(null)
+      }
       const res = await api.deviceApps(udid)
-      setAppsData(res)
+      if (activeUdidRef.current === udid) {
+        setAppsData(res)
+      }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err))
+      if (activeUdidRef.current === udid) {
+        setActionError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusyAction(null)
+      setActionBusy(busyKey, false)
     }
   }
 
@@ -269,34 +299,34 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
                 {!activeDevice.paired ? (
                   <button
                     type="button"
-                    disabled={busyAction === 'pair'}
+                    disabled={isActionBusy('pair')}
                     onClick={() => handlePairDevice(activeDevice.udid)}
                     className="sf-btn-primary h-9 px-4 text-[13px] flex items-center gap-2 cursor-pointer"
                   >
                     <Link2 size={15} strokeWidth={1.5} />
-                    <span>{busyAction === 'pair' ? '...' : t.pairDeviceBtn}</span>
+                    <span>{isActionBusy('pair') ? '...' : t.pairDeviceBtn}</span>
                   </button>
                 ) : (
                   <>
                     {!activeDevice.wifi_sync_enabled && (
                       <button
                         type="button"
-                        disabled={busyAction === 'wifi'}
+                        disabled={isActionBusy('wifi')}
                         onClick={() => handleEnableWifi(activeDevice.udid)}
                         className="sf-btn-secondary h-9 px-3.5 text-[13px] flex items-center gap-2 cursor-pointer"
                       >
                         <Wifi size={15} strokeWidth={1.5} />
-                        <span>{busyAction === 'wifi' ? '...' : t.enableWifiSync}</span>
+                        <span>{isActionBusy('wifi') ? '...' : t.enableWifiSync}</span>
                       </button>
                     )}
                     <button
                       type="button"
-                      disabled={busyAction === 'pairing'}
+                      disabled={isActionBusy('pairing')}
                       onClick={() => handleExportPairing(activeDevice.udid)}
                       className="sf-btn-primary h-9 px-3.5 text-[13px] flex items-center gap-2 cursor-pointer"
                     >
                       <FileKey2 size={15} strokeWidth={1.5} />
-                      <span>{busyAction === 'pairing' ? '...' : t.exportPairing}</span>
+                      <span>{isActionBusy('pairing') ? '...' : t.exportPairing}</span>
                     </button>
                   </>
                 )}
@@ -536,11 +566,11 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
                             <div className="inline-flex items-center gap-2">
                               <button
                                 type="button"
-                                disabled={busyAction === app.bundle_id}
+                                disabled={isActionBusy(`${activeDevice.udid}:${app.bundle_id}`)}
                                 onClick={() => handleUninstall(activeDevice.udid, app.bundle_id)}
                                 className="h-7 px-2.5 rounded-[6px] bg-[#e5484d]/15 border border-[#e5484d]/35 text-[12px] text-[#e5484d] cursor-pointer"
                               >
-                                {busyAction === app.bundle_id ? '...' : t.confirmDelete}
+                                {isActionBusy(`${activeDevice.udid}:${app.bundle_id}`) ? '...' : t.confirmDelete}
                               </button>
                               <button
                                 type="button"
@@ -553,7 +583,7 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
                           ) : (
                             <button
                               type="button"
-                              disabled={busyAction === app.bundle_id}
+                              disabled={isActionBusy(`${activeDevice.udid}:${app.bundle_id}`)}
                               onClick={() => setConfirmUninstall(app.bundle_id)}
                               className="inline-flex items-center gap-1.5 text-[12px] text-[#85858b] hover:text-[#e5484d] transition-colors cursor-pointer"
                             >

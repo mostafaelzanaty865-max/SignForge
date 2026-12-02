@@ -3,6 +3,16 @@
 
 import Foundation
 
+enum AppMetadata {
+    static var appVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.0"
+    }
+
+    static var buildNumber: String {
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "11"
+    }
+}
+
 enum HybridModePreference: String, CaseIterable, Identifiable, Codable {
     case hybridAuto = "hybrid_auto"
     case pcOnly = "pc_only"
@@ -446,11 +456,14 @@ struct ContainerAppItem: Identifiable, Equatable {
     let classicMode: UInt
     let fixLocalNotification: Bool
     let fixBackgroundTaskIdentifiers: Bool
+    let multitaskMode: Int // 0 = Default, 1 = Disabled, 2 = Multitask Enabled
+    let tweakLoaderEnabled: Bool
 }
 
 struct ContainerRelayConfig: Codable, Equatable {
     var ntfyUrl: String
     var lastSeenId: String?
+    var hasAuthToken: Bool?
 }
 
 // MARK: - Unified App Shield Card (Combines PC Companion + Zero-PC On-Device!)

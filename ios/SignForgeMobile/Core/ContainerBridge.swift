@@ -7,6 +7,8 @@ import ObjectiveC.runtime
 import UIKit
 
 /// Bridges SignForge Mobile with the surrounding LiveContainer host when bundled inside SignForge-AllInOne.ipa.
+/// Supports LiveProcess.appex Simultaneous Multi-App Multitask, Shared App Group conversion, JIT-less ZSign,
+/// and Tier-1 native notification hooks.
 enum ContainerBridge {
     /// Returns true when SignForge Mobile is running inside SignForge-AllInOne (LiveContainer host).
     static var isRunningInsideContainer: Bool {
@@ -27,12 +29,27 @@ enum ContainerBridge {
         return ud
     }
 
-    /// Returns the actual host bundle identifier (e.g. `com.signforge.allinone.q6jupzxd56`).
+    /// Access LiveContainer's shared App Group UserDefaults (`NSUserDefaults.lcSharedDefaults` / `UserDefaults(suiteName:)`).
+    private static func hostSharedDefaults() -> UserDefaults? {
+        let sel = NSSelectorFromString("lcSharedDefaults")
+        if UserDefaults.responds(to: sel),
+           let unmanaged = UserDefaults.perform(sel),
+           let ud = unmanaged.takeUnretainedValue() as? UserDefaults {
+            return ud
+        }
+        if let groupID = detectAppGroupID(),
+           let suite = UserDefaults(suiteName: groupID) {
+            return suite
+        }
+        return nil
+    }
+
+    /// Returns the actual host bundle identifier (e.g. `com.signforge.allinone.abc123def4`).
     static var hostBundleIdentifier: String? {
         hostMainBundle()?.bundleIdentifier ?? Bundle.main.bundleIdentifier
     }
 
-    /// Strips a trailing 10-character Apple Team ID suffix (e.g. `.q6jupzxd56`) so Zero-PC renewal matches in-place.
+    /// Strips a trailing 10-character Apple Team ID suffix (e.g. `.abc123def4`) so Zero-PC renewal matches in-place.
     static func stripTeamIdSuffix(from bundleId: String) -> String {
         let parts = bundleId.split(separator: ".")
         if parts.count >= 3, let last = parts.last, last.count == 10,
@@ -122,7 +139,186 @@ enum ContainerBridge {
         return dirs
     }
 
-    // MARK: - Unified Container Apps Launchpad (v1.2.0)
+    // MARK: - Simultaneous Multi-App Multitask Engine (LiveProcess.appex — v1.4.0)
+
+    /// Returns true if `PlugIns/LiveProcess.appex` is signed and present in the host bundle,
+    /// enabling running 2+ Container apps simultaneously (e.g. modded Spotify + modded WhatsApp) in 1 Apple ID slot!
+    static var isLiveProcessInstalled: Bool {
+        guard isRunningInsideContainer, let hostBundle = hostMainBundle() else { return false }
+        let lpPath = hostBundle.bundleURL
+            .appendingPathComponent("PlugIns/LiveProcess.appex", isDirectory: true)
+            .path
+        return FileManager.default.fileExists(atPath: lpPath)
+    }
+
+    /// Global LiveContainer Multitask Mode flag (`LCLaunchInMultitaskMode`).
+    static var isGlobalMultitaskEnabled: Bool {
+        get {
+            if let hostUD = hostUserDefaults() {
+                return hostUD.bool(forKey: "LCLaunchInMultitaskMode")
+            }
+            return UserDefaults.standard.bool(forKey: "LCLaunchInMultitaskMode")
+        }
+        set {
+            if let hostUD = hostUserDefaults() {
+                hostUD.set(newValue, forKey: "LCLaunchInMultitaskMode")
+                hostUD.set(true, forKey: "LCSharePrivateDataWithLiveProcess")
+                hostUD.synchronize()
+            }
+            UserDefaults.standard.set(newValue, forKey: "LCLaunchInMultitaskMode")
+            UserDefaults.standard.synchronize()
+            if newValue {
+                configureOptimalMultitaskDefaults()
+            }
+        }
+    }
+
+    /// Configures LiveContainer's shared Multitask defaults for the smoothest simultaneous multi-app experience
+    /// (Virtual Window stage, bottom switcher bar, multiple apps on stage, auto-restart terminated processes).
+    static func configureOptimalMultitaskDefaults() {
+        if let shared = hostSharedDefaults() {
+            shared.set(0, forKey: "LCMultitaskMode") // Virtual Window (works on every iPhone + iPad)
+            shared.set(true, forKey: "LCMultitaskBottomWindowBar")
+            shared.set(false, forKey: "LCMaxOneAppOnStage") // Allow 2+ apps simultaneously (Spotify + WhatsApp!)
+            shared.set(true, forKey: "LCRestartTerminatedApp")
+            shared.set(true, forKey: "LCSkipTerminatedScreen")
+            shared.synchronize()
+        }
+        if let hostUD = hostUserDefaults() {
+            hostUD.set(true, forKey: "LCSharePrivateDataWithLiveProcess")
+            hostUD.synchronize()
+        }
+    }
+
+    /// Updates per-app `MultitaskSpecified` in `LCAppInfo.plist` (0 = Default, 1 = Off, 2 = Always Multitask).
+    static func setAppMultitaskMode(for app: ContainerAppItem, mode: Int) -> Bool {
+        let clamped = max(0, min(2, mode))
+        let plistURL = URL(fileURLWithPath: app.bundlePath).appendingPathComponent("LCAppInfo.plist")
+        var dict = (NSDictionary(contentsOf: plistURL) as? [String: Any]) ?? [:]
+        dict["MultitaskSpecified"] = clamped
+        do {
+            let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+            try data.write(to: plistURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Converts a private Container app into a Shared App inside `<AppGroup>/LiveContainer/`,
+    /// unlocking full background LiveProcess Multitask AND Dual-Container (`LiveContainer2`) access!
+    static func convertAppToShared(_ app: ContainerAppItem) -> Result<Void, Error> {
+        if app.isShared { return .success(()) }
+        guard let rootDocs = containerRootDocumentsDirectory(),
+              let groupID = detectAppGroupID(),
+              let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) else {
+            return .failure(NSError(
+                domain: "SignForgeContainer",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "Shared App Group container is not available on this installation."]
+            ))
+        }
+
+        let fm = FileManager.default
+        let lcGroupRoot = groupURL.appendingPathComponent("LiveContainer", isDirectory: true)
+        let sharedAppsDir = lcGroupRoot.appendingPathComponent("Applications", isDirectory: true)
+        let sharedDataDir = lcGroupRoot.appendingPathComponent("Data/Application", isDirectory: true)
+        let privateDataDir = rootDocs.appendingPathComponent("Data/Application", isDirectory: true)
+
+        let srcAppURL = URL(fileURLWithPath: app.bundlePath)
+        let dstAppURL = sharedAppsDir.appendingPathComponent(app.folderName, isDirectory: true)
+
+        do {
+            try fm.createDirectory(at: sharedAppsDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: sharedDataDir, withIntermediateDirectories: true)
+
+            if fm.fileExists(atPath: dstAppURL.path) {
+                return .failure(NSError(
+                    domain: "SignForgeContainer",
+                    code: 11,
+                    userInfo: [NSLocalizedDescriptionKey: "A shared copy of \(app.displayName) already exists."]
+                ))
+            }
+
+            // Collect all data container UUIDs referenced by LCAppInfo.plist (LCDataUUID + LCContainers)
+            let lcInfoURL = srcAppURL.appendingPathComponent("LCAppInfo.plist")
+            let lcInfo = (NSDictionary(contentsOf: lcInfoURL) as? [String: Any]) ?? [:]
+            var containerUUIDs = Set<String>()
+            if let primary = lcInfo["LCDataUUID"] as? String, !primary.isEmpty {
+                containerUUIDs.insert(primary)
+            }
+            if let containers = lcInfo["LCContainers"] as? [[String: Any]] {
+                for item in containers {
+                    if let folder = item["folderName"] as? String, !folder.isEmpty {
+                        containerUUIDs.insert(folder)
+                    }
+                }
+            }
+
+            // Move bundle first, then move data containers; roll back bundle move if data move fails
+            try fm.moveItem(at: srcAppURL, to: dstAppURL)
+            var movedData: [(URL, URL)] = []
+            do {
+                for uuid in containerUUIDs {
+                    let srcData = privateDataDir.appendingPathComponent(uuid, isDirectory: true)
+                    let dstData = sharedDataDir.appendingPathComponent(uuid, isDirectory: true)
+                    if fm.fileExists(atPath: srcData.path) && !fm.fileExists(atPath: dstData.path) {
+                        try fm.moveItem(at: srcData, to: dstData)
+                        movedData.append((srcData, dstData))
+                    }
+                }
+            } catch {
+                for (origSrc, movedDst) in movedData {
+                    try? fm.moveItem(at: movedDst, to: origSrc)
+                }
+                try? fm.moveItem(at: dstAppURL, to: srcAppURL)
+                throw error
+            }
+
+            // Mark app for Multitask-ready shared execution
+            let newPlistURL = dstAppURL.appendingPathComponent("LCAppInfo.plist")
+            var updatedInfo = (NSDictionary(contentsOf: newPlistURL) as? [String: Any]) ?? [:]
+            updatedInfo["isShared"] = true
+            if (updatedInfo["MultitaskSpecified"] as? Int) == nil || (updatedInfo["MultitaskSpecified"] as? Int) == 1 {
+                updatedInfo["MultitaskSpecified"] = 2
+            }
+            if let plistData = try? PropertyListSerialization.data(fromPropertyList: updatedInfo, format: .xml, options: 0) {
+                try? plistData.write(to: newPlistURL, options: .atomic)
+            }
+
+            configureOptimalMultitaskDefaults()
+            return .success(())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Launches a Container app inside LiveContainer's Multi-App Multitask window so 2+ apps
+    /// (e.g. Spotify + WhatsApp) stay running at the exact same time!
+    @MainActor
+    static func launchContainerAppInMultitask(_ app: ContainerAppItem) {
+        isGlobalMultitaskEnabled = true
+        _ = setAppMultitaskMode(for: app, mode: 2)
+        // LiveContainer boots Multitask windows from its main host launcher UI when LCLaunchInMultitaskMode is active
+        // and selected points to the requested app (or launches directly into Virtual Window stage).
+        launchContainerApp(folderName: app.folderName, dataUUID: app.dataUUID, classicMode: app.classicMode)
+    }
+
+    /// Builds a collision-free `signforge://livecontainer-launch?...` deep link for Home Screen WebClips
+    /// and Tier-3 `ntfy` APNs `Click:` headers!
+    static func buildLiveContainerLaunchURL(folderName: String, dataUUID: String?) -> String {
+        var comps = URLComponents()
+        comps.scheme = "signforge"
+        comps.host = "livecontainer-launch"
+        var queryItems = [URLQueryItem(name: "bundle-name", value: folderName)]
+        if let uuid = dataUUID, !uuid.isEmpty {
+            queryItems.append(URLQueryItem(name: "container-folder-name", value: uuid))
+        }
+        comps.queryItems = queryItems
+        return comps.url?.absoluteString ?? "signforge://livecontainer-launch"
+    }
+
+    // MARK: - Unified Container Apps Launchpad
 
     /// Scans all apps installed inside the Container (private + shared App Group) and uncrushes their real icons via Rust.
     static func scanInstalledContainerApps() async -> [ContainerAppItem] {
@@ -142,13 +338,27 @@ enum ContainerBridge {
             roots.append((appsDir, dataDir, true))
         }
 
-        let immutableRoots = roots
-        var discovered: [(folderName: String, appURL: URL, dataRoot: URL, isShared: Bool, displayName: String, bundleId: String, version: String, dataUUID: String?, iconPath: String?, classicMode: UInt, sizeBytes: Int64, fixLocalNotif: Bool, fixBgTasks: Bool)] = []
-        var seenFolders = Set<String>()
+        struct ScannedRow {
+            let folderName: String
+            let appURL: URL
+            let isShared: Bool
+            let displayName: String
+            let bundleId: String
+            let version: String
+            let dataUUID: String?
+            let iconPath: String?
+            let classicMode: UInt
+            let sizeBytes: Int64
+            let fixLocalNotif: Bool
+            let fixBgTasks: Bool
+            let multitaskMode: Int
+            let tweakLoaderEnabled: Bool
+        }
 
-        let scanSnapshot = await Task.detached(priority: .utility) {
+        let immutableRoots = roots
+        let scanSnapshot: [ScannedRow] = await Task.detached(priority: .utility) {
             let fm = FileManager.default
-            var rawItems: [(String, URL, URL, Bool, String, String, String, String?, String?, UInt, Int64, Bool, Bool)] = []
+            var rawItems: [ScannedRow] = []
             var seen = Set<String>()
 
             for (appsDir, dataRoot, isShared) in immutableRoots {
@@ -181,6 +391,10 @@ enum ContainerBridge {
                     let dataUUID = lcInfo["LCDataUUID"] as? String
                     let fixLocalNotif = (lcInfo["fixLocalNotification"] as? Bool) ?? false
                     let fixBgTasks = (lcInfo["fixBackgroundTaskIdentifiers"] as? Bool) ?? false
+                    let multitaskMode = (lcInfo["MultitaskSpecified"] as? Int) ?? 0
+                    let dontLoadTL = (lcInfo["dontLoadTweakLoader"] as? Bool) ?? false
+                    let dontInjectTL = (lcInfo["dontInjectTweakLoader"] as? Bool) ?? false
+                    let tweakLoaderEnabled = !dontLoadTL && !dontInjectTL
 
                     var classicMode: UInt = 0
                     if (lcInfo["classicMode"] as? Bool) == true,
@@ -196,20 +410,31 @@ enum ContainerBridge {
                         totalSize += Self.fastDirectorySize(dURL)
                     }
 
-                    rawItems.append((folderName, appURL, dataRoot, isShared, displayName, bundleId, version, dataUUID, iconPath, classicMode, totalSize, fixLocalNotif, fixBgTasks))
+                    rawItems.append(
+                        ScannedRow(
+                            folderName: folderName,
+                            appURL: appURL,
+                            isShared: isShared,
+                            displayName: displayName,
+                            bundleId: bundleId,
+                            version: version,
+                            dataUUID: dataUUID,
+                            iconPath: iconPath,
+                            classicMode: classicMode,
+                            sizeBytes: totalSize,
+                            fixLocalNotif: fixLocalNotif,
+                            fixBgTasks: fixBgTasks,
+                            multitaskMode: multitaskMode,
+                            tweakLoaderEnabled: tweakLoaderEnabled
+                        )
+                    )
                 }
             }
             return rawItems
         }.value
 
-        for row in scanSnapshot {
-            if seenFolders.contains(row.0) { continue }
-            seenFolders.insert(row.0)
-            discovered.append((row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10, row.11, row.12))
-        }
-
         var results: [ContainerAppItem] = []
-        for item in discovered {
+        for item in scanSnapshot {
             var iconData: Data? = nil
             if let iconPath = item.iconPath {
                 if let uncrushed = await RustCoreBridge.shared.uncrushPngFile(path: iconPath) {
@@ -232,7 +457,9 @@ enum ContainerBridge {
                     isShared: item.isShared,
                     classicMode: item.classicMode,
                     fixLocalNotification: item.fixLocalNotif,
-                    fixBackgroundTaskIdentifiers: item.fixBgTasks
+                    fixBackgroundTaskIdentifiers: item.fixBgTasks,
+                    multitaskMode: item.multitaskMode,
+                    tweakLoaderEnabled: item.tweakLoaderEnabled
                 )
             )
         }
@@ -330,34 +557,30 @@ enum ContainerBridge {
         for app: ContainerAppItem,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
-        var comps = URLComponents()
-        comps.scheme = "signforge"
-        comps.host = "livecontainer-launch"
-        var queryItems = [URLQueryItem(name: "bundle-name", value: app.folderName)]
-        if let uuid = app.dataUUID, !uuid.isEmpty {
-            queryItems.append(URLQueryItem(name: "container-folder-name", value: uuid))
-        }
-        comps.queryItems = queryItems
-        guard let launchURL = comps.url?.absoluteString else {
-            completion(.failure(NSError(domain: "SignForgeContainer", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to build launch URL"])))
-            return
-        }
-        let iconPNG = app.iconData ?? UIImage(named: "AppIcon")?.pngData()
+        let launchURL = buildLiveContainerLaunchURL(folderName: app.folderName, dataUUID: app.dataUUID)
+        let iconPNG = app.iconData ?? WebClipProfileServer.fallbackAppIconPNG()
+        let suffix = (app.dataUUID?.isEmpty == false) ? "\(app.bundleId).\(app.dataUUID!)" : app.bundleId
         WebClipProfileServer.shared.presentWebClipInSafari(
             label: app.displayName,
             launchURL: launchURL,
             iconPNG: iconPNG,
-            identifierSuffix: app.bundleId,
+            identifierSuffix: suffix,
             completion: completion
         )
     }
 
-    /// Enables or disables LiveContainer's native local notification & iOS 26/27 background task hooks for a guest app.
+    /// Enables or disables LiveContainer's Tier-1 native local notification & iOS 26/27 background task hooks.
+    /// Explicitly ensures TweakLoader (`dontLoadTweakLoader=NO`, `dontInjectTweakLoader=NO`) is active when enabling
+    /// so `TweakLoader/Notification.m` actually intercepts `UNUserNotificationCenter`!
     static func setContainerNotifications(for app: ContainerAppItem, enabled: Bool) -> Bool {
         let plistURL = URL(fileURLWithPath: app.bundlePath).appendingPathComponent("LCAppInfo.plist")
         var dict = (NSDictionary(contentsOf: plistURL) as? [String: Any]) ?? [:]
         dict["fixLocalNotification"] = enabled
         dict["fixBackgroundTaskIdentifiers"] = enabled
+        if enabled {
+            dict["dontLoadTweakLoader"] = false
+            dict["dontInjectTweakLoader"] = false
+        }
         do {
             let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
             try data.write(to: plistURL, options: .atomic)
@@ -367,12 +590,19 @@ enum ContainerBridge {
         }
     }
 
-    /// Deletes a Container app bundle cleanly.
+    /// Deletes a Container app bundle cleanly, refusing to touch host frameworks or paths outside Applications/.
     static func deleteContainerApp(_ app: ContainerAppItem) -> Bool {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: app.bundlePath) else { return false }
+        let targetURL = URL(fileURLWithPath: app.bundlePath).resolvingSymlinksInPath()
+        let targetPath = targetURL.path
+        guard targetPath.contains("/Applications/"),
+              !targetPath.contains("SideStoreApp.framework"),
+              targetURL.pathExtension.lowercased() == "app",
+              fm.fileExists(atPath: targetPath) else {
+            return false
+        }
         do {
-            try fm.removeItem(atPath: app.bundlePath)
+            try fm.removeItem(atPath: targetPath)
             return true
         } catch {
             return false
@@ -380,7 +610,7 @@ enum ContainerBridge {
     }
 
     /// Clears LiveContainer's cached SideStore icon once per app version so the host top-left switcher shows our latest SignForge icon.
-    static func refreshHostSideStoreIconCacheIfNeeded(currentVersion: String = "1.2.0") {
+    static func refreshHostSideStoreIconCacheIfNeeded(currentVersion: String = AppMetadata.appVersion) {
         let key = "sf_cached_host_icon_ver"
         guard UserDefaults.standard.string(forKey: key) != currentVersion,
               let rootDocs = containerRootDocumentsDirectory() else { return }
@@ -474,13 +704,18 @@ enum ContainerBridge {
 
         let safeName = localIpaURL.lastPathComponent.isEmpty ? "App.ipa" : localIpaURL.lastPathComponent
         let dest = inboxDir.appendingPathComponent(safeName)
-        do {
-            if fm.fileExists(atPath: dest.path) {
-                try fm.removeItem(at: dest)
+        let canonSrc = localIpaURL.resolvingSymlinksInPath()
+        let canonDst = dest.resolvingSymlinksInPath()
+
+        if canonSrc != canonDst {
+            do {
+                if fm.fileExists(atPath: dest.path) {
+                    try fm.removeItem(at: dest)
+                }
+                try fm.copyItem(at: localIpaURL, to: dest)
+            } catch {
+                return false
             }
-            try fm.copyItem(at: localIpaURL, to: dest)
-        } catch {
-            return false
         }
 
         clearHostSelectedApp()
@@ -492,10 +727,12 @@ enum ContainerBridge {
     @MainActor
     static func installUrlIntoContainer(_ downloadURLString: String) -> Bool {
         let scheme = isRunningInsideContainer ? "signforge" : "livecontainer"
-        guard let encoded = downloadURLString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "\(scheme)://install?url=\(encoded)") else {
-            return false
-        }
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = "install"
+        comps.queryItems = [URLQueryItem(name: "url", value: downloadURLString)]
+        guard let url = comps.url else { return false }
+
         if isRunningInsideContainer {
             clearHostSelectedApp()
             relaunchHostContainer(payloadURL: url, classicMode: 0)
@@ -520,6 +757,8 @@ enum ContainerBridge {
 
     /// Relaunches the host LiveContainer process (optionally delivering a `__PayloadURL` like a local `.ipa` or `signforge://install?url=...`).
     private static func relaunchHostContainer(payloadURL: URL?, classicMode: UInt) {
+        guard isRunningInsideContainer else { return }
+
         // 1. Optional FrontBoard __PayloadURL handoff (for direct local IPA or URL install into Container)
         if let payloadURL = payloadURL,
            let hostBundleId = hostMainBundle()?.bundleIdentifier,
@@ -538,13 +777,12 @@ enum ContainerBridge {
                     config.setValue(fbOpts, forKey: "frontBoardOptions")
 
                     typealias CompletionBlock = @convention(block) (Bool, NSError?) -> Void
-                    typealias OpenFn = @convention(c) (AnyObject, Selector, NSString, AnyObject, AnyObject) -> Void
+                    typealias OpenFn = @convention(c) (AnyObject, Selector, NSString, AnyObject, CompletionBlock) -> Void
                     let fn = unsafeBitCast(imp, to: OpenFn.self)
                     let block: CompletionBlock = { _, _ in
                         Darwin.raise(SIGKILL)
                     }
-                    let blockObj = unsafeBitCast(block, to: AnyObject.self)
-                    fn(workspace, openSel, hostBundleId as NSString, config, blockObj)
+                    fn(workspace, openSel, hostBundleId as NSString, config, block)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                         Darwin.raise(SIGKILL)
                     }
@@ -575,7 +813,7 @@ enum ContainerBridge {
             }
         }
 
-        // 3. Safe fallback: clean exit so tapping SignForge reopens the selected Container target
+        // 3. Safe fallback inside Container: clean exit so tapping SignForge reopens the selected Container target
         Darwin.exit(0)
     }
 }

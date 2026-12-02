@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -82,13 +83,13 @@ def compute_expiry_stats(
 
 def _sanitize_ps_toast(text: str) -> str:
     clean = str(text or "")
-    for ch in ("'", '"', "`", "$", "\r", "\n"):
+    for ch in ("'", '"', "`", "$", "\r", "\n", "\x00"):
         clean = clean.replace(ch, " ")
     return " ".join(clean.split())[:160]
 
 
 def send_windows_toast(title: str, body: str) -> None:
-    """Fire a lightweight native Windows notification when an app auto-refreshes or nears expiry."""
+    """Fire a lightweight native Windows notification passing text strictly via environment variables (zero injection)."""
     safe_title = _sanitize_ps_toast(title)
     safe_body = _sanitize_ps_toast(body)
     ps = (
@@ -96,16 +97,20 @@ def send_windows_toast(title: str, body: str) -> None:
         "$tpl = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
         "[Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
         "$nodes = $tpl.GetElementsByTagName('text'); "
-        f"$nodes.Item(0).AppendChild($tpl.CreateTextNode('{safe_title}')) > $null; "
-        f"$nodes.Item(1).AppendChild($tpl.CreateTextNode('{safe_body}')) > $null; "
+        "$nodes.Item(0).AppendChild($tpl.CreateTextNode($env:SF_TOAST_TITLE)) > $null; "
+        "$nodes.Item(1).AppendChild($tpl.CreateTextNode($env:SF_TOAST_BODY)) > $null; "
         "$toast = [Windows.UI.Notifications.ToastNotification]::new($tpl); "
         "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('SignForge').Show($toast)"
     )
+    env = os.environ.copy()
+    env["SF_TOAST_TITLE"] = safe_title
+    env["SF_TOAST_BODY"] = safe_body
     try:
         subprocess.Popen(
             ["powershell", "-NoProfile", "-Command", ps],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:
@@ -247,7 +252,7 @@ class AutoRefreshDaemon:
                 continue
 
             if is_due and app.get("auto_refresh") and trigger_auto:
-                norm_udid = app["device_udid"].replace("-", "").upper()
+                app_norm_udid = norm_udid(app["device_udid"])
                 ipa_vault_path = app.get("ipa_vault_path")
                 if not ipa_vault_path or not Path(ipa_vault_path).is_file():
                     db.update_tracked_app_fields(
@@ -260,7 +265,7 @@ class AutoRefreshDaemon:
                     )
                     continue
 
-                if norm_udid in connected_by_udid:
+                if app_norm_udid in connected_by_udid:
                     job = await self.refresh_single_app(app["id"])
                     if job:
                         refreshed_jobs.append(job["id"])
@@ -268,7 +273,7 @@ class AutoRefreshDaemon:
                         if notify_enabled:
                             send_windows_toast(
                                 "SignForge 7-Day Shield",
-                                f"Auto-refresh started for {app['display_name']} ({connected_by_udid[norm_udid]['connection_type']})",
+                                f"Auto-refresh started for {app['display_name']} ({connected_by_udid[app_norm_udid]['connection_type']})",
                             )
                 elif rem_h <= low_alert_hours and app["id"] not in self._alerted_ids:
                     due_unreachable.append(app["display_name"])
@@ -373,11 +378,35 @@ class AutoRefreshDaemon:
                     if key in seen_keys:
                         for item in merged:
                             if norm_udid(item["device_udid"]) == dev_norm and item["bundle_id"] == dapp["bundle_id"]:
-                                if dapp.get("expiration_date"):
-                                    item["expires_at"] = dapp["expiration_date"]
+                                live_exp = dapp.get("expiration_date")
+                                if live_exp:
+                                    # Persist fresher Zero-PC mobile renewal expiry back into SQLite
+                                    # so PC auto-refresh won't unnecessarily re-sign an already-renewed app!
+                                    try:
+                                        live_dt = datetime.fromisoformat(live_exp.replace("Z", "+00:00"))
+                                        old_iso = item.get("expires_at")
+                                        old_dt = (
+                                            datetime.fromisoformat(old_iso.replace("Z", "+00:00"))
+                                            if old_iso
+                                            else None
+                                        )
+                                        if old_dt is None or live_dt > old_dt:
+                                            patch_fields: dict[str, Any] = {
+                                                "expires_at": live_exp,
+                                                "last_refresh_status": "active",
+                                                "last_error": None,
+                                            }
+                                            if dapp.get("creation_date"):
+                                                patch_fields["signed_at"] = dapp["creation_date"]
+                                            db.update_tracked_app_fields(item["id"], patch_fields)
+                                            item["last_refresh_status"] = "active"
+                                            item["last_error"] = None
+                                    except (ValueError, TypeError):
+                                        pass
+                                    item["expires_at"] = live_exp
                                     item.update(
                                         compute_expiry_stats(
-                                            dapp["expiration_date"],
+                                            live_exp,
                                             signed_at_iso=dapp.get("creation_date") or item.get("signed_at"),
                                             is_free_7day=dapp.get("is_free_7day"),
                                         )

@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from api.routes import router
 from core.auto_refresh import shield_daemon
 from core.companion import companion_bridge
-from core.config import APP_DATA_DIR, BACKEND_HOST, BACKEND_PORT, FRONTEND_DIST, TEMP_DIR, ensure_app_dirs
+from core.config import APP_DATA_DIR, APP_VERSION, BACKEND_HOST, BACKEND_PORT, FRONTEND_DIST, TEMP_DIR, ensure_app_dirs
 
 ALLOWED_ORIGINS = [
     f"http://{BACKEND_HOST}:{BACKEND_PORT}",
@@ -78,7 +78,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="SignForge Engine",
-    version="1.2.0",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 
@@ -99,7 +99,11 @@ async def enforce_local_origin(request: Request, call_next):
     origin = request.headers.get("origin")
     if request.method in ("POST", "PUT", "PATCH", "DELETE") and origin and not is_allowed_origin(origin):
         return JSONResponse(status_code=403, content={"detail": "Cross-origin requests are forbidden"})
-    return await call_next(request)
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
 
 
 app.include_router(router)

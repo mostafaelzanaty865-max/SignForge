@@ -103,6 +103,25 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         super.viewDidLoad()
         view.backgroundColor = .black
 
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            configureCamera()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    if granted {
+                        self?.configureCamera()
+                    } else {
+                        self?.onError?("Camera permission denied. Enable Camera access for SignForge in iOS Settings.")
+                    }
+                }
+            }
+        default:
+            onError?("Camera permission denied. Enable Camera access for SignForge in iOS Settings.")
+        }
+    }
+
+    private func configureCamera() {
         guard let device = AVCaptureDevice.default(for: .video) else {
             onError?("Camera not available on this device.")
             return

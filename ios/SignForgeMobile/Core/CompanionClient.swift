@@ -41,11 +41,37 @@ actor CompanionClient {
         self.uploadSession = URLSession(configuration: upCfg)
     }
 
+    private func normalizeHost(_ raw: String?) -> String? {
+        guard var clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
+            return nil
+        }
+        if clean.lowercased().hasPrefix("http://") {
+            clean = String(clean.dropFirst(7))
+        } else if clean.lowercased().hasPrefix("https://") {
+            clean = String(clean.dropFirst(8))
+        }
+        clean = clean.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if let slashIdx = clean.firstIndex(of: "/") {
+            clean = String(clean[..<slashIdx])
+        }
+        guard !clean.isEmpty else { return nil }
+        // Wrap bare IPv6 literals in brackets for URL authority
+        if clean.contains(":") && !clean.hasPrefix("[") {
+            clean = "[\(clean)]"
+        }
+        return clean
+    }
+
+    private func encodePathSegment(_ raw: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#&=%")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
     private func candidateHosts(for config: CompanionConfig) -> [String] {
         var hosts: [String] = []
         func appendUnique(_ raw: String?) {
-            guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !clean.isEmpty,
+            guard let clean = normalizeHost(raw),
                   !hosts.contains(clean) else { return }
             hosts.append(clean)
         }
@@ -224,7 +250,7 @@ actor CompanionClient {
     }
 
     func refreshOne(config: CompanionConfig, appId: String) async throws -> CompanionJobDTO {
-        let encoded = appId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? appId
+        let encoded = encodePathSegment(appId)
         let (data, _) = try await requestData(
             config: config,
             path: "/companion/shield/refresh/\(encoded)",
@@ -245,7 +271,7 @@ actor CompanionClient {
     }
 
     func fetchJob(config: CompanionConfig, jobId: String) async throws -> CompanionJobDTO {
-        let encoded = jobId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? jobId
+        let encoded = encodePathSegment(jobId)
         let (data, _) = try await requestData(config: config, path: "/companion/jobs/\(encoded)", timeout: 8.0)
         return try JSONDecoder().decode(CompanionJobEnvelope.self, from: data).job
     }
@@ -279,10 +305,9 @@ actor CompanionClient {
         deviceUdid: String
     ) async throws -> CompanionJobDTO {
         guard config.isValid else { throw CompanionClientError.notConfigured }
-        let host = lastWorkingHost ?? (config.host.isEmpty ? (config.tailscaleHost ?? "") : config.host)
-        guard !host.isEmpty,
-              let url = URL(string: "http://\(host):\(config.port)/companion/ipa/sideload") else {
-            throw CompanionClientError.unreachable("Invalid PC host URL")
+        let hosts = candidateHosts(for: config)
+        guard !hosts.isEmpty else {
+            throw CompanionClientError.unreachable("No SignForge PC host configured")
         }
 
         let boundary = "SignForgeBoundary-\(UUID().uuidString)"
@@ -313,7 +338,10 @@ actor CompanionClient {
             try appendString("\(val)\r\n")
         }
 
-        let safeName = fileURL.lastPathComponent.isEmpty ? "app.ipa" : fileURL.lastPathComponent
+        let safeName = (fileURL.lastPathComponent.isEmpty ? "app.ipa" : fileURL.lastPathComponent)
+            .replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
         try appendString("--\(boundary)\r\n")
         try appendString("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n")
         try appendString("Content-Type: application/octet-stream\r\n\r\n")
@@ -326,24 +354,42 @@ actor CompanionClient {
         try appendString("\r\n--\(boundary)--\r\n")
         try outHandle.synchronize()
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        // Fail over cleanly across all PC interfaces (LAN, Hotspot, Tailscale)
+        var lastError: Error = CompanionClientError.unreachable("PC unreachable during IPA upload")
+        for host in hosts {
+            guard let url = URL(string: "http://\(host):\(config.port)/companion/ipa/sideload") else {
+                continue
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
+            req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
-        let (data, response) = try await uploadSession.upload(for: req, fromFile: tempMultipartURL)
-        guard let http = response as? HTTPURLResponse else {
-            throw CompanionClientError.unreachable("No HTTP response during IPA upload")
+            do {
+                let (data, response) = try await uploadSession.upload(for: req, fromFile: tempMultipartURL)
+                guard let http = response as? HTTPURLResponse else {
+                    lastError = CompanionClientError.unreachable("No HTTP response from \(host) during IPA upload")
+                    continue
+                }
+                if http.statusCode == 401 { throw CompanionClientError.unauthorized }
+                if !(200...299).contains(http.statusCode) {
+                    throw CompanionClientError.serverError(Self.extractErrorDetail(data) ?? "Upload failed (HTTP \(http.statusCode))")
+                }
+                lastWorkingHost = host
+                return try JSONDecoder().decode(CompanionJobEnvelope.self, from: data).job
+            } catch let err as CompanionClientError {
+                if case .unauthorized = err { throw err }
+                if case .serverError = err { throw err }
+                lastError = err
+            } catch {
+                lastError = CompanionClientError.unreachable("Upload to \(host):\(config.port) failed — \(error.localizedDescription)")
+            }
         }
-        if http.statusCode == 401 { throw CompanionClientError.unauthorized }
-        if !(200...299).contains(http.statusCode) {
-            throw CompanionClientError.serverError(Self.extractErrorDetail(data) ?? "Upload failed (HTTP \(http.statusCode))")
-        }
-        return try JSONDecoder().decode(CompanionJobEnvelope.self, from: data).job
+        throw lastError
     }
 
     func downloadPairingFile(config: CompanionConfig, udid: String) async throws -> Data {
-        let encoded = udid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? udid
+        let encoded = encodePathSegment(udid)
         let (data, _) = try await requestData(
             config: config,
             path: "/companion/pairing-file/\(encoded)",

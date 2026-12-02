@@ -931,12 +931,16 @@ class AppleSession:
             {"teamId": team_id, "appIdId": app_id_id},
         )
 
-    async def ensure_app_id(self, team_id: str, bundle_id: str, app_name: str) -> str:
+    async def ensure_app_id_detail(
+        self, team_id: str, bundle_id: str, app_name: str
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Case-insensitively find or register an App ID, returning (appIdId, exact_identifier, features)."""
         info = await self.list_app_ids(team_id)
         target_lower = bundle_id.lower()
         for item in info["app_ids"]:
             if str(item.get("identifier") or "").lower() == target_lower and item.get("appIdId"):
-                return str(item["appIdId"])
+                feats = item.get("features") if isinstance(item.get("features"), dict) else {}
+                return str(item["appIdId"]), str(item["identifier"]), dict(feats)
         safe_name = _sanitize_portal_name(app_name, fallback="SignForge App", max_len=40)
         created = await self._portal_request(
             "ios/addAppId.action",
@@ -945,7 +949,12 @@ class AppleSession:
         app_id_node = created.get("appId") if isinstance(created.get("appId"), dict) else {}
         if not app_id_node.get("appIdId"):
             raise AppleAuthError("Apple Developer Portal did not return an appIdId when registering App ID")
-        return str(app_id_node["appIdId"])
+        feats = app_id_node.get("features") if isinstance(app_id_node.get("features"), dict) else {}
+        return str(app_id_node["appIdId"]), str(app_id_node.get("identifier") or bundle_id), dict(feats)
+
+    async def ensure_app_id(self, team_id: str, bundle_id: str, app_name: str) -> str:
+        app_id_id, _, _ = await self.ensure_app_id_detail(team_id, bundle_id, app_name)
+        return app_id_id
 
     async def list_app_groups(self, team_id: str) -> list[dict[str, Any]]:
         data = await self._portal_request("ios/listApplicationGroups.action", {"teamId": team_id})
@@ -972,6 +981,12 @@ class AppleSession:
         await self._portal_request(
             "ios/updateAppId.action",
             {"teamId": team_id, "appIdId": app_id_id, "APG3427HIY": True},
+        )
+
+    async def disable_app_groups_on_app_id(self, team_id: str, app_id_id: str) -> None:
+        await self._portal_request(
+            "ios/updateAppId.action",
+            {"teamId": team_id, "appIdId": app_id_id, "APG3427HIY": False},
         )
 
     async def assign_app_group_to_app_id(self, team_id: str, app_id_id: str, app_group_id: str) -> None:
@@ -1027,14 +1042,21 @@ class AppleSession:
             )
         except AppleAuthError as exc:
             # 7460 = Account reached active iOS Development certificate limit.
-            # Revoke only ONE cert (preferring our own SignForge PC cert) rather than wiping all team certs!
+            # Revoke only ONE cert: prefer stale SignForge PC certs FIRST, other machines SECOND,
+            # and PROTECT SignForge Mobile certs LAST so PC <-> Mobile never fight in a revoke loop!
             if "(7460)" not in str(exc):
                 raise
             old_certs = await self.list_development_certs(team_id)
-            prioritized = sorted(
-                old_certs,
-                key=lambda c: 0 if str(c.get("machineName") or "") == "SignForge PC" else 1,
-            )
+
+            def _revoke_priority(c: dict[str, Any]) -> int:
+                mname = str(c.get("machineName") or "").strip().lower()
+                if mname == "signforge pc":
+                    return 0
+                if "signforge mobile" in mname:
+                    return 2
+                return 1
+
+            prioritized = sorted(old_certs, key=_revoke_priority)
             revoked_one = False
             for old_cert in prioritized:
                 serial = old_cert.get("serialNumber")
@@ -1109,7 +1131,12 @@ class AppleSession:
             encryption_algorithm=serialization.BestAvailableEncryption(p12_password.encode("utf-8")),
         )
         out_p12_path.parent.mkdir(parents=True, exist_ok=True)
-        out_p12_path.write_bytes(p12_bytes)
+        tmp_p12 = out_p12_path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+        try:
+            tmp_p12.write_bytes(p12_bytes)
+            os.replace(tmp_p12, out_p12_path)
+        finally:
+            tmp_p12.unlink(missing_ok=True)
         return out_p12_path
 
     async def download_provisioning_profile(

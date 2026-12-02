@@ -415,14 +415,22 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
 
     new_bundle_id = (options.get("bundle_id") or "").strip()
     old_bundle_id = str(plist.get("CFBundleIdentifier") or "")
+    keep_plugins = {
+        str(k).strip().lower()
+        for k in (options.get("keep_plugins") or [])
+        if isinstance(k, str) and str(k).strip()
+    }
     if new_bundle_id:
         plist["CFBundleIdentifier"] = new_bundle_id
         applied.append(f"Set CFBundleIdentifier -> {new_bundle_id}")
-        # Keep nested .appex plugin bundle IDs prefixed with the new parent bundle ID if not stripped
-        if not options.get("strip_plugins"):
+        # Keep nested .appex plugin bundle IDs prefixed with the new parent bundle ID if not stripped (or selectively kept)
+        if not options.get("strip_plugins") or keep_plugins:
             plugins_dir = app_path / "PlugIns"
             if plugins_dir.is_dir():
                 for ext_plist_path in plugins_dir.glob("*.appex/Info.plist"):
+                    ext_dir_name = ext_plist_path.parent.name.lower()
+                    if options.get("strip_plugins") and ext_dir_name not in keep_plugins:
+                        continue
                     try:
                         ext_raw = ext_plist_path.read_bytes()
                         ext_plist = plistlib.loads(ext_raw)
@@ -432,7 +440,11 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
                         if old_bundle_id and ext_bid.lower().startswith(old_bundle_id.lower() + "."):
                             suffix = ext_bid[len(old_bundle_id) :]
                             ext_plist["CFBundleIdentifier"] = new_bundle_id + suffix
-                            ext_plist_path.write_bytes(dump_plist_preserving_format(ext_raw, ext_plist))
+                        elif "." in ext_bid:
+                            ext_plist["CFBundleIdentifier"] = f"{new_bundle_id}.{ext_bid.rsplit('.', 1)[-1]}"
+                        else:
+                            ext_plist["CFBundleIdentifier"] = f"{new_bundle_id}.{ext_plist_path.parent.stem}"
+                        ext_plist_path.write_bytes(dump_plist_preserving_format(ext_raw, ext_plist))
                     except Exception:
                         continue
         if not options.get("strip_watch"):
@@ -465,7 +477,6 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
 
     if options.get("enable_file_sharing"):
         plist["UIFileSharingEnabled"] = True
-        plist["UISupportsDocumentBrowser"] = True
         plist["LSSupportsOpeningDocumentsInPlace"] = True
         applied.append("Enabled iTunes/Files document sharing")
 
@@ -477,8 +488,22 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
     if options.get("strip_plugins"):
         plugins_dir = app_path / "PlugIns"
         if plugins_dir.exists() or plugins_dir.is_symlink():
-            _remove_path(plugins_dir)
-            applied.append("Stripped PlugIns/ app extensions (saves weekly App IDs)")
+            if keep_plugins and plugins_dir.is_dir():
+                removed_exts: list[str] = []
+                kept_exts: list[str] = []
+                for child in list(plugins_dir.iterdir()):
+                    if child.name.lower() in keep_plugins:
+                        kept_exts.append(child.name)
+                    else:
+                        _remove_path(child)
+                        removed_exts.append(child.name)
+                if kept_exts:
+                    applied.append(f"Preserved PlugIns/{', '.join(kept_exts)} for Multitask mode")
+                if removed_exts:
+                    applied.append(f"Stripped unused PlugIns ({', '.join(removed_exts)})")
+            else:
+                _remove_path(plugins_dir)
+                applied.append("Stripped PlugIns/ app extensions (saves weekly App IDs)")
 
     if options.get("strip_watch"):
         watch_dir = app_path / "Watch"
@@ -493,7 +518,10 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
         for src_str in inject_paths:
             if not isinstance(src_str, str) or not src_str.strip():
                 continue
-            src = Path(src_str.strip())
+            cleaned_src = src_str.strip()
+            if cleaned_src.startswith("\\\\") or cleaned_src.startswith("//"):
+                raise ValueError(f"Network/UNC paths are not permitted for dylib injection: {cleaned_src}")
+            src = Path(cleaned_src)
             if not src.exists():
                 raise FileNotFoundError(f"Inject payload not found: {src}")
             low_name = src.name.lower()

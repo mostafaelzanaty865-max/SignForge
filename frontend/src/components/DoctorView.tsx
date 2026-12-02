@@ -32,6 +32,7 @@ export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteC
   }, [])
 
   useEffect(() => {
+    if (!engineOnline) return
     runCheck()
   }, [runCheck, engineOnline])
 

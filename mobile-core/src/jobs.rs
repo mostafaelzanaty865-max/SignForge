@@ -4,6 +4,9 @@
 use crate::device_ops::{
     DEFAULT_LOOPBACK_VPN_IP, build_tcp_provider, check_local_vpn, start_heartbeat_guard,
 };
+use apple_codesign_quick::{
+    BundleSigningSettings, ProvisioningProfile, RustCryptoCmsSigner, sign_bundle,
+};
 use chrono::Utc;
 use isideload::{
     anisette::remote_v3::RemoteV3AnisetteProvider,
@@ -11,18 +14,18 @@ use isideload::{
         AppleAccount, TrustedNumber, TwoFactorCallbackParams, TwoFactorCallbackResponse,
     },
     dev::{
-        app_groups::AppGroupsApi,
-        app_ids::{AppIdsApi, Profile},
+        app_groups::{AppGroup, AppGroupsApi},
+        app_ids::{AppId, AppIdsApi, Profile},
+        certificates::DevelopmentCertificate,
         developer_session::DeveloperSession,
         devices::DevicesApi,
-        teams::TeamsApi,
+        teams::{DeveloperTeam, TeamsApi},
     },
     sideload::{
         application::{Application, SpecialApp},
         builder::MaxCertsBehavior,
         cert_identity::CertificateIdentity,
         install as sideload_install,
-        sign as sideload_sign,
     },
     util::{
         callbacks::MaxCertsCallbackBox,
@@ -31,13 +34,27 @@ use isideload::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use tokio::sync::oneshot;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
+use x509_cert::der::Encode;
+use zip::ZipArchive;
 
 pub const DEFAULT_ANISETTE_URL: &str = "https://ani.jkcoxson.com";
+const TWO_FACTOR_TIMEOUT_SECS: u64 = 300;
+const MAX_EXTRACT_ENTRIES: usize = 50_000;
+const MAX_EXTRACT_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB safety cap
+
+static SIDELOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn sideload_mutex() -> &'static tokio::sync::Mutex<()> {
+    SIDELOAD_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SideloadRequest {
@@ -91,7 +108,7 @@ pub struct TwoFactorSubmitRequest {
 pub struct JobSnapshot {
     pub id: String,
     pub status: String, // "running" | "awaiting_2fa" | "completed" | "failed"
-    pub stage: String,  // "init" | "auth" | "awaiting_2fa" | "provision" | "sign" | "install" | "done" | "error"
+    pub stage: String,  // "init" | "auth" | "awaiting_2fa" | "provision" | "sign" | "install" | "done" | "cancelled" | "error"
     pub progress: u8,
     pub logs: Vec<String>,
     pub error: Option<String>,
@@ -102,6 +119,8 @@ pub struct JobSnapshot {
 struct JobEntry {
     snapshot: JobSnapshot,
     pending_2fa_tx: Option<oneshot::Sender<Option<TwoFactorCallbackResponse>>>,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -124,6 +143,8 @@ impl JobStore {
                 updated_at: Utc::now().to_rfc3339(),
             },
             pending_2fa_tx: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
         };
         if let Ok(mut map) = self.jobs.lock() {
             // Keep at most 40 recent jobs in memory
@@ -185,6 +206,26 @@ impl JobStore {
     }
 
     pub fn submit_2fa(&self, id: &str, req: TwoFactorSubmitRequest) -> Result<(), String> {
+        // Validate action and code BEFORE consuming pending_2fa_tx so an accidental empty
+        // submission never kills the active 2FA prompt!
+        let response = match req.action.trim().to_lowercase().as_str() {
+            "cancel" => None,
+            "resend" => Some(TwoFactorCallbackResponse::ResendCode),
+            "device" => Some(TwoFactorCallbackResponse::SendToDevices),
+            "sms" => {
+                let pid = req.phone_id.unwrap_or(1);
+                Some(TwoFactorCallbackResponse::SendSms(pid))
+            }
+            "code" | "" => {
+                let clean = req.code.trim().to_string();
+                if clean.is_empty() {
+                    return Err("Verification code cannot be empty".to_string());
+                }
+                Some(TwoFactorCallbackResponse::SubmitCode(clean))
+            }
+            other => return Err(format!("Unsupported 2FA action: '{other}'")),
+        };
+
         let tx = {
             let mut map = self
                 .jobs
@@ -204,31 +245,62 @@ impl JobStore {
             tx
         };
 
-        let response = match req.action.trim().to_lowercase().as_str() {
-            "cancel" => None,
-            "resend" => Some(TwoFactorCallbackResponse::ResendCode),
-            "device" => Some(TwoFactorCallbackResponse::SendToDevices),
-            "sms" => {
-                let pid = req.phone_id.unwrap_or(1);
-                Some(TwoFactorCallbackResponse::SendSms(pid))
-            }
-            "code" | "" => {
-                let clean = req.code.trim().to_string();
-                if clean.is_empty() {
-                    return Err("Verification code cannot be empty".to_string());
-                }
-                Some(TwoFactorCallbackResponse::SubmitCode(clean))
-            }
-            other => return Err(format!("Unsupported 2FA action: '{other}'")),
-        };
-
         tx.send(response)
             .map_err(|_| "2FA prompt channel already closed".to_string())
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<(), String> {
+        let pending_tx = {
+            let mut map = self
+                .jobs
+                .lock()
+                .map_err(|_| "Internal job store lock poisoned".to_string())?;
+            let entry = map
+                .get_mut(id)
+                .ok_or_else(|| format!("Job '{id}' not found"))?;
+            if entry.snapshot.status == "completed" || entry.snapshot.status == "failed" {
+                return Ok(());
+            }
+            entry.cancel_flag.store(true, Ordering::SeqCst);
+            entry.cancel_notify.notify_waiters();
+            entry.snapshot.status = "failed".to_string();
+            entry.snapshot.stage = "cancelled".to_string();
+            entry.snapshot.two_factor = None;
+            entry.snapshot.error = Some("Job cancelled by user".to_string());
+            entry
+                .snapshot
+                .logs
+                .push("Cancellation requested by user".to_string());
+            entry.snapshot.updated_at = Utc::now().to_rfc3339();
+            entry.pending_2fa_tx.take()
+        };
+        if let Some(tx) = pending_tx {
+            let _ = tx.send(None);
+        }
+        Ok(())
+    }
+
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        self.jobs
+            .lock()
+            .ok()
+            .and_then(|map| map.get(id).map(|e| e.cancel_flag.load(Ordering::SeqCst)))
+            .unwrap_or(false)
+    }
+
+    pub fn cancel_handles(&self, id: &str) -> Option<(Arc<AtomicBool>, Arc<Notify>)> {
+        self.jobs.lock().ok().and_then(|map| {
+            map.get(id)
+                .map(|e| (e.cancel_flag.clone(), e.cancel_notify.clone()))
+        })
     }
 
     pub fn complete(&self, id: &str, msg: String) {
         if let Ok(mut map) = self.jobs.lock() {
             if let Some(entry) = map.get_mut(id) {
+                if entry.cancel_flag.load(Ordering::SeqCst) {
+                    return;
+                }
                 entry.snapshot.status = "completed".to_string();
                 entry.snapshot.stage = "done".to_string();
                 entry.snapshot.progress = 100;
@@ -244,6 +316,9 @@ impl JobStore {
     pub fn fail(&self, id: &str, err: String) {
         if let Ok(mut map) = self.jobs.lock() {
             if let Some(entry) = map.get_mut(id) {
+                if entry.snapshot.stage == "cancelled" {
+                    return;
+                }
                 entry.snapshot.status = "failed".to_string();
                 entry.snapshot.stage = "error".to_string();
                 entry.snapshot.two_factor = None;
@@ -265,7 +340,7 @@ impl JobStore {
 
 fn apple_spd_cache_path(data_dir: &Path, apple_id: &str) -> PathBuf {
     let mut hash: u64 = 14695981039346656037;
-    for b in apple_id.trim().to_lowercase().as_bytes() {
+    for b in apple_id.trim().to_ascii_lowercase().as_bytes() {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(1099511628211);
     }
@@ -279,32 +354,535 @@ fn load_cached_spd(path: &Path) -> Option<plist::Dictionary> {
 
 fn save_cached_spd(path: &Path, spd: &plist::Dictionary) {
     let mut buf = Vec::new();
-    if plist::to_writer_binary(&mut buf, spd).is_ok() {
-        let _ = std::fs::write(path, buf);
+    if plist::to_writer_binary(&mut buf, spd).is_err() {
+        return;
+    }
+    let tmp = path.with_file_name(format!(".spd_{}.tmp", Uuid::new_v4().simple()));
+    if std::fs::write(&tmp, &buf).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
-/// Extracts the `Entitlements` dictionary from a CMS-signed `.mobileprovision` blob.
-fn extract_profile_entitlements(raw_profile: &[u8]) -> plist::Dictionary {
-    let start = raw_profile
-        .windows(b"<?xml".len())
-        .position(|w| w == b"<?xml")
-        .or_else(|| raw_profile.windows(b"<plist".len()).position(|w| w == b"<plist"));
-    let end = raw_profile
-        .windows(b"</plist>".len())
-        .rposition(|w| w == b"</plist>")
-        .map(|i| i + b"</plist>".len());
-
-    if let (Some(s), Some(e)) = (start, end) {
-        if e > s {
-            if let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes(&raw_profile[s..e]) {
-                if let Some(ent) = dict.get("Entitlements").and_then(|v| v.as_dictionary()) {
-                    return ent.clone();
+/// Clear cached Apple GrandSlam SPD session file(s) from the data directory.
+pub fn clear_spd_cache(data_dir: &Path, apple_id: Option<&str>) -> usize {
+    let mut removed = 0usize;
+    if let Some(id) = apple_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = apple_spd_cache_path(data_dir, id);
+        if p.is_file() && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+        return removed;
+    }
+    if let Ok(entries) = std::fs::read_dir(data_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with("apple_spd_") && name_s.ends_with(".plist") {
+                if std::fs::remove_file(entry.path()).is_ok() {
+                    removed += 1;
                 }
             }
         }
     }
-    plist::Dictionary::new()
+    removed
+}
+
+fn redact_apple_id(apple_id: &str) -> String {
+    if let Some((user, domain)) = apple_id.split_once('@') {
+        let visible: String = user.chars().take(2).collect();
+        format!("{visible}***@{domain}")
+    } else {
+        "***".to_string()
+    }
+}
+
+fn validate_apple_id(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty()
+        || !clean.is_ascii()
+        || clean.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Apple ID must be a valid ASCII email address without spaces".to_string());
+    }
+    let Some((local, domain)) = clean.split_once('@') else {
+        return Err("A valid Apple ID email is required for on-device Zero-PC signing".to_string());
+    };
+    if local.is_empty() || domain.is_empty() || !domain.contains('.') || domain.contains('@') {
+        return Err("A valid Apple ID email is required for on-device Zero-PC signing".to_string());
+    }
+    Ok(clean)
+}
+
+/// Expand wildcard entitlements (`application-identifier`, `keychain-access-groups`) to match
+/// SignForge PC's `cert_manager.py:extract_entitlements_xml` 1:1 so Keychain sessions and
+/// LiveContainer shared slots stay 100% consistent across PC <-> Mobile renewals!
+pub fn expand_entitlements_for_bundle(
+    raw_entitlements: &plist::Dictionary,
+    team_id: &str,
+    bundle_id: &str,
+    is_livecontainer_bundle: bool,
+) -> plist::Dictionary {
+    let mut ent = raw_entitlements.clone();
+    let expected_full = if !team_id.is_empty() && !bundle_id.is_empty() {
+        format!("{team_id}.{bundle_id}")
+    } else {
+        bundle_id.to_string()
+    };
+
+    if !expected_full.is_empty() {
+        let app_id = ent
+            .get("application-identifier")
+            .and_then(|v| v.as_string())
+            .unwrap_or("")
+            .to_string();
+        if app_id.is_empty() || app_id == "*" || app_id.ends_with(".*") {
+            ent.insert(
+                "application-identifier".to_string(),
+                plist::Value::String(expected_full.clone()),
+            );
+        }
+    }
+
+    if is_livecontainer_bundle && !team_id.is_empty() {
+        let mut lc_groups = Vec::with_capacity(128);
+        lc_groups.push(plist::Value::String(format!(
+            "{team_id}.com.kdt.livecontainer.shared"
+        )));
+        for n in 1..128 {
+            lc_groups.push(plist::Value::String(format!(
+                "{team_id}.com.kdt.livecontainer.shared.{n}"
+            )));
+        }
+        ent.insert(
+            "keychain-access-groups".to_string(),
+            plist::Value::Array(lc_groups),
+        );
+    } else if !expected_full.is_empty() {
+        if let Some(orig_kag) = ent.get("keychain-access-groups").and_then(|v| v.as_array()) {
+            let expanded: Vec<plist::Value> = orig_kag
+                .iter()
+                .filter_map(|v| v.as_string())
+                .map(|entry| {
+                    if entry == "*" {
+                        plist::Value::String(expected_full.clone())
+                    } else if let Some(prefix) = entry.strip_suffix('*') {
+                        if expected_full.starts_with(prefix) {
+                            plist::Value::String(expected_full.clone())
+                        } else {
+                            plist::Value::String(entry.to_string())
+                        }
+                    } else {
+                        plist::Value::String(entry.to_string())
+                    }
+                })
+                .collect();
+            ent.insert(
+                "keychain-access-groups".to_string(),
+                plist::Value::Array(expanded),
+            );
+        }
+    }
+
+    if !team_id.is_empty() && !ent.contains_key("com.apple.developer.team-identifier") {
+        ent.insert(
+            "com.apple.developer.team-identifier".to_string(),
+            plist::Value::String(team_id.to_string()),
+        );
+    }
+
+    ent
+}
+
+fn profile_contains_certificate(raw_profile: &[u8], cert_der: &[u8]) -> bool {
+    let Ok(parsed) = ProvisioningProfile::parse(raw_profile) else {
+        return false;
+    };
+    let Some(dev_certs) = parsed
+        .plist()
+        .get("DeveloperCertificates")
+        .and_then(|v| v.as_array())
+    else {
+        return false;
+    };
+    dev_certs
+        .iter()
+        .filter_map(|v| v.as_data())
+        .any(|d| d == cert_der)
+}
+
+async fn download_verified_profile(
+    dev_session: &mut DeveloperSession,
+    team: &DeveloperTeam,
+    app_id: &AppId,
+    cert_der: &[u8],
+) -> Result<Profile, String> {
+    let mut profile = dev_session
+        .download_team_provisioning_profile(team, app_id, None)
+        .await
+        .map_err(|e| format!("Failed to download provisioning profile for '{}': {e}", app_id.identifier))?;
+
+    if !cert_der.is_empty()
+        && !profile_contains_certificate(profile.encoded_profile.as_ref(), cert_der)
+    {
+        // Apple Portal occasionally returns a cached profile right after a fresh CSR is issued;
+        // pause briefly and re-download once so our active signing certificate is included.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        if let Ok(refreshed) = dev_session
+            .download_team_provisioning_profile(team, app_id, None)
+            .await
+        {
+            profile = refreshed;
+        }
+    }
+    Ok(profile)
+}
+
+/// RAII temporary work directory guard that guarantees cleanup on every exit path.
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn create(base_dir: &Path, job_id: &str) -> Result<Self, String> {
+        let path = base_dir.join("work").join(format!("job_{job_id}"));
+        if path.exists() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+        std::fs::create_dir_all(&path)
+            .map_err(|e| format!("Failed creating job workspace: {e}"))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Safely extract an IPA into `dest_dir` with Zip-Slip, entry-count, and uncompressed-byte limits,
+/// returning the resolved `Payload/*.app` bundle directory.
+fn extract_ipa_safely(ipa_path: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    let file = std::fs::File::open(ipa_path)
+        .map_err(|e| format!("Failed to open IPA '{}': {e}", ipa_path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Invalid IPA zip archive: {e}"))?;
+
+    if archive.len() > MAX_EXTRACT_ENTRIES {
+        return Err(format!(
+            "IPA contains too many archive entries ({} > {MAX_EXTRACT_ENTRIES})",
+            archive.len()
+        ));
+    }
+
+    let mut total_written: u64 = 0;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed reading ZIP entry #{i}: {e}"))?;
+        let raw_name = entry.name().replace('\\', "/");
+        if raw_name.is_empty()
+            || raw_name.starts_with('/')
+            || raw_name.starts_with("__MACOSX/")
+        {
+            continue;
+        }
+
+        // Strict Zip Slip validation
+        let rel_path = Path::new(&raw_name);
+        let mut clean_rel = PathBuf::new();
+        for comp in rel_path.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let s = seg.to_string_lossy();
+                    if s.contains(':') {
+                        return Err(format!("Unsafe ZIP member rejected: {raw_name}"));
+                    }
+                    clean_rel.push(seg);
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!("ZIP path traversal blocked: {raw_name}"));
+                }
+            }
+        }
+        if clean_rel.as_os_str().is_empty() {
+            continue;
+        }
+
+        let out_path = dest_dir.join(&clean_rel);
+
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path)
+                .map_err(|e| format!("Failed creating directory '{}': {e}", clean_rel.display()))?;
+            continue;
+        }
+
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating parent dir: {e}"))?;
+        }
+
+        // Preserve Unix symlinks safely on iOS/macOS/Linux
+        let unix_mode = entry.unix_mode().unwrap_or(0o644);
+        let is_symlink = (unix_mode & 0o170000) == 0o120000;
+        if is_symlink {
+            let mut link_bytes = Vec::new();
+            entry
+                .by_ref()
+                .take(4096)
+                .read_to_end(&mut link_bytes)
+                .map_err(|e| format!("Failed reading symlink entry: {e}"))?;
+            let link_target = String::from_utf8_lossy(&link_bytes).into_owned();
+            // Reject symlinks escaping the extraction root
+            if link_target.starts_with('/') || link_target.contains("..") {
+                // Allow relative in-bundle framework symlinks like "Versions/Current/Foo"
+                if link_target.starts_with('/') {
+                    return Err(format!("Unsafe absolute symlink rejected in IPA: {link_target}"));
+                }
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&out_path);
+                std::os::unix::fs::symlink(&link_target, &out_path)
+                    .map_err(|e| format!("Failed creating symlink '{}': {e}", clean_rel.display()))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::write(&out_path, link_target.as_bytes())
+                    .map_err(|e| format!("Failed writing symlink placeholder: {e}"))?;
+            }
+            continue;
+        }
+
+        let mut dst = std::fs::File::create(&out_path)
+            .map_err(|e| format!("Failed creating extracted file '{}': {e}", clean_rel.display()))?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = entry
+                .read(&mut buf)
+                .map_err(|e| format!("Failed decompressing '{}': {e}", clean_rel.display()))?;
+            if n == 0 {
+                break;
+            }
+            total_written = total_written.saturating_add(n as u64);
+            if total_written > MAX_EXTRACT_TOTAL_BYTES {
+                return Err("IPA uncompressed size exceeds safety limit (4 GB)".to_string());
+            }
+            std::io::Write::write_all(&mut dst, &buf[..n])
+                .map_err(|e| format!("Failed writing '{}': {e}", clean_rel.display()))?;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_bits = unix_mode & 0o777;
+            if perm_bits != 0 {
+                let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(perm_bits));
+            }
+        }
+    }
+
+    let payload_dir = dest_dir.join("Payload");
+    let mut app_dirs: Vec<PathBuf> = std::fs::read_dir(&payload_dir)
+        .map_err(|_| "IPA archive does not contain a Payload/ directory".to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.extension().is_some_and(|ext| ext == "app")
+                && !p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().starts_with("._"))
+                    .unwrap_or(false)
+                && p.join("Info.plist").is_file()
+        })
+        .collect();
+    app_dirs.sort();
+
+    app_dirs
+        .into_iter()
+        .next()
+        .ok_or_else(|| "No valid Payload/*.app bundle found in IPA".to_string())
+}
+
+/// Detect whether an extracted `.app` bundle is a LiveContainer / SignForge All-in-One container.
+fn is_container_app_bundle(app_dir: &Path) -> bool {
+    if let Ok(raw) = std::fs::read(app_dir.join("Info.plist")) {
+        if let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes(&raw) {
+            if let Some(bid) = dict.get("CFBundleIdentifier").and_then(|v| v.as_string()) {
+                if bid.starts_with("com.kdt.livecontainer")
+                    || bid.starts_with("com.signforge.allinone")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let fw_dir = app_dir.join("Frameworks");
+    if let Ok(entries) = std::fs::read_dir(fw_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path().join("Info.plist");
+            if let Ok(raw) = std::fs::read(p) {
+                if let Ok(plist::Value::Dictionary(dict)) = plist::from_bytes(&raw) {
+                    if dict
+                        .get("SFSignForgeEmbedded")
+                        .and_then(|v| v.as_boolean())
+                        == Some(true)
+                    {
+                        return true;
+                    }
+                    if dict
+                        .get("CFBundleIdentifier")
+                        .and_then(|v| v.as_string())
+                        .map(|s| s.starts_with("com.SideStore.SideStore"))
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Prepare PlugIns/ and Watch/ before `Application::new`:
+/// - For SignForge All-in-One / LiveContainer: KEEP `PlugIns/LiveProcess.appex` (enables
+///   simultaneous Multi-App Multitask!) and strip other unused `.appex` plugins + `Watch/`.
+/// - For normal apps: strip all `PlugIns/` and `Watch/` so free 10-App-ID accounts never waste
+///   slots or fail installing mismatched extensions.
+fn prepare_plugins_for_signing(app_dir: &Path) -> (bool, Vec<String>) {
+    let is_container = is_container_app_bundle(app_dir);
+    let mut notes = Vec::new();
+
+    let watch_dir = app_dir.join("Watch");
+    if watch_dir.exists() {
+        let _ = std::fs::remove_dir_all(&watch_dir);
+        notes.push("Stripped Watch/ companion bundle".to_string());
+    }
+
+    let plugins_dir = app_dir.join("PlugIns");
+    if !plugins_dir.is_dir() {
+        return (is_container, notes);
+    }
+
+    if !is_container {
+        let _ = std::fs::remove_dir_all(&plugins_dir);
+        notes.push("Stripped PlugIns/ extensions (preserves free Apple ID App ID quota)".to_string());
+        return (false, notes);
+    }
+
+    // Container app: preserve LiveProcess.appex for Multitask, strip every other extension
+    let mut kept_liveprocess = false;
+    let mut stripped_others = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&plugins_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case("LiveProcess.appex") {
+                kept_liveprocess = true;
+            } else {
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+                stripped_others += 1;
+            }
+        }
+    }
+    if kept_liveprocess {
+        notes.push("Preserved PlugIns/LiveProcess.appex for Multi-App Multitask mode".to_string());
+    }
+    if stripped_others > 0 {
+        notes.push(format!("Stripped {stripped_others} unused extension(s) from PlugIns/"));
+    }
+    (true, notes)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstalledAppState {
+    QueryFailed,
+    NotInstalled,
+    Installed(Vec<String>),
+}
+
+/// Prefer paid/organization active Apple Developer teams over free individual teams.
+fn select_best_team(teams: Vec<DeveloperTeam>) -> Option<DeveloperTeam> {
+    if teams.len() <= 1 {
+        return teams.into_iter().next();
+    }
+    let score = |t: &DeveloperTeam| -> u8 {
+        let active = t
+            .status
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("active"))
+            .unwrap_or(true);
+        let is_org_or_enterprise = t
+            .r#type
+            .as_deref()
+            .map(|ty| {
+                let low = ty.to_ascii_lowercase();
+                low.contains("company") || low.contains("organization") || low.contains("in-house")
+            })
+            .unwrap_or(false);
+        let is_free = t
+            .r#type
+            .as_deref()
+            .map(|ty| ty.to_ascii_lowercase().contains("free"))
+            .unwrap_or(false);
+
+        (if active { 4 } else { 0 })
+            + (if is_org_or_enterprise { 2 } else { 0 })
+            + (if !is_free { 1 } else { 0 })
+    };
+
+    teams.into_iter().max_by_key(score)
+}
+
+/// Smart certificate revocation priority when hitting Apple's 7460 certificate limit:
+///   1. Revoke stale certs matching our own mobile machine_name or unknown machines FIRST
+///   2. Explicitly PROTECT "SignForge PC" certs so PC <-> Mobile never fight in a revoke loop!
+///   3. Only revoke "SignForge PC" as absolute last resort when no other cert exists.
+fn choose_cert_serial_to_revoke(
+    certs: &[DevelopmentCertificate],
+    mobile_machine_name: &str,
+) -> Option<String> {
+    let mut ranked: Vec<(u8, String)> = certs
+        .iter()
+        .filter_map(|c| {
+            let serial = c.serial_number.as_ref()?.clone();
+            let mname = c.machine_name.as_deref().unwrap_or("").trim();
+            let low = mname.to_ascii_lowercase();
+            // Lower priority number = revoke FIRST
+            let priority = if low == mobile_machine_name.to_ascii_lowercase() {
+                0 // Stale cert from this same mobile device
+            } else if low.contains("signforge pc") {
+                3 // PROTECT SignForge PC cert to avoid PC <-> Mobile ping-pong!
+            } else if low.contains("signforge") {
+                1 // Older SignForge Mobile cert
+            } else {
+                2 // Other machine cert
+            };
+            Some((priority, serial))
+        })
+        .collect();
+
+    ranked.sort_by_key(|(prio, _)| *prio);
+    ranked.into_iter().next().map(|(_, serial)| serial)
 }
 
 pub async fn run_sideload_job(
@@ -325,6 +903,14 @@ async fn run_sideload_inner(
     data_dir: &Path,
     req: SideloadRequest,
 ) -> Result<String, String> {
+    let check_cancelled = || -> Result<(), String> {
+        if store.is_cancelled(job_id) {
+            Err("Job cancelled by user".to_string())
+        } else {
+            Ok(())
+        }
+    };
+
     let ipa_path = PathBuf::from(&req.ipa_path);
     if !ipa_path.is_file() {
         return Err(format!("IPA file not found at '{}'", ipa_path.display()));
@@ -338,10 +924,7 @@ async fn run_sideload_inner(
         ));
     }
 
-    let apple_id = req.apple_id.trim().to_string();
-    if apple_id.is_empty() || !apple_id.contains('@') {
-        return Err("A valid Apple ID email is required for on-device Zero-PC signing".to_string());
-    }
+    let apple_id = validate_apple_id(&req.apple_id)?;
     if req.apple_password.is_empty() {
         return Err("Apple ID password is required for on-device Zero-PC signing".to_string());
     }
@@ -370,6 +953,10 @@ async fn run_sideload_inner(
         req.machine_name.trim().to_string()
     };
 
+    // Serialize overlapping sideload jobs cleanly so Apple Portal / LocalDevVPN / Heartbeat never race
+    let _job_lock = sideload_mutex().lock().await;
+    check_cancelled()?;
+
     store.update(
         job_id,
         Some("init"),
@@ -382,6 +969,8 @@ async fn run_sideload_inner(
             .error
             .unwrap_or_else(|| format!("LocalDevVPN unreachable at {device_ip}:62078")));
     }
+    check_cancelled()?;
+
     let provider = build_tcp_provider(&pairing_path, &device_ip)?;
     let pairing_bytes = std::fs::read(&pairing_path)
         .map_err(|e| format!("Failed to read pairing file bytes: {e}"))?;
@@ -393,11 +982,12 @@ async fn run_sideload_inner(
     std::fs::create_dir_all(&cert_store_dir)
         .map_err(|e| format!("Failed to create sideload storage dir: {e}"))?;
 
+    let redacted_id = redact_apple_id(&apple_id);
     store.update(
         job_id,
         Some("auth"),
         Some(16),
-        Some(format!("Authenticating {apple_id} via Private Anisette v3 ({anisette_url})")),
+        Some(format!("Authenticating {redacted_id} via Private Anisette v3 ({anisette_url})")),
     );
 
     let spd_cache_path = apple_spd_cache_path(data_dir, &apple_id);
@@ -417,18 +1007,31 @@ async fn run_sideload_inner(
                 .await
             {
                 cached_account.spd = Some(cached_spd);
-                if let Ok(sess) = DeveloperSession::from_account(&mut cached_account).await {
-                    store.update(
-                        job_id,
-                        Some("provision"),
-                        Some(34),
-                        Some("Restored saved Apple Developer session (no 2FA needed)".to_string()),
-                    );
-                    dev_session_opt = Some(sess);
+                match tokio::time::timeout(
+                    Duration::from_secs(20),
+                    DeveloperSession::from_account(&mut cached_account),
+                )
+                .await
+                {
+                    Ok(Ok(sess)) => {
+                        store.update(
+                            job_id,
+                            Some("provision"),
+                            Some(34),
+                            Some("Restored saved Apple Developer session (no 2FA needed)".to_string()),
+                        );
+                        dev_session_opt = Some(sess);
+                    }
+                    _ => {
+                        // Purge stale/expired SPD token so it isn't retried on every future job
+                        let _ = std::fs::remove_file(&spd_cache_path);
+                    }
                 }
             }
         }
     }
+
+    check_cancelled()?;
 
     // 2. Fall back to full Apple GrandSlam SRP + interactive 2FA login and cache fresh SPD.
     let mut dev_session = match dev_session_opt {
@@ -443,16 +1046,46 @@ async fn run_sideload_inner(
 
             let store_2fa = store.clone();
             let job_id_2fa = job_id.to_string();
+            let cancel_handles = store.cancel_handles(job_id);
             let tfa_callback = move |params: TwoFactorCallbackParams| {
                 let store_inner = store_2fa.clone();
                 let jid = job_id_2fa.clone();
+                let cancel_handles_inner = cancel_handles.clone();
                 async move {
                     let (tx, rx) = oneshot::channel::<Option<TwoFactorCallbackResponse>>();
                     store_inner.set_awaiting_2fa(&jid, TwoFactorChallengeDto::from(params), tx);
-                    match rx.await {
-                        Ok(Some(resp)) => Ok(resp),
-                        Ok(None) => Err(rootcause::report!("User cancelled Two-Factor Authentication").into()),
-                        Err(_) => Err(rootcause::report!("2FA verification channel closed").into()),
+
+                    let timeout = tokio::time::sleep(Duration::from_secs(TWO_FACTOR_TIMEOUT_SECS));
+                    tokio::pin!(timeout);
+
+                    if let Some((flag, notify)) = cancel_handles_inner {
+                        if flag.load(Ordering::SeqCst) {
+                            return Err(rootcause::report!("Job cancelled by user").into());
+                        }
+                        tokio::select! {
+                            res = rx => match res {
+                                Ok(Some(resp)) => Ok(resp),
+                                Ok(None) => Err(rootcause::report!("User cancelled Two-Factor Authentication").into()),
+                                Err(_) => Err(rootcause::report!("2FA verification channel closed").into()),
+                            },
+                            _ = notify.notified() => {
+                                Err(rootcause::report!("Job cancelled by user during 2FA").into())
+                            },
+                            _ = &mut timeout => {
+                                Err(rootcause::report!("Two-Factor Authentication timed out after 5 minutes").into())
+                            }
+                        }
+                    } else {
+                        tokio::select! {
+                            res = rx => match res {
+                                Ok(Some(resp)) => Ok(resp),
+                                Ok(None) => Err(rootcause::report!("User cancelled Two-Factor Authentication").into()),
+                                Err(_) => Err(rootcause::report!("2FA verification channel closed").into()),
+                            },
+                            _ = &mut timeout => {
+                                Err(rootcause::report!("Two-Factor Authentication timed out after 5 minutes").into())
+                            }
+                        }
                     }
                 }
             };
@@ -462,6 +1095,8 @@ async fn run_sideload_inner(
                 .login(&req.apple_password, tfa_callback)
                 .await
                 .map_err(|e| format!("Apple ID authentication failed: {e}"))?;
+
+            check_cancelled()?;
 
             if let Some(ref fresh_spd) = account.spd {
                 save_cached_spd(&spd_cache_path, fresh_spd);
@@ -480,6 +1115,8 @@ async fn run_sideload_inner(
         }
     };
 
+    check_cancelled()?;
+
     store.update(
         job_id,
         Some("sign"),
@@ -497,17 +1134,19 @@ async fn run_sideload_inner(
     // so iOS 17–27 does not tear down Lockdown child services mid-transfer.
     let _heartbeat = start_heartbeat_guard(&provider).await?;
 
-    let device_info = IdeviceInfo::from_device(&provider)
-        .await
-        .map_err(|e| format!("Failed to read device info over LocalDevVPN: {e:?}"))?;
+    let device_info = tokio::time::timeout(
+        Duration::from_secs(20),
+        IdeviceInfo::from_device(&provider),
+    )
+    .await
+    .map_err(|_| "Timed out reading device info over LocalDevVPN".to_string())?
+    .map_err(|e| format!("Failed to read device info over LocalDevVPN: {e:?}"))?;
 
     let teams = dev_session
         .list_teams()
         .await
         .map_err(|e| format!("Failed to list Apple Developer teams: {e}"))?;
-    let team = teams
-        .into_iter()
-        .next()
+    let team = select_best_team(teams)
         .ok_or_else(|| "No Apple Developer teams available on this account".to_string())?;
 
     dev_session
@@ -515,8 +1154,37 @@ async fn run_sideload_inner(
         .await
         .map_err(|e| format!("Failed to register iPhone with Apple Developer Portal: {e}"))?;
 
+    check_cancelled()?;
+
+    // Smart certificate revocation protecting SignForge PC certificates from revocation ping-pong
     let storage = FsStorage::new(cert_store_dir);
-    let max_certs_behavior: MaxCertsBehavior<MaxCertsCallbackBox> = MaxCertsBehavior::Revoke;
+    let mname_for_cb = machine_name.clone();
+    let store_cert_cb = store.clone();
+    let jid_cert_cb = job_id.to_string();
+    let smart_revoke_cb: MaxCertsCallbackBox = Box::new(move |certs: Vec<DevelopmentCertificate>| {
+        let mn = mname_for_cb.clone();
+        let st = store_cert_cb.clone();
+        let jid = jid_cert_cb.clone();
+        Box::pin(async move {
+            let picked = choose_cert_serial_to_revoke(&certs, &mn);
+            if let Some(ref serial) = picked {
+                st.update(
+                    &jid,
+                    Some("provision"),
+                    None,
+                    Some(format!(
+                        "Apple certificate limit reached — revoking oldest non-PC cert ({serial})"
+                    )),
+                );
+                Ok(Some(vec![serial.clone()]))
+            } else {
+                Ok(None)
+            }
+        })
+    });
+    let max_certs_behavior: MaxCertsBehavior<MaxCertsCallbackBox> =
+        MaxCertsBehavior::Prompt(smart_revoke_cb);
+
     let cert_identity = CertificateIdentity::retrieve(
         &machine_name,
         &apple_id,
@@ -527,16 +1195,46 @@ async fn run_sideload_inner(
     )
     .await
     .map_err(|e| format!("Failed to retrieve signing certificate: {e}"))?;
+    let cert_der = cert_identity.certificate.to_der().unwrap_or_default();
+
+    check_cancelled()?;
 
     store.update(
         job_id,
         Some("provision"),
-        Some(48),
-        Some("Signing certificate ready — resolving App ID & provisioning profile...".to_string()),
+        Some(46),
+        Some("Signing certificate ready — unpacking IPA in isolated workspace...".to_string()),
     );
 
-    let mut app = Application::new(ipa_path.clone())
-        .map_err(|e| format!("Failed to extract IPA bundle: {e}"))?;
+    // Extract IPA safely in a dedicated blocking thread so Tokio worker threads never stall HeartbeatGuard!
+    let work_guard = TempDirGuard::create(data_dir, job_id)?;
+    let extract_src = ipa_path.clone();
+    let extract_dst = work_guard.path().to_path_buf();
+    let (mut app, plugin_notes, original_bg_tasks) = tokio::task::spawn_blocking(move || -> Result<(Application, Vec<String>, Vec<String>), String> {
+        let app_dir = extract_ipa_safely(&extract_src, &extract_dst)?;
+        let (_is_container, notes) = prepare_plugins_for_signing(&app_dir);
+        let app = Application::new(app_dir)
+            .map_err(|e| format!("Failed to inspect extracted .app bundle: {e}"))?;
+        let orig_bg: Vec<String> = app
+            .bundle
+            .app_info
+            .get("BGTaskSchedulerPermittedIdentifiers")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_string().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((app, notes, orig_bg))
+    })
+    .await
+    .map_err(|e| format!("IPA extraction worker aborted: {e}"))??;
+
+    for note in plugin_notes {
+        store.update(job_id, Some("provision"), None, Some(note));
+    }
+
     let special = app.get_special_app();
     let main_bundle_id = app
         .main_bundle_id()
@@ -546,9 +1244,7 @@ async fn run_sideload_inner(
         .map_err(|e| format!("Failed to read app name from IPA: {e}"))?;
 
     // Case-insensitive App ID lookup: Apple's Developer Portal enforces case-insensitive uniqueness
-    // while SignForge PC registers lowercase `.teamid` suffixes (e.g. `com.app.q6jupzxd56`). Matching
-    // case-insensitively reuses existing App IDs cleanly (preventing DeveloperError 9401) AND ensures
-    // exact case-preserving in-place renewal on iOS without data loss or duplicate icons!
+    // while SignForge PC registers lowercase `.teamid` suffixes (e.g. `com.app.abc123def4`).
     let team_suffix = format!(".{}", team.team_id);
     let base_bundle_id = if main_bundle_id
         .to_ascii_lowercase()
@@ -573,7 +1269,7 @@ async fn run_sideload_inner(
         store.update(
             job_id,
             Some("provision"),
-            Some(52),
+            Some(50),
             Some(format!("Matched existing App ID '{}' for in-place renewal", found.identifier)),
         );
         found.clone()
@@ -582,7 +1278,7 @@ async fn run_sideload_inner(
         store.update(
             job_id,
             Some("provision"),
-            Some(52),
+            Some(50),
             Some(format!("Registering new App ID '{new_id}'...")),
         );
         dev_session
@@ -593,7 +1289,7 @@ async fn run_sideload_inner(
 
     let main_app_id_str = main_app_id.identifier.clone();
 
-    // Update main bundle + all PlugIns extensions cleanly (even if an extension had a prior prefix)
+    // Update main bundle + all kept extensions cleanly (specifically LiveProcess.appex -> <main>.LiveProcess)
     for ext in app.bundle.app_extensions_mut().iter_mut() {
         if let Some(ext_id) = ext.bundle_identifier().map(str::to_string) {
             let new_ext_id = if ext_id.starts_with(&main_bundle_id) && ext_id.len() > main_bundle_id.len() {
@@ -608,33 +1304,62 @@ async fn run_sideload_inner(
     }
     app.bundle.set_bundle_identifier(&main_app_id_str);
 
-    // Inspect whether this exact Bundle ID is ALREADY installed on the iPhone so in-place renewal
-    // preserves its exact `com.apple.security.application-groups` state!
-    // CRITICAL: Apps like AyuGram/Swiftgram fall back to `Library/AppGroupFallback` when installed
-    // without an App Group; suddenly adding an App Group on renewal switches them to a brand-new
-    // empty shared container and makes all chats/login appear wiped!
-    let installed_app_groups: Option<Vec<String>> = {
+    // Preserve SignForge Mobile's exact BGTask identifier (`com.signforge.mobile.autorefresh`)
+    // so Bundle::set_bundle_identifier's string replacement never breaks background auto-refresh!
+    if original_bg_tasks
+        .iter()
+        .any(|id| id == "com.signforge.mobile.autorefresh")
+    {
+        let mut bg_list: Vec<plist::Value> = app
+            .bundle
+            .app_info
+            .get("BGTaskSchedulerPermittedIdentifiers")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if !bg_list
+            .iter()
+            .any(|v| v.as_string() == Some("com.signforge.mobile.autorefresh"))
+        {
+            bg_list.push(plist::Value::String(
+                "com.signforge.mobile.autorefresh".to_string(),
+            ));
+        }
+        app.bundle.app_info.insert(
+            "BGTaskSchedulerPermittedIdentifiers".to_string(),
+            plist::Value::Array(bg_list),
+        );
+    }
+
+    // Tri-state query of installed entitlements so in-place renewal NEVER accidentally switches
+    // an app like AyuGram off `/Library/AppGroupFallback`, AND transient VPN query failures NEVER
+    // disable APG3427HIY on an app that already uses App Groups!
+    let installed_state: InstalledAppState = {
         use idevice::{IdeviceService, installation_proxy::InstallationProxyClient};
-        match InstallationProxyClient::connect(&provider).await {
-            Ok(mut ipx) => match ipx.get_apps(Some("User"), Some(vec![main_app_id_str.clone()])).await {
-                Ok(map) => map
-                    .get(&main_app_id_str)
-                    .and_then(|v| v.as_dictionary())
-                    .map(|dict| {
-                        dict.get("Entitlements")
-                            .and_then(|e| e.as_dictionary())
-                            .and_then(|e| e.get("com.apple.security.application-groups"))
-                            .and_then(|g| g.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|x| x.as_string().map(str::to_string))
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default()
-                    }),
-                Err(_) => None,
+        match tokio::time::timeout(Duration::from_secs(12), async {
+            let mut ipx = InstallationProxyClient::connect(&provider).await?;
+            ipx.get_apps(Some("User"), Some(vec![main_app_id_str.clone()])).await
+        })
+        .await
+        {
+            Ok(Ok(map)) => match map.get(&main_app_id_str).and_then(|v| v.as_dictionary()) {
+                Some(dict) => {
+                    let groups = dict
+                        .get("Entitlements")
+                        .and_then(|e| e.as_dictionary())
+                        .and_then(|e| e.get("com.apple.security.application-groups"))
+                        .and_then(|g| g.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_string().map(str::to_string))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    InstalledAppState::Installed(groups)
+                }
+                None => InstalledAppState::NotInstalled,
             },
-            Err(_) => None,
+            _ => InstalledAppState::QueryFailed,
         }
     };
 
@@ -647,72 +1372,105 @@ async fn run_sideload_inner(
                 | SpecialApp::LiveContainer
         )
     );
+    let is_livecontainer_family = matches!(
+        special,
+        Some(SpecialApp::SideStoreLc | SpecialApp::LiveContainer)
+    );
 
-    // Determine whether this app should have an App Group attached:
-    //  1. Special container apps (SignForge All-in-One / LiveContainer / SideStore) ALWAYS need one.
-    //  2. Already-installed normal apps KEEP an App Group ONLY if they already had one installed.
-    //  3. Brand-new normal apps match SignForge PC (no forced App Group), ensuring 1:1 PC <-> Mobile parity.
-    let target_group_id: Option<String> = if is_special_container {
-        if let Some(existing_group) = installed_app_groups.as_ref().and_then(|v| v.first()) {
-            Some(existing_group.clone())
-        } else if Some(SpecialApp::SideStoreLc) == special {
-            Some(format!("group.com.SideStore.SideStore.{}", team.team_id))
-        } else {
-            Some(format!("group.{main_app_id_str}"))
+    // Resolve all target App Groups to preserve/assign
+    let target_groups: Option<Vec<String>> = match &installed_state {
+        InstalledAppState::Installed(existing) => {
+            if !existing.is_empty() {
+                Some(existing.clone())
+            } else if is_special_container {
+                if Some(SpecialApp::SideStoreLc) == special {
+                    Some(vec![format!("group.com.SideStore.SideStore.{}", team.team_id)])
+                } else {
+                    Some(vec![format!("group.{main_app_id_str}")])
+                }
+            } else {
+                Some(Vec::new()) // Explicitly installed WITHOUT App Groups -> keep APG3427HIY off!
+            }
         }
-    } else if let Some(existing_group) = installed_app_groups.as_ref().and_then(|v| v.first()) {
-        Some(existing_group.clone())
-    } else {
-        None
+        InstalledAppState::NotInstalled => {
+            if is_special_container {
+                if Some(SpecialApp::SideStoreLc) == special {
+                    Some(vec![format!("group.com.SideStore.SideStore.{}", team.team_id)])
+                } else {
+                    Some(vec![format!("group.{main_app_id_str}")])
+                }
+            } else {
+                Some(Vec::new()) // New normal app matches SignForge PC (no forced App Group)
+            }
+        }
+        InstalledAppState::QueryFailed => {
+            if is_special_container {
+                if Some(SpecialApp::SideStoreLc) == special {
+                    Some(vec![format!("group.com.SideStore.SideStore.{}", team.team_id)])
+                } else {
+                    Some(vec![format!("group.{main_app_id_str}")])
+                }
+            } else {
+                None // Do NOT mutate Portal APG3427HIY when device query failed transiently!
+            }
+        }
     };
 
     let mut active_group_identifier = format!("group.{main_app_id_str}");
+    let mut assigned_app_groups: Vec<AppGroup> = Vec::new();
 
-    if let Some(desired_group) = target_group_id {
-        let existing_groups = dev_session
-            .list_app_groups(&team, None)
-            .await
-            .map_err(|e| format!("Failed to list Apple App Groups: {e}"))?;
+    if let Some(ref desired_groups) = target_groups {
+        if !desired_groups.is_empty() {
+            let existing_groups = dev_session
+                .list_app_groups(&team, None)
+                .await
+                .map_err(|e| format!("Failed to list Apple App Groups: {e}"))?;
 
-        let app_group = if let Some(found) = existing_groups
-            .iter()
-            .find(|g| g.identifier.eq_ignore_ascii_case(&desired_group))
-        {
-            found.clone()
+            main_app_id
+                .ensure_group_feature(&mut dev_session, &team)
+                .await
+                .map_err(|e| format!("Failed to enable App Groups feature on App ID: {e}"))?;
+
+            for desired_group in desired_groups {
+                let app_group = if let Some(found) = existing_groups
+                    .iter()
+                    .find(|g| g.identifier.eq_ignore_ascii_case(desired_group))
+                {
+                    found.clone()
+                } else {
+                    dev_session
+                        .add_app_group(&team, &main_app_name, desired_group, None)
+                        .await
+                        .map_err(|e| format!("Failed to register Apple App Group '{desired_group}': {e}"))?
+                };
+
+                dev_session
+                    .assign_app_group(&team, &app_group, &main_app_id, None)
+                    .await
+                    .map_err(|e| format!("Failed to assign App Group '{}': {e}", app_group.identifier))?;
+
+                if assigned_app_groups.is_empty() {
+                    active_group_identifier = app_group.identifier.clone();
+                }
+                assigned_app_groups.push(app_group);
+            }
         } else {
-            dev_session
-                .add_app_group(&team, &main_app_name, &desired_group, None)
-                .await
-                .map_err(|e| format!("Failed to register Apple App Group '{desired_group}': {e}"))?
-        };
-
-        main_app_id
-            .ensure_group_feature(&mut dev_session, &team)
-            .await
-            .map_err(|e| format!("Failed to enable App Groups feature on App ID: {e}"))?;
-
-        dev_session
-            .assign_app_group(&team, &app_group, &main_app_id, None)
-            .await
-            .map_err(|e| format!("Failed to assign App Group '{}': {e}", app_group.identifier))?;
-
-        active_group_identifier = app_group.identifier;
-    } else {
-        // Ensure App Groups stays disabled on Apple Portal if it was previously toggled on accidentally,
-        // so the app stays in its original private container (`Documents/` / `Library/AppGroupFallback`).
-        let portal_has_app_groups = main_app_id
-            .features
-            .get("APG3427HIY")
-            .and_then(|v| v.as_boolean())
-            .unwrap_or(false);
-        if portal_has_app_groups {
-            let mut disable_feats = plist::Dictionary::new();
-            disable_feats.insert("APG3427HIY".to_string(), plist::Value::Boolean(false));
-            if let Ok(updated_id) = dev_session
-                .update_app_id(&team, &main_app_id, disable_feats, None)
-                .await
-            {
-                main_app_id = updated_id;
+            // Confirmed installed without App Groups (or brand-new normal app): ensure APG3427HIY is off
+            // so apps like AyuGram stay in their original `Library/AppGroupFallback` container!
+            let portal_has_app_groups = main_app_id
+                .features
+                .get("APG3427HIY")
+                .and_then(|v| v.as_boolean())
+                .unwrap_or(false);
+            if portal_has_app_groups {
+                let mut disable_feats = plist::Dictionary::new();
+                disable_feats.insert("APG3427HIY".to_string(), plist::Value::Boolean(false));
+                if let Ok(updated_id) = dev_session
+                    .update_app_id(&team, &main_app_id, disable_feats, None)
+                    .await
+                {
+                    main_app_id = updated_id;
+                }
             }
         }
     }
@@ -733,24 +1491,97 @@ async fn run_sideload_inner(
     .await
     .map_err(|e| format!("Failed to prepare app container metadata: {e}"))?;
 
-    let main_provisioning_profile = dev_session
-        .download_team_provisioning_profile(&team, &main_app_id, None)
-        .await
-        .map_err(|e| format!("Failed to download provisioning profile: {e}"))?;
+    check_cancelled()?;
 
-    let main_entitlements = extract_profile_entitlements(main_provisioning_profile.encoded_profile.as_ref());
-    let mut provisioning_profiles: Vec<(String, Profile, plist::Dictionary)> = app
+    let main_provisioning_profile =
+        download_verified_profile(&mut dev_session, &team, &main_app_id, &cert_der).await?;
+
+    // Provision dedicated App ID + shared App Group + provisioning profile for every kept extension
+    // (specifically `PlugIns/LiveProcess.appex` -> `<main_app_id>.LiveProcess` for Multitask mode!).
+    let mut extension_profiles: Vec<(String, Profile, plist::Dictionary)> = Vec::new();
+    let ext_descriptors: Vec<(String, String)> = app
         .bundle
         .app_extensions()
         .iter()
-        .map(|ext| {
-            (
-                ext.bundle_identifier().unwrap_or_default().to_string(),
-                main_provisioning_profile.clone(),
-                main_entitlements.clone(),
-            )
+        .filter_map(|ext| {
+            let bid = ext.bundle_identifier()?.to_string();
+            let name = ext.bundle_name().unwrap_or("LiveProcess").to_string();
+            Some((bid, name))
         })
         .collect();
+
+    for (ext_bid, ext_name) in ext_descriptors {
+        let mut ext_app_id = if let Some(found) = existing_ids
+            .app_ids
+            .iter()
+            .find(|id| id.identifier.eq_ignore_ascii_case(&ext_bid))
+        {
+            found.clone()
+        } else {
+            store.update(
+                job_id,
+                Some("provision"),
+                Some(54),
+                Some(format!("Registering extension App ID '{ext_bid}' (Multitask LiveProcess)...")),
+            );
+            dev_session
+                .add_app_id(&team, &ext_name, &ext_bid, None)
+                .await
+                .map_err(|e| format!("Failed to register extension App ID '{ext_bid}': {e}"))?
+        };
+
+        // Ensure extension bundle_id matches Apple Portal's exact casing
+        let exact_ext_bid = ext_app_id.identifier.clone();
+        if exact_ext_bid != ext_bid {
+            for ext in app.bundle.app_extensions_mut().iter_mut() {
+                if ext
+                    .bundle_identifier()
+                    .map(|b| b.eq_ignore_ascii_case(&exact_ext_bid))
+                    .unwrap_or(false)
+                {
+                    ext.set_bundle_identifier(&exact_ext_bid);
+                }
+            }
+        }
+
+        if !assigned_app_groups.is_empty() {
+            ext_app_id
+                .ensure_group_feature(&mut dev_session, &team)
+                .await
+                .map_err(|e| format!("Failed to enable App Groups on extension '{exact_ext_bid}': {e}"))?;
+            for grp in &assigned_app_groups {
+                dev_session
+                    .assign_app_group(&team, grp, &ext_app_id, None)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Failed to assign App Group '{}' to extension '{exact_ext_bid}': {e}",
+                            grp.identifier
+                        )
+                    })?;
+            }
+        }
+
+        let ext_profile =
+            download_verified_profile(&mut dev_session, &team, &ext_app_id, &cert_der).await?;
+        let parsed_ext = ProvisioningProfile::parse(ext_profile.encoded_profile.as_ref())
+            .map_err(|e| format!("Failed to parse extension provisioning profile: {e}"))?;
+        let is_liveprocess = exact_ext_bid.to_ascii_lowercase().ends_with("liveprocess");
+        let ext_entitlements = expand_entitlements_for_bundle(
+            parsed_ext.entitlements(),
+            &team.team_id,
+            &exact_ext_bid,
+            is_livecontainer_family && is_liveprocess,
+        );
+
+        store.update(
+            job_id,
+            Some("provision"),
+            Some(56),
+            Some(format!("Provisioned dedicated profile for extension '{exact_ext_bid}'")),
+        );
+        extension_profiles.push((exact_ext_bid, ext_profile, ext_entitlements));
+    }
 
     app.bundle
         .write_info()
@@ -764,6 +1595,8 @@ async fn run_sideload_inner(
             .map_err(|e| format!("Failed writing framework Info.plist: {e}"))?;
     }
 
+    check_cancelled()?;
+
     store.update(
         job_id,
         Some("sign"),
@@ -771,28 +1604,52 @@ async fn run_sideload_inner(
         Some(format!("Signing {main_app_id_str} with Apple Development certificate...")),
     );
 
-    let store_prog = store.clone();
-    let job_id_prog = job_id.to_string();
-    let sign_cb = move |fraction: f32| {
-        let s = store_prog.clone();
-        let jid = job_id_prog.clone();
-        async move {
-            let pct = (58.0 + fraction.clamp(0.0, 1.0) * 14.0) as u8;
-            s.update(&jid, Some("sign"), Some(pct), None);
-        }
-    };
+    // Run CPU-heavy code signing inside `spawn_blocking` so HeartbeatGuard's Marco/Polo loop
+    // is never starved on large IPAs, using expanded entitlements matching SignForge PC 1:1!
+    let bundle_dir_for_sign = app.bundle.bundle_dir.clone();
+    let team_id_for_sign = team.team_id.clone();
+    let main_bid_for_sign = main_app_id_str.clone();
+    let main_profile_bytes = main_provisioning_profile.encoded_profile.as_ref().to_vec();
+    let ext_sign_entries: Vec<(String, Vec<u8>, plist::Dictionary)> = extension_profiles
+        .into_iter()
+        .map(|(bid, prof, ent)| (bid, prof.encoded_profile.as_ref().to_vec(), ent))
+        .collect();
+    let private_key = cert_identity.private_key.clone();
+    let signing_cert = cert_identity.certificate.clone();
+    let parsed_main_for_chain = ProvisioningProfile::parse(&main_profile_bytes)
+        .map_err(|e| format!("Failed parsing main provisioning profile: {e}"))?;
+    let cert_chain = cert_identity
+        .profile_to_certificate_chain(&parsed_main_for_chain)
+        .map_err(|e| format!("Failed building Apple certificate chain: {e}"))?;
+    let main_entitlements = expand_entitlements_for_bundle(
+        parsed_main_for_chain.entitlements(),
+        &team_id_for_sign,
+        &main_bid_for_sign,
+        is_livecontainer_family,
+    );
 
-    sideload_sign::sign(
-        &mut app,
-        &cert_identity,
-        &main_provisioning_profile,
-        &mut provisioning_profiles,
-        &special,
-        &team,
-        Some(sign_cb),
-    )
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let signer = RustCryptoCmsSigner::new(private_key, signing_cert, cert_chain);
+        let mut settings =
+            BundleSigningSettings::new(&team_id_for_sign, main_entitlements, Some(&signer));
+        settings.embedded_mobileprovision = Some(main_profile_bytes.as_slice());
+        settings.embedded_mobileprovisions_by_bundle_id = ext_sign_entries
+            .iter()
+            .map(|(bid, bytes, _)| (bid.clone(), bytes.as_slice()))
+            .collect::<BTreeMap<_, _>>();
+        settings.entitlements_by_bundle_id = ext_sign_entries
+            .iter()
+            .map(|(bid, _, ent)| (bid.clone(), ent.clone()))
+            .collect();
+
+        sign_bundle(&bundle_dir_for_sign, &settings)
+            .map_err(|e| format!("On-device code signing failed: {e}"))?;
+        Ok(())
+    })
     .await
-    .map_err(|e| format!("On-device code signing failed: {e}"))?;
+    .map_err(|e| format!("Code signing worker aborted: {e}"))??;
+
+    check_cancelled()?;
 
     store.update(
         job_id,
@@ -825,7 +1682,12 @@ async fn run_sideload_inner(
     })
     .await;
 
-    let _ = std::fs::remove_dir_all(&app.bundle.bundle_dir);
+    // Clean up extracted workspace on a blocking thread (work_guard Drop is our backup safety net)
+    let cleanup_path = work_guard.path().to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::remove_dir_all(cleanup_path);
+    })
+    .await;
 
     install_res.map_err(|e| format!("On-device install failed: {e:?}"))?;
 

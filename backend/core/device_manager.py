@@ -1016,6 +1016,10 @@ async def get_installed_apps_and_profiles(udid: str, *, force: bool = False) -> 
 
         is_sideloaded = (not is_app_store) and (bool(matched_profile) or is_dev_signer)
 
+        entitlements_dict = meta.get("Entitlements") if isinstance(meta.get("Entitlements"), dict) else {}
+        raw_groups = entitlements_dict.get("com.apple.security.application-groups")
+        app_groups_list = [str(g) for g in raw_groups if isinstance(g, str)] if isinstance(raw_groups, list) else []
+
         apps_list.append(
             {
                 "bundle_id": bundle_id,
@@ -1027,6 +1031,7 @@ async def get_installed_apps_and_profiles(udid: str, *, force: bool = False) -> 
                 "version": str(meta.get("CFBundleShortVersionString") or meta.get("CFBundleVersion") or ""),
                 "signer_identity": signer,
                 "is_sideloaded": is_sideloaded,
+                "application_groups": app_groups_list,
                 "profile_name": matched_profile.get("name") if matched_profile else None,
                 "team_id": matched_profile.get("team_id") if matched_profile else None,
                 "team_name": matched_profile.get("team_name") if matched_profile else None,

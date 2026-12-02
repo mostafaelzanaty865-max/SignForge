@@ -62,8 +62,12 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>livecontainer</string>
+		<string>livecontainer2</string>
+		<string>livecontainer3</string>
 		<string>signforge</string>
+		<string>sidestore</string>
 		<string>shortcuts</string>
+		<string>ntfy</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>SignForge Mobile uses the camera to scan your SignForge PC Companion pairing QR code.</string>

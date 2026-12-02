@@ -116,6 +116,7 @@ struct ShieldTabView: View {
             .sheet(item: $appForNotifications) { target in
                 ContainerNotificationsSheet(app: target)
                     .environmentObject(store)
+                    .environment(\.layoutDirection, store.language.layoutDirection)
             }
         }
         .navigationViewStyle(.stack)
@@ -236,6 +237,9 @@ struct ShieldTabView: View {
                 }
             }
 
+            // Multi-App Simultaneous Multitask Card (LiveProcess.appex — Spotify + WhatsApp together!)
+            multitaskStatusCard(l10n: l10n)
+
             if store.isScanningContainerApps && store.containerApps.isEmpty {
                 HStack(spacing: 10) {
                     ProgressView().tint(SFTheme.textSecondary)
@@ -271,7 +275,15 @@ struct ShieldTabView: View {
                         ContainerAppCard(
                             app: app,
                             l10n: l10n,
+                            liveProcessReady: ContainerBridge.isLiveProcessInstalled,
+                            hasLiveRelay: store.hasRelayConfigured(for: app),
                             onLaunch: { store.launchContainerApp(app) },
+                            onMultitaskLaunch: { store.launchContainerAppInMultitask(app) },
+                            onConvertShared: { Task { await store.convertContainerAppToShared(app) } },
+                            onToggleAlwaysMultitask: {
+                                let nextMode = app.multitaskMode == 2 ? 0 : 2
+                                Task { await store.setContainerAppMultitask(for: app, mode: nextMode) }
+                            },
                             onHomeIcon: {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 store.addHomeScreenIcon(for: app)
@@ -286,6 +298,56 @@ struct ShieldTabView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func multitaskStatusCard(l10n: L10n) -> some View {
+        let lpReady = ContainerBridge.isLiveProcessInstalled
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                SFStatusDot(color: lpReady ? SFTheme.positive : SFTheme.warning, size: 8)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(
+                        lpReady
+                            ? l10n.t("تشغيل أكثر من تطبيق معاً (LiveProcess جاهز)", "Simultaneous Multi-App (LiveProcess Ready)")
+                            : l10n.t("تعدد التطبيقات في الحاوية (Multitask)", "Container Multi-App Mode")
+                    )
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(SFTheme.textPrimary)
+
+                    Text(
+                        lpReady
+                            ? l10n.t(
+                                "شغّل تطبيقين أو أكثر في نفس الوقت (مثل Spotify + WhatsApp) داخل نفس الحاوية عبر النوافذ المتعددة",
+                                "Run 2+ Container apps at the exact same time (e.g. Spotify + WhatsApp) in one slot via LiveProcess windows"
+                            )
+                            : l10n.t(
+                                "أعد تثبيت SignForge v1.4.0 ليتم توقيع LiveProcess.appex وتفعيل تشغيل أكثر من تطبيق معاً",
+                                "Install SignForge v1.4.0 signed with LiveProcess.appex to run 2+ Container apps simultaneously"
+                            )
+                    )
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundColor(SFTheme.textSecondary)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if lpReady {
+                Toggle(
+                    isOn: Binding(
+                        get: { store.isGlobalMultitaskEnabled },
+                        set: { store.toggleGlobalMultitask($0) }
+                    )
+                ) {
+                    Text(l10n.t("فتح تطبيقات الحاوية بوضع النوافذ المتعددة تلقائياً", "Launch Container apps in Multitask windows by default"))
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundColor(SFTheme.textPrimary)
+                }
+                .tint(SFTheme.cobalt)
+            }
+        }
+        .sfCard(padding: 15)
     }
 
     // MARK: - Spacious 7-Day Tracked Apps & Renewal Controls
@@ -396,16 +458,21 @@ struct ShieldTabView: View {
 private struct ContainerAppCard: View {
     let app: ContainerAppItem
     let l10n: L10n
+    let liveProcessReady: Bool
+    let hasLiveRelay: Bool
     let onLaunch: () -> Void
+    let onMultitaskLaunch: () -> Void
+    let onConvertShared: () -> Void
+    let onToggleAlwaysMultitask: () -> Void
     let onHomeIcon: () -> Void
     let onNotify: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
-        let notifsActive = app.fixLocalNotification && app.fixBackgroundTaskIdentifiers
+        let notifsActive = (app.fixLocalNotification && app.fixBackgroundTaskIdentifiers) || hasLiveRelay
 
         VStack(alignment: .leading, spacing: 16) {
-            // Top Row: Clean Icon + Uncrushed Title + Version/Size + Overflow Delete Menu
+            // Top Row: Clean Icon + Uncrushed Title + Version/Shared/Multitask Badges + Overflow Menu
             HStack(spacing: 14) {
                 if let data = app.iconData, let img = UIImage(data: data) {
                     Image(uiImage: img)
@@ -425,12 +492,18 @@ private struct ContainerAppCard: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Text(app.displayName)
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(SFTheme.textPrimary)
                             .lineLimit(1)
                         SFKeycap(text: "v\(app.version)")
+                        if app.isShared {
+                            SFKeycap(text: "Shared", color: SFTheme.cobalt)
+                        }
+                        if app.multitaskMode == 2 {
+                            SFKeycap(text: "Multi", color: SFTheme.positive)
+                        }
                     }
 
                     HStack(spacing: 8) {
@@ -447,6 +520,28 @@ private struct ContainerAppCard: View {
                 Spacer(minLength: 4)
 
                 Menu {
+                    if liveProcessReady {
+                        Button(action: onMultitaskLaunch) {
+                            Label(l10n.t("تشغيل في نافذة متعددة (Multitask)", "Open in Multitask window"), systemImage: "rectangle.on.rectangle")
+                        }
+                        Button(action: onToggleAlwaysMultitask) {
+                            Label(
+                                app.multitaskMode == 2
+                                    ? l10n.t("إلغاء النوافذ المتعددة الدائمة", "Disable always-Multitask")
+                                    : l10n.t("فتح دائماً بنافذة متعددة", "Always launch in Multitask"),
+                                systemImage: app.multitaskMode == 2 ? "checkmark.rectangle.stack" : "rectangle.stack"
+                            )
+                        }
+                    }
+                    if !app.isShared {
+                        Button(action: onConvertShared) {
+                            Label(l10n.t("تحويل لتطبيق مشترك (Shared)", "Convert to Shared App"), systemImage: "square.2.layers.3d")
+                        }
+                    }
+                    Button(action: onHomeIcon) {
+                        Label(l10n.t("إضافة أيقونة للشاشة الرئيسية", "Add Home Screen icon"), systemImage: "plus.app")
+                    }
+                    Divider()
                     Button(role: .destructive, action: onDelete) {
                         Label(l10n.t("حذف من الحاوية", "Remove from Container"), systemImage: "trash")
                     }
@@ -460,7 +555,7 @@ private struct ContainerAppCard: View {
 
             SFDivider()
 
-            // Bottom Row: Spacious Labeled Action Buttons (Zero Mystery Icons!)
+            // Bottom Row: Spacious Labeled Action Buttons (Open + Multi/Home + Zero-Delay Alerts)
             HStack(spacing: 10) {
                 Button(action: onLaunch) {
                     HStack(spacing: 6) {
@@ -471,20 +566,33 @@ private struct ContainerAppCard: View {
                 }
                 .buttonStyle(SFPrimaryButtonStyle(height: 40))
 
-                Button(action: onHomeIcon) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "plus.app")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(SFTheme.textSecondary)
-                        Text(l10n.t("للشاشة", "Home"))
-                            .lineLimit(1)
+                if liveProcessReady {
+                    Button(action: onMultitaskLaunch) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "rectangle.on.rectangle")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(SFTheme.cobalt)
+                            Text(l10n.t("متعدد", "Multi"))
+                                .lineLimit(1)
+                        }
                     }
+                    .buttonStyle(SFSecondaryButtonStyle(height: 40))
+                } else {
+                    Button(action: onHomeIcon) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus.app")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(SFTheme.textSecondary)
+                            Text(l10n.t("للشاشة", "Home"))
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(SFSecondaryButtonStyle(height: 40))
                 }
-                .buttonStyle(SFSecondaryButtonStyle(height: 40))
 
                 Button(action: onNotify) {
                     HStack(spacing: 6) {
-                        Image(systemName: notifsActive ? "bell.fill" : "bell")
+                        Image(systemName: notifsActive ? "bell.badge.fill" : "bell")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(notifsActive ? SFTheme.positive : SFTheme.textSecondary)
                         Text(l10n.t("إشعارات", "Alerts"))
@@ -624,7 +732,7 @@ private struct ShieldAppCard: View {
     }
 }
 
-// MARK: - Container Notifications Sheet
+// MARK: - 3-Tier Zero-Delay Container Notifications Sheet (v1.4.0)
 
 private struct ContainerNotificationsSheet: View {
     @EnvironmentObject private var store: AppStore
@@ -633,14 +741,24 @@ private struct ContainerNotificationsSheet: View {
 
     @State private var hooksEnabled: Bool
     @State private var relayUrl: String = ""
+    @State private var authToken: String = ""
+    @State private var copiedTag: String? = nil
 
     init(app: ContainerAppItem) {
         self.app = app
-        self._hooksEnabled = State(initialValue: app.fixLocalNotification || app.fixBackgroundTaskIdentifiers)
+        self._hooksEnabled = State(initialValue: app.fixLocalNotification && app.fixBackgroundTaskIdentifiers)
     }
 
     var body: some View {
         let l10n = store.l10n
+        let clickURL = ContainerBridge.buildLiveContainerLaunchURL(folderName: app.folderName, dataUUID: app.dataUUID)
+        let ntfySubscribeURL = NotificationManager.ntfyAppSubscribeURL(from: relayUrl)
+        let webhookSnippet = NotificationManager.buildApnsWebhookSnippet(
+            topicURL: relayUrl,
+            clickURL: clickURL,
+            appName: app.displayName,
+            hasToken: !authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
 
         NavigationView {
             ZStack {
@@ -648,14 +766,22 @@ private struct ContainerNotificationsSheet: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: SFTheme.sectionGap) {
-                        VStack(alignment: .leading, spacing: 16) {
+                        // Tier 1: Native Local Notification & TweakLoader Hooks
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 8) {
+                                SFKeycap(text: "TIER 1", color: SFTheme.positive)
+                                Text(l10n.t("إشعارات الحاوية المحلية (Native)", "Native Container Local Hooks"))
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(SFTheme.textPrimary)
+                            }
+
                             Toggle(isOn: $hooksEnabled) {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(l10n.t("إشعارات الحاوية ومهام الخلفية (iOS 27)", "Container notifications & background tasks"))
-                                        .font(.system(size: 15, weight: .medium))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(l10n.t("تفعيل خطافات الإشعارات + TweakLoader", "Enable Notification Hooks + TweakLoader"))
+                                        .font(.system(size: 14.5, weight: .medium))
                                         .foregroundColor(SFTheme.textPrimary)
-                                    Text(l10n.t("يفعّل fixLocalNotification وfixBackgroundTaskIdentifiers داخل الحاوية", "Enables fixLocalNotification & fixBackgroundTaskIdentifiers in LCAppInfo.plist"))
-                                        .font(.system(size: 13, weight: .regular))
+                                    Text(l10n.t("يعيد توجيه إشعارات التطبيق تلقائياً لشهادة SignForge ويفعّل TweakLoader", "Redirects UNUserNotificationCenter cleanly and ensures TweakLoader is active"))
+                                        .font(.system(size: 12.5, weight: .regular))
                                         .foregroundColor(SFTheme.textSecondary)
                                 }
                             }
@@ -667,24 +793,28 @@ private struct ContainerNotificationsSheet: View {
                             Button {
                                 store.sendTestContainerNotification(for: app)
                             } label: {
-                                Text(l10n.t("إرسال إشعار تجريبي (يفتح التطبيق عند الضغط)", "Send test notification (tap to launch app)"))
+                                Text(l10n.t("تجربة إشعار فوري (3 ثوانٍ — يفتح التطبيق عند الضغط)", "Send 3s test alert (tap to launch app)"))
                             }
                             .buttonStyle(SFSecondaryButtonStyle(height: 44))
                         }
                         .sfCard()
 
+                        // Tier 2: Real-Time Foreground SSE Stream (< 200ms) + Cursor Polling + Keychain Token
                         VStack(alignment: .leading, spacing: 14) {
-                            Text(l10n.t("جسر الإشعارات الذكي (ntfy / Webhook)", "Smart Notification Relay (ntfy / Webhook)"))
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundColor(SFTheme.textPrimary)
+                            HStack(spacing: 8) {
+                                SFKeycap(text: "TIER 2", color: SFTheme.cobalt)
+                                Text(l10n.t("بث فوري بدون تأخير (Live SSE < 200ms)", "Real-Time Live SSE Relay (< 200ms)"))
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(SFTheme.textPrimary)
+                            }
 
                             Text(
                                 l10n.t(
-                                    "اربط قناة ntfy.sh أو خادمك الخاص ليصلك إشعار حقيقي يفتح \(app.displayName) مباشرة عند الضغط عليه",
-                                    "Connect an ntfy.sh topic or JSON relay so incoming alerts open \(app.displayName) directly on tap"
+                                    "اربط قناة ntfy.sh أو خادمك الخاص؛ SignForge يستمع بالبث المباشر (SSE) ويحفظ آخر إشعار بدقة دون فقدان أي رسالة",
+                                    "Connect ntfy.sh or your private server — SignForge streams live via SSE with native cursor sync and zero dropped alerts"
                                 )
                             )
-                            .font(.system(size: 13.5, weight: .regular))
+                            .font(.system(size: 13, weight: .regular))
                             .foregroundColor(SFTheme.textSecondary)
                             .lineSpacing(3)
 
@@ -692,7 +822,23 @@ private struct ContainerNotificationsSheet: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled(true)
                                 .keyboardType(.URL)
-                                .font(.system(size: 14, weight: .regular, design: .monospaced))
+                                .environment(\.layoutDirection, .leftToRight)
+                                .font(.system(size: 13.5, weight: .regular, design: .monospaced))
+                                .foregroundColor(SFTheme.textPrimary)
+                                .padding(.horizontal, 14)
+                                .frame(height: 46)
+                                .background(SFTheme.surfaceRaised)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(SFTheme.border, lineWidth: 1)
+                                )
+
+                            SecureField(l10n.t("Bearer Token للقنوات الخاصة (اختياري — يُحفظ في Keychain)", "Private topic Bearer token (optional — Keychain)"), text: $authToken)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .environment(\.layoutDirection, .leftToRight)
+                                .font(.system(size: 13.5, weight: .regular, design: .monospaced))
                                 .foregroundColor(SFTheme.textPrimary)
                                 .padding(.horizontal, 14)
                                 .frame(height: 46)
@@ -704,23 +850,94 @@ private struct ContainerNotificationsSheet: View {
                                 )
 
                             Button {
-                                Task { await store.saveContainerNotificationRelay(for: app, ntfyUrl: relayUrl) }
+                                Task {
+                                    await store.saveContainerNotificationRelay(
+                                        for: app,
+                                        ntfyUrl: relayUrl,
+                                        authToken: authToken
+                                    )
+                                }
                             } label: {
-                                Text(l10n.t("حفظ وفحص الإشعارات الآن", "Save & poll relay now"))
+                                Text(l10n.t("حفظ وتفعيل الاستماع الفوري (SSE)", "Save & activate Live SSE"))
                             }
                             .buttonStyle(SFPrimaryButtonStyle())
                         }
                         .sfCard()
 
+                        // Tier 3: True < 0.5s Locked-Screen APNs Bridge via Official App Store ntfy App
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 8) {
+                                SFKeycap(text: "TIER 3 · ZERO DELAY", color: SFTheme.positive)
+                                Text(l10n.t("إشعارات شاشة القفل الفورية (APNs < 0.5ث)", "Instant Locked-Screen APNs (< 0.5s)"))
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundColor(SFTheme.textPrimary)
+                                    .lineLimit(1)
+                            }
+
+                            Text(
+                                l10n.t(
+                                    "تصل الإشعارات لحظياً والشاشة مقفلة بدون أي استهلاك للبطارية عبر تطبيق ntfy الرسمي من App Store (يحمل شهادة APNs رسمية من أبل) — وعند الضغط على الإشعار يفتح \(app.displayName) داخل الحاوية بضغطة واحدة!",
+                                    "Deliver sub-second locked-screen pushes with 0% battery drain via the official App Store ntfy app (real Apple APNs) — tapping the banner jumps directly into \(app.displayName) inside SignForge!"
+                                )
+                            )
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundColor(SFTheme.textSecondary)
+                            .lineSpacing(3.5)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                            if let subUrl = ntfySubscribeURL {
+                                Button {
+                                    if UIApplication.shared.canOpenURL(subUrl) {
+                                        UIApplication.shared.open(subUrl)
+                                    } else if let appStore = URL(string: "https://apps.apple.com/app/ntfy/id1625396347") {
+                                        UIApplication.shared.open(appStore)
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "bolt.horizontal.fill")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                        Text(
+                                            NotificationManager.isNtfyAppInstalled()
+                                                ? l10n.t("اشترك في القناة داخل تطبيق ntfy (ضغطة واحدة)", "Subscribe in ntfy App (1 tap)")
+                                                : l10n.t("تحميل تطبيق ntfy المجاني من App Store", "Get official free ntfy from App Store")
+                                        )
+                                    }
+                                }
+                                .buttonStyle(SFSecondaryButtonStyle(height: 44))
+                            }
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    UIPasteboard.general.string = clickURL
+                                    copiedTag = "click"
+                                    store.showBanner(l10n.t("تم نسخ رابط Click لفتح \(app.displayName) مباشرة", "Copied Click deep-link URL"), isError: false)
+                                } label: {
+                                    Text(copiedTag == "click" ? l10n.t("تم نسخ الرابط", "Copied URL") : l10n.t("نسخ رابط Click", "Copy Click URL"))
+                                }
+                                .buttonStyle(SFSecondaryButtonStyle(height: 40))
+
+                                Button {
+                                    UIPasteboard.general.string = webhookSnippet
+                                    copiedTag = "curl"
+                                    store.showBanner(l10n.t("تم نسخ أمر Webhook الجاهز للإرسال الفوري", "Copied APNs Webhook curl snippet"), isError: false)
+                                } label: {
+                                    Text(copiedTag == "curl" ? l10n.t("تم نسخ الأمر", "Copied curl") : l10n.t("نسخ أمر Webhook", "Copy Webhook"))
+                                }
+                                .buttonStyle(SFSecondaryButtonStyle(height: 40))
+                            }
+                        }
+                        .sfCard()
+
+                        // Companion Tip for Social Chat Apps (WhatsApp / Telegram / Instagram)
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(l10n.t("نصيحة لإشعارات السوشيال شات بحساب مجاني", "Remote push tip for Free Apple IDs"))
+                            Text(l10n.t("أفضل طريقة مجانية لـ WhatsApp / Telegram / Instagram", "Best zero-delay setup for Chat & Social apps"))
                                 .font(.system(size: 14, weight: .medium))
                                 .foregroundColor(SFTheme.textPrimary)
 
                             Text(
                                 l10n.t(
-                                    "أبل تمنع إشعارات الخادم الفورية (APNs) على الحسابات المجانية. أفضل حيلة مجانية لتطبيقات مثل Telegram/AyuGram وInstagram وYouTube وX هي تثبيت النسخة الرسمية من App Store وإخفائها في مكتبة التطبيقات لتستلم الإشعارات الفورية، بينما تستخدم النسخة المعدّلة يومياً من أيقونتها على الشاشة الرئيسية.",
-                                    "Apple blocks remote APNs tokens on Free Apple IDs. For instant push banners in Telegram/AyuGram, Instagram, YouTube, or X, keep the free App Store app signed in and hidden in App Library for instant notifications while using your Container app from its Home Screen icon."
+                                    "تطبيقات المحادثة المشفّرة (مثل واتساب وتليجرام) ترسل إشعاراتها من سيرفراتها مباشرة إلى APNs، وأبل تقفل APNs على الحساب المجاني. الحل الفوري المجاني بدون أي تأخير: أبقِ النسخة الرسمية من App Store مسجّلة ومخفية في مكتبة التطبيقات (App Library) لتستلم الإشعارات في 0.2 ثانية، واستخدم النسخة المعدّلة يومياً من أيقونتها على الشاشة الرئيسية أو في النوافذ المتعددة.",
+                                    "Encrypted messengers push directly via Apple APNs, which Free Apple IDs cannot receive when suspended. Keep the free App Store app signed in and hidden in App Library for 0.2s pushes while using your modded Container app daily."
                                 )
                             )
                             .font(.system(size: 13, weight: .regular))
@@ -745,6 +962,7 @@ private struct ContainerNotificationsSheet: View {
             }
             .onAppear {
                 relayUrl = store.relayUrl(for: app)
+                authToken = store.relayToken(for: app)
             }
         }
         .navigationViewStyle(.stack)

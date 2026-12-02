@@ -212,13 +212,23 @@ class Database:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
+    _INTERNAL_SETTING_KEYS = {"companion_token_enc"}
+
     # --- Settings ---
+    def get_raw_setting(self, key: str) -> str | None:
+        """Read a single raw setting value (including internal encrypted secrets like companion_token_enc)."""
+        with _LOCK, self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else None
+
     def get_settings(self) -> dict[str, Any]:
         with _LOCK, self._connect() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
         out: dict[str, Any] = {}
         for row in rows:
             k, v = row["key"], row["value"]
+            if k in self._INTERNAL_SETTING_KEYS:
+                continue
             if v in ("true", "false"):
                 out[k] = v == "true"
             elif k in ("refresh_threshold_hours", "check_interval_seconds", "notify_low_expiry_hours", "companion_port"):
@@ -253,10 +263,16 @@ class Database:
     def list_accounts(self) -> list[dict[str, Any]]:
         with _LOCK, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, email, team_id, team_name, account_type, app_ids_used, app_ids_max, last_auth_at, created_at "
+                "SELECT id, email, team_id, team_name, account_type, app_ids_used, app_ids_max, last_auth_at, created_at, "
+                "CASE WHEN encrypted_secret_blob IS NOT NULL AND encrypted_secret_blob != '' THEN 1 ELSE 0 END AS has_saved_password "
                 "FROM accounts ORDER BY created_at DESC"
             ).fetchall()
-        return [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["has_saved_password"] = bool(d.get("has_saved_password"))
+            out.append(d)
+        return out
 
     def get_account(self, account_id: str) -> dict[str, Any] | None:
         with _LOCK, self._connect() as conn:

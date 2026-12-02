@@ -48,7 +48,7 @@ pub fn parse_mobileprovision_bytes(raw: &[u8]) -> Result<ParsedProfile, String> 
 
     let end_rel = raw[start..]
         .windows(end_marker.len())
-        .position(|w| w == end_marker)
+        .rposition(|w| w == end_marker)
         .ok_or_else(|| "Provisioning profile is missing </plist> terminator".to_string())?;
 
     let xml_slice = &raw[start..start + end_rel + end_marker.len()];
@@ -107,7 +107,7 @@ pub fn parse_mobileprovision_bytes(raw: &[u8]) -> Result<ParsedProfile, String> 
         let secs = (exp - now).num_seconds() as f64;
         (secs / 3600.0 * 10.0).round() / 10.0
     });
-    let is_expired = hours_remaining.map(|h| h <= 0.0).unwrap_or(false);
+    let is_expired = expires_dt.map(|exp| exp <= now).unwrap_or(false);
 
     let is_free_7day = match (created_dt, expires_dt) {
         (Some(c), Some(e)) => (e - c).num_days() <= 10,
@@ -177,17 +177,63 @@ pub fn validate_pairing_file(path: &Path) -> PairingValidationResult {
         .unwrap_or(false);
 
     match parsed_idevice {
-        Ok(pf) => PairingValidationResult {
-            ok: true,
-            path: path_str,
-            udid: pf.udid.clone(),
-            host_id: Some(pf.host_id.clone()),
-            system_buid: Some(pf.system_buid.clone()),
-            wifi_mac: Some(pf.wifi_mac_address.clone()),
-            has_rppairing,
-            has_escrow_bag: pf.escrow_bag.is_some(),
-            error: None,
-        },
+        Ok(pf) => {
+            if pf.host_private_key.is_empty()
+                || pf.host_certificate.is_empty()
+                || pf.root_certificate.is_empty()
+                || pf.device_certificate.is_empty()
+            {
+                return PairingValidationResult {
+                    ok: false,
+                    path: path_str,
+                    udid: pf.udid.clone(),
+                    host_id: Some(pf.host_id.clone()),
+                    system_buid: Some(pf.system_buid.clone()),
+                    wifi_mac: Some(pf.wifi_mac_address.clone()),
+                    has_rppairing,
+                    has_escrow_bag: pf.escrow_bag.is_some(),
+                    error: Some(
+                        "Pairing file is missing required TLS certificate or private key material."
+                            .to_string(),
+                    ),
+                };
+            }
+            let has_pem_key = pf
+                .host_private_key
+                .windows(b"PRIVATE KEY".len())
+                .any(|w| w == b"PRIVATE KEY");
+            let has_pem_cert = pf
+                .host_certificate
+                .windows(b"CERTIFICATE".len())
+                .any(|w| w == b"CERTIFICATE");
+            if !has_pem_key || !has_pem_cert {
+                return PairingValidationResult {
+                    ok: false,
+                    path: path_str,
+                    udid: pf.udid.clone(),
+                    host_id: Some(pf.host_id.clone()),
+                    system_buid: Some(pf.system_buid.clone()),
+                    wifi_mac: Some(pf.wifi_mac_address.clone()),
+                    has_rppairing,
+                    has_escrow_bag: pf.escrow_bag.is_some(),
+                    error: Some(
+                        "Pairing file contains invalid or corrupted PEM certificate/key blocks."
+                            .to_string(),
+                    ),
+                };
+            }
+            PairingValidationResult {
+                ok: true,
+                path: path_str,
+                udid: pf.udid.clone(),
+                host_id: Some(pf.host_id.clone()),
+                system_buid: Some(pf.system_buid.clone()),
+                wifi_mac: Some(pf.wifi_mac_address.clone()),
+                has_rppairing,
+                has_escrow_bag: pf.escrow_bag.is_some(),
+                error: None,
+            }
+        }
         Err(e) => PairingValidationResult {
             ok: false,
             path: path_str,

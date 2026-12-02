@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import os
+import re
+import signal
+import socket
 import time
 import uuid
 from pathlib import Path
@@ -28,7 +32,15 @@ from core.apple_gsa import (
 from core.auto_refresh import shield_daemon
 from core.cert_manager import parse_mobileprovision, parse_p12, verify_p12_matches_profile
 from core.companion import companion_bridge
-from core.config import CERTS_DIR, IPA_VAULT_DIR, PROFILES_DIR, TEMP_DIR, ensure_app_dirs, find_signer_binary
+from core.config import (
+    APP_VERSION,
+    CERTS_DIR,
+    IPA_VAULT_DIR,
+    PROFILES_DIR,
+    TEMP_DIR,
+    ensure_app_dirs,
+    find_signer_binary,
+)
 from core.db import db
 from core.device_manager import (
     enable_wifi_sync,
@@ -70,17 +82,40 @@ def _validate_anisette_url(raw: str) -> str:
     parsed = urlparse(clean)
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError("Anisette server URLs must use https:// with a valid hostname")
-    host = parsed.hostname.lower()
-    if host in ("localhost", "127.0.0.1", "::1"):
+    host = parsed.hostname.lower().strip(".")
+    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local") or host.endswith(".internal"):
         raise ValueError("Localhost is not allowed as an Anisette server URL")
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_link_local or ip.is_private or ip.is_loopback or ip.is_reserved:
-            raise ValueError("Private or link-local IP addresses are not allowed for Anisette servers")
+        if not ip.is_global:
+            raise ValueError("Private, CGNAT, or link-local IP addresses are not allowed for Anisette servers")
+        return clean
     except ValueError as exc:
         if "not allowed" in str(exc):
             raise
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+    except OSError:
+        infos = []
+    for info in infos:
+        try:
+            if not ipaddress.ip_address(info[4][0]).is_global:
+                raise ValueError("Anisette server resolved to a private or non-global IP address (not allowed)")
+        except ValueError as exc:
+            if "not allowed" in str(exc):
+                raise
     return clean
+
+
+def _is_local_ws_host(host_header: str | None) -> bool:
+    if not host_header:
+        return True
+    host_only = host_header.strip().lower()
+    if host_only.startswith("["):
+        host_only = host_only.split("]", 1)[0] + "]"
+    elif ":" in host_only:
+        host_only = host_only.rsplit(":", 1)[0]
+    return host_only in {"127.0.0.1", "localhost", "[::1]", "testserver"}
 
 
 def _is_local_ws_origin(origin: str | None) -> bool:
@@ -206,12 +241,31 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "app": "SignForge",
-        "version": "1.2.0",
+        "version": APP_VERSION,
         "signer": kind,
         "signer_ready": bool(path),
         "shield_daemon_running": shield_daemon.is_running,
         "companion_running": companion_bridge.is_running,
     }
+
+
+@router.post("/api/system/shutdown")
+async def api_system_shutdown() -> dict[str, Any]:
+    """Gracefully shut down the SignForge engine (used by Tauri desktop shell before process exit)."""
+    async def _trigger_exit() -> None:
+        await asyncio.sleep(0.15)
+        try:
+            await companion_bridge.shutdown()
+            await shield_daemon.stop()
+        except Exception:
+            pass
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+        except Exception:
+            os._exit(0)
+
+    asyncio.create_task(_trigger_exit())
+    return {"ok": True}
 
 
 # --- Devices ---
@@ -283,7 +337,9 @@ async def api_inspect_ipa_upload(file: UploadFile = File(...)) -> dict[str, Any]
     _prune_old_temp_uploads()
     if not (file.filename or "").lower().endswith(".ipa"):
         raise HTTPException(status_code=400, detail="Only .ipa files are supported")
-    safe_name = f"upload_{uuid.uuid4().hex[:8]}_{Path(file.filename).name}"
+    raw_stem = Path(file.filename or "app.ipa").stem
+    clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("._") or "app"
+    safe_name = f"upload_{uuid.uuid4().hex[:8]}_{clean_stem[:64]}.ipa"
     dest = TEMP_DIR / safe_name
     total = 0
     try:
@@ -525,11 +581,12 @@ async def _finalize_apple_account(
     encrypted_password: str | None,
     prefetched_teams: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    team_id = None
-    team_name = None
-    account_type = "free"
-    app_ids_used = 0
-    app_ids_max = 10
+    existing_acc = db.get_account_by_email(apple.email)
+    team_id = existing_acc.get("team_id") if existing_acc else None
+    team_name = existing_acc.get("team_name") if existing_acc else None
+    account_type = (existing_acc.get("account_type") or "free") if existing_acc else "free"
+    app_ids_used = int(existing_acc.get("app_ids_used") or 0) if existing_acc else 0
+    app_ids_max = int(existing_acc.get("app_ids_max") or 10) if existing_acc else 10
     portal_warning: str | None = None
     try:
         teams = prefetched_teams if prefetched_teams is not None else await apple.list_teams()
@@ -818,6 +875,9 @@ async def api_anisette_provision(force: bool = False) -> dict[str, Any]:
 # --- Live WebSocket Event Stream ---
 @router.websocket("/ws/events")
 async def ws_events(ws: WebSocket) -> None:
+    if not _is_local_ws_host(ws.headers.get("host")):
+        await ws.close(code=1008)
+        return
     origin = ws.headers.get("origin")
     if not _is_local_ws_origin(origin):
         await ws.close(code=1008)

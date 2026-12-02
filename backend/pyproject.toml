@@ -1,6 +1,6 @@
 [project]
 name = "signforge-backend"
-version = "1.2.0"
+version = "1.4.0"
 description = "SignForge iOS sideloading, code-signing, and 7-day auto-renewal engine"
 authors = [{ name = "Mostafa Elzanaty" }]
 license = { text = "GPL-3.0-or-later" }

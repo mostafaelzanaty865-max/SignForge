@@ -142,8 +142,14 @@ mod win32 {
                 std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
             )
         };
-        if ok != 0 {
-            unsafe { AssignProcessToJobObject(job, process_handle) };
+        if ok == 0 {
+            unsafe { CloseHandle(job) };
+            return 0;
+        }
+        let assigned = unsafe { AssignProcessToJobObject(job, process_handle) };
+        if assigned == 0 {
+            unsafe { CloseHandle(job) };
+            return 0;
         }
         job
     }
@@ -180,7 +186,26 @@ fn check_signforge_health(port: u16) -> bool {
         return false;
     }
     let text = String::from_utf8_lossy(&buf[..total]);
-    text.contains("200 OK") && text.contains("SignForge")
+    let Some((headers, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let status_line = headers.lines().next().unwrap_or("");
+    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+        return false;
+    }
+    let trimmed_body = body.trim();
+    // Handle chunked or plain JSON bodies gracefully by finding the JSON object bounds
+    let json_slice = match (trimmed_body.find('{'), trimmed_body.rfind('}')) {
+        (Some(start), Some(end)) if end >= start => &trimmed_body[start..=end],
+        _ => return false,
+    };
+    match serde_json::from_str::<serde_json::Value>(json_slice) {
+        Ok(v) => {
+            v.get("status").and_then(|s| s.as_str()) == Some("ok")
+                && v.get("app").and_then(|s| s.as_str()) == Some("SignForge")
+        }
+        Err(_) => false,
+    }
 }
 
 fn pick_available_port() -> (u16, bool) {
@@ -390,11 +415,43 @@ fn trigger_shield_refresh(port: u16) {
     });
 }
 
+fn request_graceful_shutdown(port: u16) {
+    if let Ok(addr) = format!("127.0.0.1:{}", port).parse() {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(350)) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+            let req = format!(
+                "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                port
+            );
+            let _ = stream.write_all(req.as_bytes());
+            let mut drain = [0u8; 256];
+            let _ = stream.read(&mut drain);
+        }
+    }
+}
+
 fn kill_owned_backend(state: &BackendState) {
     if let Ok(mut guard) = state.child.lock() {
         if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Give the FastAPI lifespan a graceful window to flush SQLite WAL & background tasks
+            request_graceful_shutdown(state.port);
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(_) => break,
+                }
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }

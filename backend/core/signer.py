@@ -251,7 +251,7 @@ def _apply_special_app_patches(
     cert_serial = cfg.get("cert_serial")
     machine_id = cfg.get("machine_id")
 
-    # Update main app Info.plist ALTAppGroups
+    # Update main app Info.plist ALTAppGroups (and any kept PlugIns/*.appex extensions like LiveProcess!)
     main_info_path = app_dir / "Info.plist"
     if main_info_path.is_file() and group_id:
         raw_main = main_info_path.read_bytes()
@@ -260,6 +260,18 @@ def _apply_special_app_patches(
             main_pl["ALTAppGroups"] = [group_id]
             main_info_path.write_bytes(dump_plist_preserving_format(raw_main, main_pl))
             log_cb(f"Special app ({special}): set main ALTAppGroups -> {group_id}")
+        plugins_dir = app_dir / "PlugIns"
+        if plugins_dir.is_dir():
+            for ext_info_p in plugins_dir.glob("*.appex/Info.plist"):
+                try:
+                    raw_e = ext_info_p.read_bytes()
+                    ext_pl = plistlib.loads(raw_e)
+                    if isinstance(ext_pl, dict):
+                        ext_pl["ALTAppGroups"] = [group_id]
+                        ext_info_p.write_bytes(dump_plist_preserving_format(raw_e, ext_pl))
+                        log_cb(f"Special app ({special}): set {ext_info_p.parent.name} ALTAppGroups -> {group_id}")
+                except Exception:
+                    continue
 
     # Find target bundle (SideStoreApp.framework for LiveContainer+SideStore / SignForge All-in-One, or main app for SideStore)
     target_dir: Path | None = app_dir if special == "sidestore" else None
@@ -323,6 +335,7 @@ def sign_ipa_sync(
     output_ipa_path: str | Path,
     patch_options: dict[str, Any] | None = None,
     special_app_config: dict[str, Any] | None = None,
+    extension_profiles: dict[str, str | Path] | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Unpack, optionally patch, cryptographically sign, verify, and repack an iOS .ipa on Windows."""
@@ -434,6 +447,59 @@ def sign_ipa_sync(
             f"(Team {team_id or 'N/A'}, Bundle {actual_bundle_id}, expires {profile_meta['expiration_date']})"
         )
 
+        # Embed dedicated provisioning profiles & extract scoped entitlements for any kept PlugIns/*.appex
+        # (specifically PlugIns/LiveProcess.appex for Simultaneous Multi-App Multitask!).
+        ext_profiles_ci: dict[str, Path] = {
+            k.strip().lower(): Path(v)
+            for k, v in (extension_profiles or {}).items()
+            if isinstance(k, str) and v
+        }
+        scoped_ext_entitlements: list[tuple[str, Path, Path, str]] = []
+        plugins_dir = app_dir / "PlugIns"
+        if plugins_dir.is_dir():
+            for idx, ext_dir in enumerate(sorted(p for p in plugins_dir.glob("*.appex") if p.is_dir())):
+                ext_info_p = ext_dir / "Info.plist"
+                if not ext_info_p.is_file():
+                    continue
+                try:
+                    ext_pl = plistlib.loads(ext_info_p.read_bytes())
+                except Exception:
+                    continue
+                if not isinstance(ext_pl, dict):
+                    continue
+                ext_bid = str(ext_pl.get("CFBundleIdentifier") or "").strip()
+                ext_exec = str(ext_pl.get("CFBundleExecutable") or "").strip()
+                if not ext_bid:
+                    continue
+                matched_ext_mp = ext_profiles_ci.get(ext_bid.lower())
+                if not matched_ext_mp or not matched_ext_mp.is_file():
+                    # Match by extension suffix (e.g. "liveprocess") if exact casing differed
+                    ext_suffix = ext_bid.rsplit(".", 1)[-1].lower()
+                    for k_low, p_val in ext_profiles_ci.items():
+                        if k_low.endswith("." + ext_suffix) and p_val.is_file():
+                            matched_ext_mp = p_val
+                            break
+                if matched_ext_mp and matched_ext_mp.is_file():
+                    ext_embedded = ext_dir / "embedded.mobileprovision"
+                    shutil.copy2(matched_ext_mp, ext_embedded)
+                    try:
+                        os.chmod(ext_embedded, 0o666)
+                    except OSError:
+                        pass
+                    ext_ent_path = work_dir / f"ext_{idx}_entitlements.plist"
+                    is_liveprocess = ext_bid.lower().endswith("liveprocess") or ext_dir.name.lower() == "liveprocess.appex"
+                    extract_entitlements_xml(
+                        matched_ext_mp,
+                        ext_ent_path,
+                        bundle_id=ext_bid,
+                        livecontainer_keychain_groups=bool(use_lc_keychain and is_liveprocess),
+                    )
+                    rel_ext_in_app = ext_dir.relative_to(app_dir).as_posix()
+                    scoped_ext_entitlements.append((rel_ext_in_app, ext_ent_path, ext_dir, ext_exec))
+                    _log(
+                        f"Embedded dedicated provisioning profile for extension {ext_dir.name} ({ext_bid})"
+                    )
+
         removed = _strip_code_signatures(app_dir)
         _log(f"Removed {removed} existing _CodeSignature directories")
 
@@ -464,15 +530,10 @@ def sign_ipa_sync(
 
             # IMPORTANT: Pass colon-free relative filename with cwd=work_dir so Windows drive letters (C:)
             # never trigger rcodesign's <scope>:<value> parser (which otherwise omits Slot 5 & Slot 7!).
-            cmd.extend(
-                [
-                    "--entitlements-xml-file",
-                    entitlements_path.name,
-                    "--timestamp-url",
-                    "none",
-                    rel_app_dir,
-                ]
-            )
+            cmd.extend(["--entitlements-xml-file", entitlements_path.name])
+            for rel_ext_in_app, ext_ent_path, _, _ in scoped_ext_entitlements:
+                cmd.extend(["--entitlements-xml-file", f"{rel_ext_in_app}:{ext_ent_path.name}"])
+            cmd.extend(["--timestamp-url", "none", rel_app_dir])
         else:
             # Stage short ASCII local copies for zsign to avoid Windows non-ASCII / long-path failures,
             # sign in-place (-f), then repack cleanly via _zip_payload (preserves Unix +x & symlinks).
@@ -534,6 +595,14 @@ def sign_ipa_sync(
                 + (" + Team ID" if verification["has_team_name"] else "")
                 + (" + Apple WWDR G3 chain" if verification["has_wwdr_chain"] else "")
             )
+            for rel_ext_in_app, _, ext_dir, ext_exec in scoped_ext_entitlements:
+                if ext_exec and (ext_dir / ext_exec).is_file():
+                    ext_ver = _verify_rcodesign_signature(binary, work_dir, ext_dir, ext_exec)
+                    if not (ext_ver["ok"] and ext_ver["has_slot5_xml"] and ext_ver["has_slot7_der"]):
+                        raise SigningError(
+                            f"Post-sign cryptographic check failed for nested extension {rel_ext_in_app}"
+                        )
+                    _log(f"Verified nested extension signature: {rel_ext_in_app} (Slot 5 XML + Slot 7 DER)")
 
         out_path = Path(output_ipa_path)
         _log(f"Repacking signed bundle with Unix +x executable modes -> {out_path.name}")

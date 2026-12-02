@@ -6,6 +6,7 @@ import SwiftUI
 struct JobProgressSheet: View {
     @EnvironmentObject private var store: AppStore
     @State private var otpCode: String = ""
+    @FocusState private var otpFocused: Bool
 
     var body: some View {
         let l10n = store.l10n
@@ -85,6 +86,8 @@ struct JobProgressSheet: View {
                                     TextField("000000", text: $otpCode)
                                         .keyboardType(.numberPad)
                                         .textContentType(.oneTimeCode)
+                                        .focused($otpFocused)
+                                        .environment(\.layoutDirection, .leftToRight)
                                         .font(.system(size: 24, weight: .medium, design: .monospaced))
                                         .multilineTextAlignment(.center)
                                         .frame(height: 48)
@@ -205,6 +208,12 @@ struct JobProgressSheet: View {
             .navigationTitle(l10n.t("تقدّم التوقيع", "Signing progress"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button(l10n.t("تم", "Done")) {
+                        otpFocused = false
+                    }
+                }
                 ToolbarItem(placement: .navigationBarLeading) {
                     if store.hasRunningJob {
                         Button(l10n.t("إلغاء", "Cancel")) {
@@ -267,6 +276,7 @@ struct JobProgressSheet: View {
         case "sign": return l10n.t("التوقيع الرقمي", "Code-signing binaries")
         case "install": return l10n.t("التثبيت على iOS", "Installing on iOS")
         case "done": return l10n.t("اكتملت العملية بنجاح", "Completed")
+        case "cancelled": return l10n.t("تم إلغاء العملية", "Cancelled")
         case "error": return l10n.t("تعذّر إتمام العملية", "Operation failed")
         default: return stage
         }

@@ -75,6 +75,18 @@ struct SettingsTabView: View {
                                         label: l10n.t("شهادة JIT-less ZSign", "JIT-less ZSign cert"),
                                         value: ContainerBridge.hasJitlessCertificate ? l10n.t("مفعّلة", "Armed") : l10n.t("بانتظار التفعيل", "Pending")
                                     )
+                                    SFDivider()
+                                    doctorRow(
+                                        ok: ContainerBridge.isLiveProcessInstalled,
+                                        label: l10n.t("تعدد التطبيقات (LiveProcess)", "Multi-App LiveProcess"),
+                                        value: ContainerBridge.isLiveProcessInstalled ? l10n.t("جاهز", "Ready") : l10n.t("غير مثبت", "Missing")
+                                    )
+                                    SFDivider()
+                                    doctorRow(
+                                        ok: store.activeRelayStreamCount > 0,
+                                        label: l10n.t("بث الإشعارات الفوري (SSE)", "Live SSE Relays"),
+                                        value: "\(store.activeRelayStreamCount)"
+                                    )
                                 }
                                 SFDivider()
                                 doctorRow(
@@ -291,15 +303,17 @@ struct SettingsTabView: View {
                                 .foregroundColor(SFTheme.textPrimary)
 
                             VStack(spacing: 10) {
-                                diagRow("Version", "SignForge Mobile v1.3.0")
+                                diagRow("Version", "SignForge Mobile v\(AppMetadata.appVersion) (\(AppMetadata.buildNumber))")
                                 SFDivider()
                                 diagRow("Mode", inContainer ? "All-in-One Container" : "Standalone")
                                 if inContainer {
                                     SFDivider()
                                     diagRow("JIT-less ZSign", ContainerBridge.hasJitlessCertificate ? "Armed" : "Pending")
+                                    SFDivider()
+                                    diagRow("LiveProcess Multitask", ContainerBridge.isLiveProcessInstalled ? "Armed" : "Unavailable")
                                 }
                                 SFDivider()
-                                diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "1.2.0")")
+                                diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "1.4.0")")
                                 SFDivider()
                                 diagRow("Vault IPAs", "\(store.vaultItems.count)")
                                 SFDivider()

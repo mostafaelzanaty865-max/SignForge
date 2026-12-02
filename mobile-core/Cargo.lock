@@ -2681,8 +2681,9 @@ dependencies = [
 
 [[package]]
 name = "signforge-core"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
+ "apple-codesign-quick",
  "base64 0.22.1",
  "chrono",
  "crc32fast",
@@ -2698,6 +2699,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "x509-cert 0.2.5",
  "zip",
 ]
 

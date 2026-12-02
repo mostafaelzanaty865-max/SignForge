@@ -550,7 +550,7 @@ def test_pure_python_srp_and_portal_name_sanitization():
     # Must always use pure-Python SRP so clean Windows PCs without OpenSSL on PATH never crash
     assert gsa_mod.srp.__name__ == "srp._pysrp"
     assert gsa_mod._sanitize_portal_name("آيفون مصطفى", fallback="SignForge iPhone") == "SignForge iPhone"
-    assert gsa_mod._sanitize_portal_name("Mostafa's iPhone (17)!") == "Mostafa s iPhone 17"
+    assert gsa_mod._sanitize_portal_name("User's iPhone (17)!") == "User s iPhone 17"
 
 
 def test_prefix_wildcard_entitlements_and_fail_closed_cert_matching():
@@ -1519,10 +1519,11 @@ def test_v106_config_rcodesign_priority_vault_validation_and_api_bounds():
         except ValueError:
             pass
 
-    # 3. API input bounds and 1.2.0 version check
+    # 3. API input bounds and version check
     with TestClient(app) as client:
+        from core.config import APP_VERSION
         h = client.get("/api/health").json()
-        assert h["version"] == "1.2.0"
+        assert h["version"] == APP_VERSION
         assert client.get("/api/jobs?limit=0").status_code == 422
         assert client.get("/api/jobs?limit=999").status_code == 422
         assert client.post(
@@ -1628,7 +1629,8 @@ def test_v110_companion_bridge_security_and_mobile_detection():
         assert r_ping.status_code == 200
         ping_data = r_ping.json()
         assert ping_data["ok"] is True
-        assert ping_data["version"] == "1.2.0"
+        from core.config import APP_VERSION
+        assert ping_data["version"] == APP_VERSION
         assert isinstance(ping_data["all_ips"], list)
         r_acc = c_client.get("/companion/accounts", headers={"Authorization": f"Bearer {token}"})
         assert r_acc.status_code == 200
@@ -1643,3 +1645,132 @@ def test_v110_companion_bridge_security_and_mobile_detection():
         )
         assert r_ssrf.status_code == 400
     _AUTH_FAILURES.clear()
+
+
+def test_v140_security_audit_and_liveprocess_preservation():
+    """Verify v1.4.0 fixes: settings secret redaction, non-ASCII Bearer, CGNAT SSRF,
+    patch_options allowlist, toast env injection safety, keep_plugins LiveProcess, and no UnboundLocalError."""
+    from fastapi.testclient import TestClient
+    from core.auto_refresh import AutoRefreshDaemon, send_windows_toast
+    from core.companion import (
+        _AUTH_FAILURES,
+        _get_or_create_companion_token,
+        _validate_public_https_url,
+        create_companion_app,
+    )
+    from core.db import db
+    from core.ipa_studio import patch_app_bundle
+
+    # 1. companion_token_enc MUST never leak via db.get_settings()
+    token = _get_or_create_companion_token(rotate=False)
+    assert len(token) >= 24
+    assert "companion_token_enc" not in db.get_settings()
+    assert db.get_raw_setting("companion_token_enc") is not None
+
+    # 2. CGNAT / Tailscale IP (100.64.0.1) is rejected as non-global
+    with pytest.raises(ValueError):
+        _validate_public_https_url("https://100.64.0.1/app.ipa")
+
+    # 3. Companion Bridge handles non-ASCII Bearer token cleanly (401, not 500) and blocks inject_dylibs
+    _AUTH_FAILURES.clear()
+    c_app = create_companion_app()
+    with TestClient(c_app) as c_client:
+        r_non_ascii = c_client.get(
+            "/companion/ping",
+            headers=[(b"authorization", "Bearer caf\xe9".encode("latin-1"))],
+        )
+        assert r_non_ascii.status_code == 401
+
+        r_dylib_blocked = c_client.post(
+            "/companion/ipa/sideload-url",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "url": "https://github.com/org/repo/releases/download/v1/app.ipa",
+                "device_udid": SAMPLE_UDID,
+                "patch_options": {"inject_dylibs": ["\\\\attacker\\share\\evil.dylib"]},
+            },
+        )
+        assert r_dylib_blocked.status_code == 422
+    _AUTH_FAILURES.clear()
+
+    # 4. send_windows_toast passes user strings purely via env vars (never interpolated into PowerShell script)
+    captured: dict[str, Any] = {}
+    import core.auto_refresh as ar_mod
+
+    orig_popen = ar_mod.subprocess.Popen
+    try:
+        def _fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env") or {}
+            return None
+
+        ar_mod.subprocess.Popen = _fake_popen  # type: ignore[assignment]
+        send_windows_toast("Mostafa\u2019s App", "Body $(calc.exe)")
+    finally:
+        ar_mod.subprocess.Popen = orig_popen  # type: ignore[assignment]
+    assert "$env:SF_TOAST_TITLE" in captured["cmd"][-1]
+    assert "calc.exe" not in captured["cmd"][-1]
+    assert captured["env"]["SF_TOAST_BODY"] == "Body (calc.exe)"
+
+    # 5. patch_app_bundle keep_plugins preserves LiveProcess.appex while stripping other plugins,
+    #    never sets UISupportsDocumentBrowser, and blocks UNC inject_dylibs paths!
+    with tempfile.TemporaryDirectory() as td:
+        app_dir = Path(td) / "LiveContainer.app"
+        (app_dir / "PlugIns" / "LiveProcess.appex").mkdir(parents=True)
+        (app_dir / "PlugIns" / "ShareExtension.appex").mkdir(parents=True)
+        (app_dir / "Info.plist").write_bytes(
+            plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "com.kdt.livecontainer",
+                    "CFBundleDisplayName": "SignForge",
+                    "CFBundleExecutable": "LiveContainer",
+                },
+                fmt=plistlib.FMT_XML,
+            )
+        )
+        (app_dir / "PlugIns" / "LiveProcess.appex" / "Info.plist").write_bytes(
+            plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "com.kdt.livecontainer.LiveProcess",
+                    "CFBundleExecutable": "LiveProcess",
+                },
+                fmt=plistlib.FMT_XML,
+            )
+        )
+        (app_dir / "PlugIns" / "ShareExtension.appex" / "Info.plist").write_bytes(
+            plistlib.dumps(
+                {
+                    "CFBundleIdentifier": "com.kdt.livecontainer.ShareExtension",
+                    "CFBundleExecutable": "ShareExtension",
+                },
+                fmt=plistlib.FMT_XML,
+            )
+        )
+
+        applied = patch_app_bundle(
+            app_dir,
+            {
+                "bundle_id": "com.signforge.allinone.team123456",
+                "strip_plugins": True,
+                "keep_plugins": ["LiveProcess.appex"],
+                "enable_file_sharing": True,
+            },
+        )
+        assert any("LiveProcess.appex" in a for a in applied)
+        assert (app_dir / "PlugIns" / "LiveProcess.appex").is_dir()
+        assert not (app_dir / "PlugIns" / "ShareExtension.appex").exists()
+
+        lp_pl = plistlib.loads((app_dir / "PlugIns" / "LiveProcess.appex" / "Info.plist").read_bytes())
+        assert lp_pl["CFBundleIdentifier"] == "com.signforge.allinone.team123456.LiveProcess"
+
+        main_pl = plistlib.loads((app_dir / "Info.plist").read_bytes())
+        assert main_pl["UIFileSharingEnabled"] is True
+        assert "UISupportsDocumentBrowser" not in main_pl
+
+        with pytest.raises(ValueError):
+            patch_app_bundle(app_dir, {"inject_dylibs": ["\\\\10.0.0.1\\share\\evil.dylib"]})
+
+    # 6. AutoRefreshDaemon._scan_and_refresh_due_locked runs cleanly without UnboundLocalError
+    daemon = AutoRefreshDaemon()
+    res = asyncio.run(daemon.scan_and_refresh_due(trigger_auto=False, manual=False))
+    assert "connected_devices" in res

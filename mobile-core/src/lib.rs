@@ -10,7 +10,9 @@ use crate::device_ops::{DEFAULT_LOOPBACK_VPN_IP, check_local_vpn, inspect_device
 use crate::ipa_inspector::{
     PatchIpaRequest, inspect_ipa, patch_ipa, probe_anisette_servers, uncrush_png_file_to_b64,
 };
-use crate::jobs::{JobStore, SideloadRequest, TwoFactorSubmitRequest, run_sideload_job};
+use crate::jobs::{
+    JobStore, SideloadRequest, TwoFactorSubmitRequest, clear_spd_cache, run_sideload_job,
+};
 use crate::profile_parser::validate_pairing_file;
 use serde_json::json;
 use std::ffi::{CStr, CString};
@@ -35,7 +37,7 @@ fn ensure_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(2)
+            .worker_threads(4)
             .thread_name("sf-mobile-core")
             .build()
             .expect("Failed to create Tokio runtime for SignForge Mobile")
@@ -239,8 +241,21 @@ pub extern "C" fn sf_start_sideload(request_json: *const c_char) -> *mut c_char 
 
         let store_clone = store.clone();
         let jid_clone = job_id.clone();
+        let rt_handle = rt.handle().clone();
         rt.spawn(async move {
-            run_sideload_job(store_clone, jid_clone, data_dir, req).await;
+            let worker_store = store_clone.clone();
+            let worker_jid = jid_clone.clone();
+            let worker = rt_handle.spawn(async move {
+                run_sideload_job(worker_store, worker_jid, data_dir, req).await;
+            });
+            if let Err(join_err) = worker.await {
+                let reason = if join_err.is_panic() {
+                    "Unexpected panic inside on-device signing worker".to_string()
+                } else {
+                    "On-device signing worker was cancelled".to_string()
+                };
+                store_clone.fail(&jid_clone, reason);
+            }
         });
 
         json!({
@@ -285,6 +300,29 @@ pub extern "C" fn sf_submit_2fa(
             Ok(()) => json!({"ok": true}),
             Err(e) => json!({"ok": false, "error": e}),
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_cancel_job(job_id: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let Some(jid) = cstr_to_string(job_id) else {
+            return json!({"ok": false, "error": "job_id is null"});
+        };
+        let store = job_store();
+        match store.cancel(&jid) {
+            Ok(()) => json!({"ok": true}),
+            Err(e) => json!({"ok": false, "error": e}),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_clear_credentials_cache(apple_id: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let target_id = cstr_to_string(apple_id);
+        let removed = clear_spd_cache(&get_data_dir(), target_id.as_deref());
+        json!({"ok": true, "removed": removed})
     })
 }
 
@@ -351,7 +389,7 @@ mod tests {
     <key>TeamIdentifier</key>
     <array><string>ABCDE12345</string></array>
     <key>TeamName</key>
-    <string>Mostafa Elzanaty</string>
+    <string>SignForge Test Team</string>
     <key>UUID</key>
     <string>11111111-2222-3333-4444-555555555555</string>
 </dict>
@@ -501,5 +539,112 @@ mod tests {
         assert_eq!(cloned_meta.estimated_app_ids_needed, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v140_entitlements_2fa_cancel_and_spd_cache() {
+        use crate::jobs::{TwoFactorChallengeDto, expand_entitlements_for_bundle};
+
+        // 1. Keychain access group wildcard expansion (PC <-> Mobile 1:1 parity)
+        let mut raw = plist::Dictionary::new();
+        raw.insert(
+            "application-identifier".to_string(),
+            plist::Value::String("TEAM123456.*".to_string()),
+        );
+        raw.insert(
+            "keychain-access-groups".to_string(),
+            plist::Value::Array(vec![plist::Value::String("TEAM123456.*".to_string())]),
+        );
+
+        let normal_ent = expand_entitlements_for_bundle(&raw, "TEAM123456", "com.demo.app.team123456", false);
+        assert_eq!(
+            normal_ent.get("application-identifier").and_then(|v| v.as_string()),
+            Some("TEAM123456.com.demo.app.team123456")
+        );
+        let normal_kag: Vec<&str> = normal_ent
+            .get("keychain-access-groups")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_string())
+            .collect();
+        assert_eq!(normal_kag, vec!["TEAM123456.com.demo.app.team123456"]);
+
+        // 2. LiveContainer / LiveProcess 128 shared keychain groups
+        let lc_ent = expand_entitlements_for_bundle(&raw, "TEAM123456", "com.signforge.allinone.team123456.LiveProcess", true);
+        let lc_kag = lc_ent
+            .get("keychain-access-groups")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(lc_kag.len(), 128);
+        assert_eq!(lc_kag[0].as_string(), Some("TEAM123456.com.kdt.livecontainer.shared"));
+        assert_eq!(lc_kag[127].as_string(), Some("TEAM123456.com.kdt.livecontainer.shared.127"));
+
+        // 3. submit_2fa validates BEFORE consuming pending_2fa_tx
+        let store = JobStore::default();
+        let jid = store.create();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        store.set_awaiting_2fa(
+            &jid,
+            TwoFactorChallengeDto {
+                last_error: None,
+                unknown: false,
+                sms: false,
+                selected_number_id: None,
+                numbers: Vec::new(),
+            },
+            tx,
+        );
+        // Empty code must fail WITHOUT consuming pending_2fa_tx
+        let err = store.submit_2fa(
+            &jid,
+            TwoFactorSubmitRequest {
+                action: "code".to_string(),
+                code: "   ".to_string(),
+                phone_id: None,
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(store.get(&jid).unwrap().status, "awaiting_2fa");
+        // Subsequent valid code MUST succeed!
+        let ok = store.submit_2fa(
+            &jid,
+            TwoFactorSubmitRequest {
+                action: "code".to_string(),
+                code: "123456".to_string(),
+                phone_id: None,
+            },
+        );
+        assert!(ok.is_ok());
+        assert!(rx.try_recv().is_ok());
+
+        // 4. Job cancellation cleanly unblocks pending 2FA
+        let jid2 = store.create();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        store.set_awaiting_2fa(
+            &jid2,
+            TwoFactorChallengeDto {
+                last_error: None,
+                unknown: false,
+                sms: false,
+                selected_number_id: None,
+                numbers: Vec::new(),
+            },
+            tx2,
+        );
+        assert!(store.cancel(&jid2).is_ok());
+        assert_eq!(store.get(&jid2).unwrap().stage, "cancelled");
+        assert!(matches!(rx2.try_recv(), Ok(None)));
+
+        // 5. SPD cache clear FFI works safely
+        let tmp = std::env::temp_dir().join(format!("sf_spd_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("apple_spd_0123456789abcdef.plist"), b"dummy").unwrap();
+        let dir_c = CString::new(tmp.to_string_lossy().as_bytes()).unwrap();
+        let _ = read_and_free(sf_init(dir_c.as_ptr()));
+        let cleared = read_and_free(sf_clear_credentials_cache(std::ptr::null()));
+        assert_eq!(cleared["ok"], true);
+        assert_eq!(cleared["removed"], 1);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

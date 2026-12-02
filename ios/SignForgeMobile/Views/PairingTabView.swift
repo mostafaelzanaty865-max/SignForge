@@ -172,7 +172,7 @@ struct PairingTabView: View {
                             if let vpn = store.localVpnStatus {
                                 Text(
                                     vpn.ok
-                                        ? "\(vpn.deviceName ?? "iPhone") · iOS \(vpn.productVersion ?? "") · \(vpn.deviceIp)"
+                                        ? "\(vpn.deviceName ?? "iPhone") · iOS \(vpn.productVersion ?? "") · \(vpn.deviceIp ?? store.normalizedLocalVpnIp)"
                                         : (vpn.error ?? "LocalDevVPN offline")
                                 )
                                 .font(.system(size: 12.5, weight: .regular, design: .monospaced))
@@ -277,6 +277,7 @@ struct PairingTabView: View {
                 QRScannerSheet(l10n: l10n) { scanned in
                     store.handlePairingURI(scanned)
                 }
+                .environment(\.layoutDirection, store.language.layoutDirection)
             }
             .sheet(isPresented: $showPairingPicker) {
                 DocumentPicker(allowedTypes: [.signForgePairing, .propertyList, .xml, .data]) { url in
@@ -459,6 +460,7 @@ struct PairingTabView: View {
         TextField(placeholder, text: text)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled(true)
+            .environment(\.layoutDirection, .leftToRight)
             .font(.system(size: 14, weight: .regular, design: .monospaced))
             .foregroundColor(SFTheme.textPrimary)
             .padding(.horizontal, 14)
@@ -475,6 +477,7 @@ struct PairingTabView: View {
         SecureField(placeholder, text: text)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled(true)
+            .environment(\.layoutDirection, .leftToRight)
             .font(.system(size: 14, weight: .regular, design: .monospaced))
             .foregroundColor(SFTheme.textPrimary)
             .padding(.horizontal, 14)

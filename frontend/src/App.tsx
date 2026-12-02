@@ -39,6 +39,7 @@ export default function App() {
   })
   const [activeTab, setActiveTab] = useState<NavTab>('workbench')
   const [engineOnline, setEngineOnline] = useState(false)
+  const [engineVersion, setEngineVersion] = useState('1.4.0')
   const [bootChecked, setBootChecked] = useState(false)
   const [devices, setDevices] = useState<DeviceInfo[]>([])
   const [accounts, setAccounts] = useState<AppleAccount[]>([])
@@ -52,6 +53,7 @@ export default function App() {
 
   const activeJobRef = useRef<SideloadJob | null>(null)
   const wsOpenRef = useRef(false)
+  const lastCoreLoadAtRef = useRef(0)
 
   useEffect(() => {
     activeJobRef.current = activeJob
@@ -74,9 +76,12 @@ export default function App() {
         return
       }
       const mode = modeOverride ?? signingMode
+      const hasNonLiveProcessPlugins = (meta.plugins || []).some(
+        (p) => !p.toLowerCase().includes('liveprocess'),
+      )
       setPatch({
         ...DEFAULT_PATCH,
-        strip_plugins: mode === 'apple_id' && meta.app_extensions_count > 0,
+        strip_plugins: mode === 'apple_id' && hasNonLiveProcessPlugins,
         strip_watch: mode === 'apple_id' && meta.has_watch_app,
       })
     },
@@ -87,9 +92,12 @@ export default function App() {
     (nextMode: 'apple_id' | 'certificate') => {
       setSigningMode(nextMode)
       if (activeIpa) {
+        const hasNonLiveProcessPlugins = (activeIpa.plugins || []).some(
+          (p) => !p.toLowerCase().includes('liveprocess'),
+        )
         setPatch((prev) => ({
           ...prev,
-          strip_plugins: nextMode === 'apple_id' ? activeIpa.app_extensions_count > 0 : false,
+          strip_plugins: nextMode === 'apple_id' ? hasNonLiveProcessPlugins : false,
           strip_watch: nextMode === 'apple_id' ? activeIpa.has_watch_app : false,
         }))
       }
@@ -120,9 +128,11 @@ export default function App() {
   }, [])
 
   const loadCoreState = useCallback(async () => {
+    lastCoreLoadAtRef.current = Date.now()
     try {
-      await api.health()
+      const health = await api.health()
       setEngineOnline(true)
+      if (health.version) setEngineVersion(health.version)
     } catch {
       setEngineOnline(false)
       setDevices([])
@@ -190,7 +200,21 @@ export default function App() {
   useEffect(() => {
     let ws: WebSocket | null = null
     let reconnectTimer: number | null = null
+    let reconnectDelayMs = 3000
     let closed = false
+
+    function scheduleReconnect() {
+      if (closed) return
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer)
+      }
+      const delay = reconnectDelayMs
+      reconnectDelayMs = Math.min(15000, Math.round(reconnectDelayMs * 1.6))
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null
+        connect()
+      }, delay)
+    }
 
     function connect() {
       if (closed) return
@@ -198,23 +222,38 @@ export default function App() {
         ws = new WebSocket(WS_URL)
         ws.onopen = () => {
           wsOpenRef.current = true
+          reconnectDelayMs = 3000
           setEngineOnline(true)
-          loadCoreState()
-          const busy =
-            activeJobRef.current?.status === 'running' ||
-            activeJobRef.current?.status === 'queued'
-          if (!busy) loadDevices()
+          // Avoid duplicate cold-start scan when initial boot fetch just ran
+          if (Date.now() - lastCoreLoadAtRef.current > 2000) {
+            loadCoreState()
+            const busy =
+              activeJobRef.current?.status === 'running' ||
+              activeJobRef.current?.status === 'queued'
+            if (!busy) loadDevices()
+          }
         }
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(ev.data)
             if (msg.type === 'ping') {
-              ws?.send('ping')
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send('ping')
+              }
               return
             }
             if (msg.type === 'job_update' && msg.data) {
               const job = msg.data as SideloadJob
-              setActiveJob(job)
+              setActiveJob((prev) => {
+                if (
+                  prev &&
+                  prev.id !== job.id &&
+                  (prev.status === 'running' || prev.status === 'queued')
+                ) {
+                  return prev
+                }
+                return job
+              })
               if (job.status === 'completed' || job.status === 'failed') {
                 loadCoreState()
               }
@@ -229,12 +268,12 @@ export default function App() {
           wsOpenRef.current = false
           if (!closed) {
             setEngineOnline(false)
-            reconnectTimer = window.setTimeout(connect, 3000)
+            scheduleReconnect()
           }
         }
       } catch {
         wsOpenRef.current = false
-        reconnectTimer = window.setTimeout(connect, 3000)
+        scheduleReconnect()
       }
     }
 
@@ -242,7 +281,7 @@ export default function App() {
     return () => {
       closed = true
       wsOpenRef.current = false
-      if (reconnectTimer) window.clearTimeout(reconnectTimer)
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
       ws?.close()
     }
   }, [loadCoreState, loadDevices])
@@ -264,6 +303,7 @@ export default function App() {
         onSelectTab={setActiveTab}
         devices={devices}
         engineOnline={engineOnline}
+        engineVersion={engineVersion}
         expiringCount={shield?.stats.expiring_soon ?? 0}
       />
 

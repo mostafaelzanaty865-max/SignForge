@@ -6,6 +6,7 @@ import UIKit
 
 @main
 struct SignForgeMobileApp: App {
+    @UIApplicationDelegateAdaptor(SignForgeAppDelegate.self) private var appDelegate
     @ObservedObject private var store = AppStore.shared
     @Environment(\.scenePhase) private var scenePhase
 
@@ -41,8 +42,14 @@ struct SignForgeMobileApp: App {
                     store.handleIncomingURL(url)
                 }
                 .onChange(of: scenePhase) { newPhase in
-                    if newPhase == .background {
+                    switch newPhase {
+                    case .active:
+                        Task { await store.onAppBecameActive() }
+                    case .background:
+                        Task { await NtfyRelayService.shared.stopLiveStreams() }
                         BackgroundRenewalScheduler.scheduleNext()
+                    default:
+                        break
                     }
                 }
         }

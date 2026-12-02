@@ -42,6 +42,7 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
   const pairedDevice = devices.find((d) => d.paired) || null
 
   const loadCompanion = useCallback(async () => {
+    setCompanionError(null)
     try {
       const res = await api.companionStatus()
       setCompanion(res.companion)
@@ -86,6 +87,7 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
   }, [])
 
   useEffect(() => {
+    if (!engineOnline) return
     loadStatus()
     loadCompanion()
   }, [loadStatus, loadCompanion, engineOnline])

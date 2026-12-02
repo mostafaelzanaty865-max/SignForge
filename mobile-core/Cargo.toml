@@ -1,10 +1,10 @@
 [package]
 name = "signforge-core"
-version = "1.2.0"
+version = "1.4.0"
 edition = "2024"
-authors = ["Mostafa Elzanaty <mostafaelzanaty865@gmail.com>"]
+authors = ["Mostafa Elzanaty"]
 license = "GPL-3.0-or-later"
-description = "SignForge Mobile on-device iOS sideloading, IPA studio/patcher, CgBI icon uncrusher, and 7-Day Shield engine (pure Rust, zero OpenSSL)"
+description = "SignForge Mobile on-device iOS sideloading, IPA studio/patcher, CgBI icon uncrusher, LiveProcess multitask signer, and 7-Day Shield engine (pure Rust, zero OpenSSL)"
 
 [lib]
 name = "signforge_core"
@@ -12,6 +12,8 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 isideload = { version = "0.5.2", default-features = false, features = ["install", "fs-storage", "tokio-mt"] }
+apple-codesign-quick = "0.1.0"
+x509-cert = "0.2.5"
 idevice = { version = "0.1.68", default-features = false, features = ["rustls", "ring", "tcp", "afc", "installation_proxy", "misagent", "heartbeat"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
@@ -33,3 +35,4 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+panic = "unwind"
