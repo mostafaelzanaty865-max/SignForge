@@ -608,47 +608,114 @@ async fn run_sideload_inner(
     }
     app.bundle.set_bundle_identifier(&main_app_id_str);
 
-    // Case-insensitive App Group resolution (reuses SignForge PC's lowercase group if present)
-    let preferred_group = format!("group.{main_app_id_str}");
-    let fallback_ss_group = format!("group.com.SideStore.SideStore.{}", team.team_id);
-    let existing_groups = dev_session
-        .list_app_groups(&team, None)
-        .await
-        .map_err(|e| format!("Failed to list Apple App Groups: {e}"))?;
-
-    let app_group = if let Some(found) = existing_groups
-        .iter()
-        .find(|g| g.identifier.eq_ignore_ascii_case(&preferred_group))
-    {
-        found.clone()
-    } else if Some(SpecialApp::SideStoreLc) == special {
-        if let Some(found_ss) = existing_groups
-            .iter()
-            .find(|g| g.identifier.eq_ignore_ascii_case(&fallback_ss_group))
-        {
-            found_ss.clone()
-        } else {
-            dev_session
-                .add_app_group(&team, &main_app_name, &preferred_group, None)
-                .await
-                .map_err(|e| format!("Failed to register Apple App Group '{preferred_group}': {e}"))?
+    // Inspect whether this exact Bundle ID is ALREADY installed on the iPhone so in-place renewal
+    // preserves its exact `com.apple.security.application-groups` state!
+    // CRITICAL: Apps like AyuGram/Swiftgram fall back to `Library/AppGroupFallback` when installed
+    // without an App Group; suddenly adding an App Group on renewal switches them to a brand-new
+    // empty shared container and makes all chats/login appear wiped!
+    let installed_app_groups: Option<Vec<String>> = {
+        use idevice::{IdeviceService, installation_proxy::InstallationProxyClient};
+        match InstallationProxyClient::connect(&provider).await {
+            Ok(mut ipx) => match ipx.get_apps(Some("User"), Some(vec![main_app_id_str.clone()])).await {
+                Ok(map) => map
+                    .get(&main_app_id_str)
+                    .and_then(|v| v.as_dictionary())
+                    .map(|dict| {
+                        dict.get("Entitlements")
+                            .and_then(|e| e.as_dictionary())
+                            .and_then(|e| e.get("com.apple.security.application-groups"))
+                            .and_then(|g| g.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_string().map(str::to_string))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    }),
+                Err(_) => None,
+            },
+            Err(_) => None,
         }
-    } else {
-        dev_session
-            .add_app_group(&team, &main_app_name, &preferred_group, None)
-            .await
-            .map_err(|e| format!("Failed to register Apple App Group '{preferred_group}': {e}"))?
     };
 
-    main_app_id
-        .ensure_group_feature(&mut dev_session, &team)
-        .await
-        .map_err(|e| format!("Failed to enable App Groups feature on App ID: {e}"))?;
+    let is_special_container = matches!(
+        special,
+        Some(
+            SpecialApp::SideStoreLc
+                | SpecialApp::SideStore
+                | SpecialApp::AltStore
+                | SpecialApp::LiveContainer
+        )
+    );
 
-    dev_session
-        .assign_app_group(&team, &app_group, &main_app_id, None)
-        .await
-        .map_err(|e| format!("Failed to assign App Group '{}': {e}", app_group.identifier))?;
+    // Determine whether this app should have an App Group attached:
+    //  1. Special container apps (SignForge All-in-One / LiveContainer / SideStore) ALWAYS need one.
+    //  2. Already-installed normal apps KEEP an App Group ONLY if they already had one installed.
+    //  3. Brand-new normal apps match SignForge PC (no forced App Group), ensuring 1:1 PC <-> Mobile parity.
+    let target_group_id: Option<String> = if is_special_container {
+        if let Some(existing_group) = installed_app_groups.as_ref().and_then(|v| v.first()) {
+            Some(existing_group.clone())
+        } else if Some(SpecialApp::SideStoreLc) == special {
+            Some(format!("group.com.SideStore.SideStore.{}", team.team_id))
+        } else {
+            Some(format!("group.{main_app_id_str}"))
+        }
+    } else if let Some(existing_group) = installed_app_groups.as_ref().and_then(|v| v.first()) {
+        Some(existing_group.clone())
+    } else {
+        None
+    };
+
+    let mut active_group_identifier = format!("group.{main_app_id_str}");
+
+    if let Some(desired_group) = target_group_id {
+        let existing_groups = dev_session
+            .list_app_groups(&team, None)
+            .await
+            .map_err(|e| format!("Failed to list Apple App Groups: {e}"))?;
+
+        let app_group = if let Some(found) = existing_groups
+            .iter()
+            .find(|g| g.identifier.eq_ignore_ascii_case(&desired_group))
+        {
+            found.clone()
+        } else {
+            dev_session
+                .add_app_group(&team, &main_app_name, &desired_group, None)
+                .await
+                .map_err(|e| format!("Failed to register Apple App Group '{desired_group}': {e}"))?
+        };
+
+        main_app_id
+            .ensure_group_feature(&mut dev_session, &team)
+            .await
+            .map_err(|e| format!("Failed to enable App Groups feature on App ID: {e}"))?;
+
+        dev_session
+            .assign_app_group(&team, &app_group, &main_app_id, None)
+            .await
+            .map_err(|e| format!("Failed to assign App Group '{}': {e}", app_group.identifier))?;
+
+        active_group_identifier = app_group.identifier;
+    } else {
+        // Ensure App Groups stays disabled on Apple Portal if it was previously toggled on accidentally,
+        // so the app stays in its original private container (`Documents/` / `Library/AppGroupFallback`).
+        let portal_has_app_groups = main_app_id
+            .features
+            .get("APG3427HIY")
+            .and_then(|v| v.as_boolean())
+            .unwrap_or(false);
+        if portal_has_app_groups {
+            let mut disable_feats = plist::Dictionary::new();
+            disable_feats.insert("APG3427HIY".to_string(), plist::Value::Boolean(false));
+            if let Ok(updated_id) = dev_session
+                .update_app_id(&team, &main_app_id, disable_feats, None)
+                .await
+            {
+                main_app_id = updated_id;
+            }
+        }
+    }
 
     if req.increased_memory_limit {
         let _ = dev_session
@@ -658,7 +725,7 @@ async fn run_sideload_inner(
 
     app.apply_special_app_behavior(
         &special,
-        &app_group.identifier,
+        &active_group_identifier,
         &cert_identity,
         Some(pairing_bytes.as_slice()),
         Some(&device_info.udid),
