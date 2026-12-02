@@ -320,6 +320,23 @@ enum ContainerBridge {
 
     // MARK: - Unified Container Apps Launchpad
 
+    private struct ScannedRow: Sendable {
+        let folderName: String
+        let appURL: URL
+        let isShared: Bool
+        let displayName: String
+        let bundleId: String
+        let version: String
+        let dataUUID: String?
+        let iconPath: String?
+        let classicMode: UInt
+        let sizeBytes: Int64
+        let fixLocalNotif: Bool
+        let fixBgTasks: Bool
+        let multitaskMode: Int
+        let tweakLoaderEnabled: Bool
+    }
+
     /// Scans all apps installed inside the Container (private + shared App Group) and uncrushes their real icons via Rust.
     static func scanInstalledContainerApps() async -> [ContainerAppItem] {
         guard isRunningInsideContainer else { return [] }
@@ -336,23 +353,6 @@ enum ContainerBridge {
             let appsDir = lcBase.appendingPathComponent("Applications", isDirectory: true)
             let dataDir = lcBase.appendingPathComponent("Data/Application", isDirectory: true)
             roots.append((appsDir, dataDir, true))
-        }
-
-        struct ScannedRow {
-            let folderName: String
-            let appURL: URL
-            let isShared: Bool
-            let displayName: String
-            let bundleId: String
-            let version: String
-            let dataUUID: String?
-            let iconPath: String?
-            let classicMode: UInt
-            let sizeBytes: Int64
-            let fixLocalNotif: Bool
-            let fixBgTasks: Bool
-            let multitaskMode: Int
-            let tweakLoaderEnabled: Bool
         }
 
         let immutableRoots = roots
@@ -777,12 +777,15 @@ enum ContainerBridge {
                     config.setValue(fbOpts, forKey: "frontBoardOptions")
 
                     typealias CompletionBlock = @convention(block) (Bool, NSError?) -> Void
-                    typealias OpenFn = @convention(c) (AnyObject, Selector, NSString, AnyObject, CompletionBlock) -> Void
+                    typealias OpenFn = @convention(c) (AnyObject, Selector, NSString, AnyObject, AnyObject) -> Void
                     let fn = unsafeBitCast(imp, to: OpenFn.self)
                     let block: CompletionBlock = { _, _ in
                         Darwin.raise(SIGKILL)
                     }
-                    fn(workspace, openSel, hostBundleId as NSString, config, block)
+                    withExtendedLifetime(block) {
+                        let blockObj = unsafeBitCast(block, to: AnyObject.self)
+                        fn(workspace, openSel, hostBundleId as NSString, config, blockObj)
+                    }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                         Darwin.raise(SIGKILL)
                     }

@@ -743,6 +743,7 @@ private struct ContainerNotificationsSheet: View {
     @State private var relayUrl: String = ""
     @State private var authToken: String = ""
     @State private var copiedTag: String? = nil
+    @State private var ntfyInstalled: Bool = false
 
     init(app: ContainerAppItem) {
         self.app = app
@@ -897,7 +898,7 @@ private struct ContainerNotificationsSheet: View {
                                         Image(systemName: "bolt.horizontal.fill")
                                             .font(.system(size: 13.5, weight: .semibold))
                                         Text(
-                                            NotificationManager.isNtfyAppInstalled()
+                                            ntfyInstalled
                                                 ? l10n.t("اشترك في القناة داخل تطبيق ntfy (ضغطة واحدة)", "Subscribe in ntfy App (1 tap)")
                                                 : l10n.t("تحميل تطبيق ntfy المجاني من App Store", "Get official free ntfy from App Store")
                                         )
@@ -963,6 +964,7 @@ private struct ContainerNotificationsSheet: View {
             .onAppear {
                 relayUrl = store.relayUrl(for: app)
                 authToken = store.relayToken(for: app)
+                ntfyInstalled = NotificationManager.isNtfyAppInstalled()
             }
         }
         .navigationViewStyle(.stack)

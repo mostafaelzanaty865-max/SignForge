@@ -362,7 +362,7 @@ final class AppStore: ObservableObject {
         UserDefaults.standard.removeObject(forKey: "sf_apple_email")
         KeychainStore.delete(forKey: "apple_id_password")
         Task {
-            await RustCoreBridge.shared.clearCredentialsCache(appleId: prevEmail.isEmpty ? nil : prevEmail)
+            _ = await RustCoreBridge.shared.clearCredentialsCache(appleId: prevEmail.isEmpty ? nil : prevEmail)
         }
         showBanner(l10n.t("تم مسح بيانات وجلسة Apple ID من Keychain", "Cleared Apple ID credentials & cached session"), isError: false)
     }
