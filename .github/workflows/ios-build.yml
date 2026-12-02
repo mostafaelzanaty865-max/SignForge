@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build-ios:
-    runs-on: macos-26
+    runs-on: macos-15-intel
     permissions:
       contents: write
     steps:
@@ -104,11 +104,12 @@ jobs:
           rm -rf "$WORK"
           mkdir -p "$WORK"
 
-          echo "=== Fetching official LiveContainer+SideStore container runtime & dylibify ==="
+          echo "=== Fetching official LiveContainer+SideStore container runtime & building native dylibify ==="
           curl -fsSL -o "$WORK/LiveContainer+SideStore.ipa" \
             "https://github.com/LiveContainer/LiveContainer/releases/latest/download/LiveContainer+SideStore.ipa"
-          curl -fsSL -o "$WORK/dylibify" \
-            "https://github.com/LiveContainer/dylibify/releases/download/1.0/dylibify"
+          curl -fsSL -o "$WORK/dylibify_main.m" \
+            "https://raw.githubusercontent.com/LiveContainer/dylibify/master/main.m"
+          clang "$WORK/dylibify_main.m" -framework Foundation -fobjc-arc -o "$WORK/dylibify"
           chmod +x "$WORK/dylibify"
 
           unzip -q "$WORK/LiveContainer+SideStore.ipa" -d "$WORK/extracted"
