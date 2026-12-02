@@ -8,38 +8,78 @@ struct ContentView: View {
 
     var body: some View {
         let l10n = store.l10n
-        TabView(selection: $store.selectedTab) {
-            ShieldTabView()
-                .tabItem {
-                    Label(l10n.tabShield, systemImage: "shield.lefthalf.filled")
-                }
-                .tag(0)
+        ZStack(alignment: .top) {
+            TabView(selection: $store.selectedTab) {
+                ShieldTabView()
+                    .tabItem {
+                        Label(l10n.tabShield, systemImage: "shield")
+                    }
+                    .tag(0)
 
-            InstallTabView()
-                .tabItem {
-                    Label(l10n.tabInstall, systemImage: "signature")
-                }
-                .tag(1)
+                InstallTabView()
+                    .tabItem {
+                        Label(l10n.tabInstall, systemImage: "square.and.arrow.down")
+                    }
+                    .tag(1)
 
-            SourcesTabView()
-                .tabItem {
-                    Label(l10n.tabSources, systemImage: "square.grid.2x2.fill")
-                }
-                .tag(2)
+                SourcesTabView()
+                    .tabItem {
+                        Label(l10n.tabSources, systemImage: "square.grid.2x2")
+                    }
+                    .tag(2)
 
-            PairingTabView()
-                .tabItem {
-                    Label(l10n.tabPairing, systemImage: "qrcode.viewfinder")
-                }
-                .tag(3)
+                PairingTabView()
+                    .tabItem {
+                        Label(l10n.tabPairing, systemImage: "link")
+                    }
+                    .tag(3)
 
-            SettingsTabView()
-                .tabItem {
-                    Label(l10n.tabSettings, systemImage: "gearshape.fill")
+                SettingsTabView()
+                    .tabItem {
+                        Label(l10n.tabSettings, systemImage: "slider.horizontal.3")
+                    }
+                    .tag(4)
+            }
+            .accentColor(SFTheme.textPrimary)
+
+            // Global status toast visible on EVERY tab (never silently redirect without clear feedback)
+            if let msg = store.bannerMessage {
+                HStack(spacing: 10) {
+                    SFStatusDot(color: store.bannerIsError ? SFTheme.negative : SFTheme.positive)
+                    Text(msg)
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundColor(SFTheme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            store.bannerMessage = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(SFTheme.textMuted)
+                            .frame(width: 24, height: 24)
+                    }
                 }
-                .tag(4)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(SFTheme.surfaceRaised)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(
+                            store.bannerIsError ? SFTheme.negative.opacity(0.45) : SFTheme.borderStrong,
+                            lineWidth: 1
+                        )
+                )
+                .shadow(color: Color.black.opacity(0.35), radius: 12, x: 0, y: 6)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
-        .accentColor(SFTheme.cyan)
+        .animation(.easeOut(duration: 0.2), value: store.bannerMessage)
         .sheet(
             isPresented: Binding(
                 get: { store.activeJob != nil },

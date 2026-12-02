@@ -14,17 +14,17 @@ struct SignForgeMobileApp: App {
 
         let tabAppearance = UITabBarAppearance()
         tabAppearance.configureWithOpaqueBackground()
-        tabAppearance.backgroundColor = UIColor(red: 0.055, green: 0.060, blue: 0.072, alpha: 1.0)
+        tabAppearance.backgroundColor = UIColor(red: 0.059, green: 0.059, blue: 0.063, alpha: 1.0)
         UITabBar.appearance().standardAppearance = tabAppearance
         UITabBar.appearance().scrollEdgeAppearance = tabAppearance
 
-        let navAppearance = UINavigationBarAppearance()
-        navAppearance.configureWithOpaqueBackground()
-        navAppearance.backgroundColor = UIColor(red: 0.043, green: 0.047, blue: 0.055, alpha: 1.0)
-        navAppearance.titleTextAttributes = [.foregroundColor: UIColor.white]
-        navAppearance.largeTitleTextAttributes = [.foregroundColor: UIColor.white]
-        UINavigationBar.appearance().standardAppearance = navAppearance
-        UINavigationBar.appearance().scrollEdgeAppearance = navAppearance
+        let barAppearance = UINavigationBarAppearance()
+        barAppearance.configureWithOpaqueBackground()
+        barAppearance.backgroundColor = UIColor(red: 0.078, green: 0.078, blue: 0.082, alpha: 1.0)
+        barAppearance.titleTextAttributes = [.foregroundColor: UIColor(red: 0.929, green: 0.929, blue: 0.929, alpha: 1.0)]
+        barAppearance.largeTitleTextAttributes = [.foregroundColor: UIColor(red: 0.929, green: 0.929, blue: 0.929, alpha: 1.0)]
+        UINavigationBar.appearance().standardAppearance = barAppearance
+        UINavigationBar.appearance().scrollEdgeAppearance = barAppearance
     }
 
     var body: some Scene {

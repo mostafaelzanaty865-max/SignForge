@@ -16,21 +16,20 @@ struct QRScannerSheet: View {
             SFTheme.bg.ignoresSafeArea()
 
             if let err = cameraError {
-                VStack(spacing: 14) {
-                    Image(systemName: "camera.metering.unknown")
-                        .font(.system(size: 40))
-                        .foregroundColor(SFTheme.amber)
+                VStack(spacing: 12) {
+                    Image(systemName: "camera")
+                        .font(.system(size: 32, weight: .regular))
+                        .foregroundColor(SFTheme.textSecondary)
                     Text(err)
-                        .font(.subheadline)
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundColor(SFTheme.textSecondary)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal)
+                        .padding(.horizontal, 24)
                 }
             } else {
                 QRCameraPreview(
                     onCodeDetected: { value in
-                        let generator = UINotificationFeedbackGenerator()
-                        generator.notificationOccurred(.success)
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
                         onScanned(value)
                         presentationMode.wrappedValue.dismiss()
                     },
@@ -47,31 +46,30 @@ struct QRScannerSheet: View {
                             presentationMode.wrappedValue.dismiss()
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundColor(.white)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(SFTheme.textPrimary)
                                 .frame(width: 36, height: 36)
-                                .background(Color.black.opacity(0.65))
+                                .background(SFTheme.deepest.opacity(0.8))
                                 .clipShape(Circle())
                         }
                     }
-                    .padding()
+                    .padding(16)
 
                     Spacer()
 
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .stroke(SFTheme.cyan, lineWidth: 2.5)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(SFTheme.textPrimary, lineWidth: 2)
                         .frame(width: 240, height: 240)
-                        .background(Color.clear)
 
                     Spacer()
 
-                    Text(l10n.t("وجّه الكاميرا نحو كود QR في SignForge PC", "Point camera at the SignForge PC Companion QR code"))
-                        .font(.subheadline.weight(.medium))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 18)
+                    Text(l10n.t("وجّه الكاميرا نحو كود QR في SignForge PC", "Point camera at the SignForge PC Companion QR"))
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(SFTheme.textPrimary)
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(Color.black.opacity(0.72))
-                        .clipShape(Capsule())
+                        .background(SFTheme.deepest.opacity(0.85))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .padding(.bottom, 32)
                 }
             }

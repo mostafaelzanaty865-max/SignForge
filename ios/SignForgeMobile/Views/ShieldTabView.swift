@@ -15,103 +15,34 @@ struct ShieldTabView: View {
 
                 ScrollView {
                     VStack(spacing: 16) {
-                        hybridStatusBanner(l10n: l10n)
-
-                        if let msg = store.bannerMessage {
-                            alertBanner(msg, isError: store.bannerIsError)
-                        }
-
-                        statsStrip(l10n: l10n)
-
-                        if !store.apps.isEmpty {
-                            Button {
-                                let gen = UIImpactFeedbackGenerator(style: .medium)
-                                gen.impactOccurred()
-                                Task { await store.renewAllApps() }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
-                                        .font(.title3)
-                                    Text(l10n.renewAll)
-                                        .font(.headline)
-                                    Spacer()
-                                    Text(actionEngineBadge(l10n: l10n))
-                                        .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 4)
-                                        .background(Color.black.opacity(0.22))
-                                        .clipShape(Capsule())
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 14)
-                                .background(SFTheme.cyan)
-                                .foregroundColor(.black)
-                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            }
-                            .disabled(store.activeMode == .offline)
-                            .opacity(store.activeMode == .offline ? 0.45 : 1.0)
-                        }
-
-                        // Quick Self-Renew + Home Screen Icon Action Row
-                        HStack(spacing: 10) {
-                            Button {
-                                Task { await store.selfRenewSignForge() }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "sparkles")
-                                        .font(.caption.weight(.bold))
-                                    Text(l10n.t("تجديد SignForge ذاتياً", "Self-Renew SignForge"))
-                                        .font(.caption.weight(.semibold))
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(SFTheme.surface)
-                                .foregroundColor(SFTheme.violet)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(SFTheme.violet.opacity(0.35), lineWidth: 1)
-                                )
-                            }
-
-                            Button {
-                                store.addHomeScreenQuickRenewIcon()
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "plus.app.fill")
-                                        .font(.caption.weight(.bold))
-                                    Text(l10n.t("أيقونة للشاشة الرئيسية", "Home Screen Icon"))
-                                        .font(.caption.weight(.semibold))
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(SFTheme.surface)
-                                .foregroundColor(SFTheme.cyan)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(SFTheme.cyan.opacity(0.35), lineWidth: 1)
-                                )
-                            }
-                        }
+                        connectionRow(l10n: l10n)
+                        statsRow(l10n: l10n)
+                        actionControls(l10n: l10n)
 
                         if store.apps.isEmpty {
-                            emptyShieldCard(l10n: l10n)
+                            emptyStateCard(l10n: l10n)
                         } else {
-                            LazyVStack(spacing: 12) {
-                                ForEach(store.apps) { app in
-                                    ShieldAppCard(app: app, l10n: l10n) {
-                                        let gen = UIImpactFeedbackGenerator(style: .light)
-                                        gen.impactOccurred()
-                                        Task { await store.renewSingleApp(app) }
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text(l10n.t("التطبيقات المحمية", "Tracked apps"))
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundColor(SFTheme.textSecondary)
+                                    Spacer()
+                                    SFKeycap(text: "\(store.apps.count)")
+                                }
+
+                                LazyVStack(spacing: 12) {
+                                    ForEach(store.apps) { app in
+                                        ShieldAppRow(app: app, l10n: l10n) {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            Task { await store.renewSingleApp(app) }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    .padding()
+                    .padding(16)
                 }
                 .refreshable {
                     await store.refreshHybridState()
@@ -122,14 +53,16 @@ struct ShieldTabView: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     if ContainerBridge.isRunningInsideContainer {
                         Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                             ContainerBridge.returnToContainerLauncher()
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "square.grid.2x2.fill")
+                            HStack(spacing: 6) {
+                                Image(systemName: "square.grid.2x2")
+                                    .font(.system(size: 14, weight: .medium))
                                 Text(l10n.t("الحاوية", "Container"))
-                                    .font(.caption.weight(.semibold))
+                                    .font(.system(size: 14, weight: .medium))
                             }
-                            .foregroundColor(SFTheme.cyan)
+                            .foregroundColor(SFTheme.textPrimary)
                         }
                     }
                 }
@@ -138,10 +71,11 @@ struct ShieldTabView: View {
                         Task { await store.refreshHybridState() }
                     } label: {
                         if store.isRefreshingShield {
-                            ProgressView().tint(SFTheme.cyan)
+                            ProgressView().tint(SFTheme.textSecondary)
                         } else {
                             Image(systemName: "arrow.clockwise")
-                                .foregroundColor(SFTheme.cyan)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(SFTheme.textSecondary)
                         }
                     }
                 }
@@ -151,15 +85,27 @@ struct ShieldTabView: View {
     }
 
     @ViewBuilder
-    private func hybridStatusBanner(l10n: L10n) -> some View {
-        let info: (Color, String, String, String) = {
+    private func connectionRow(l10n: L10n) -> some View {
+        let info: (Color, String, String) = {
             switch store.activeMode {
             case .pcCompanion(let pcName, let host):
-                return (SFTheme.emerald, "desktopcomputer", l10n.statusPcOnline, "\(pcName) (\(host))")
+                return (
+                    SFTheme.positive,
+                    l10n.t("متصل بكمبيوتر SignForge", "Connected to SignForge PC"),
+                    "\(pcName) · \(host)"
+                )
             case .zeroPcLocalVpn(let devName, let iosVer):
-                return (SFTheme.violet, "iphone.radiowaves.left.and.right", l10n.statusZeroPcOnline, "\(devName) • iOS \(iosVer)")
+                return (
+                    SFTheme.positive,
+                    l10n.t("وضع Zero-PC نشط عبر LocalDevVPN", "Zero-PC active via LocalDevVPN"),
+                    "\(devName) · iOS \(iosVer)"
+                )
             case .offline:
-                return (SFTheme.amber, "bolt.slash.fill", l10n.statusOffline, l10n.t("اضغط هنا لإعداد الربط أو LocalDevVPN", "Tap to configure PC Bridge or LocalDevVPN"))
+                return (
+                    SFTheme.warning,
+                    l10n.t("غير متصل بمحرك التجديد", "Renewal engine offline"),
+                    l10n.t("شغّل LocalDevVPN أو اربط كمبيوتر SignForge", "Turn on LocalDevVPN or pair SignForge PC")
+                )
             }
         }()
 
@@ -171,28 +117,21 @@ struct ShieldTabView: View {
             }
         } label: {
             HStack(spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(info.0.opacity(0.16))
-                        .frame(width: 40, height: 40)
-                    Image(systemName: info.1)
-                        .foregroundColor(info.0)
-                        .font(.system(size: 17, weight: .semibold))
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(info.2)
-                        .font(.subheadline.weight(.semibold))
+                SFStatusDot(color: info.0)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(info.1)
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundColor(SFTheme.textPrimary)
                         .lineLimit(1)
-                    Text(info.3)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundColor(SFTheme.textSecondary)
+                    Text(info.2)
+                        .font(.system(size: 12, weight: .regular, design: .monospaced))
+                        .foregroundColor(SFTheme.textMuted)
                         .lineLimit(1)
                 }
-                Spacer()
-                Circle()
-                    .fill(info.0)
-                    .frame(width: 9, height: 9)
+                Spacer(minLength: 8)
+                Image(systemName: store.language == .ar ? "chevron.left" : "chevron.right")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(SFTheme.textMuted)
             }
             .sfCard(padding: 14)
         }
@@ -200,107 +139,145 @@ struct ShieldTabView: View {
     }
 
     @ViewBuilder
-    private func statsStrip(l10n: L10n) -> some View {
+    private func statsRow(l10n: L10n) -> some View {
         let activeCount = store.apps.count
         let expiringSoon = store.apps.filter { ($0.hoursRemaining ?? 999) <= 48 }.count
         let nextHrs = store.apps.compactMap { $0.hoursRemaining }.min()
 
-        HStack(spacing: 10) {
-            statTile(title: l10n.statActive, value: "\(activeCount)", accent: SFTheme.cyan)
-            statTile(title: l10n.statExpiring, value: "\(expiringSoon)", accent: expiringSoon > 0 ? SFTheme.amber : SFTheme.emerald)
-            statTile(title: l10n.statNextExpiry, value: l10n.formatHoursRemaining(nextHrs), accent: SFTheme.textPrimary)
+        HStack(spacing: 12) {
+            statTile(
+                label: l10n.statActive,
+                value: "\(activeCount)",
+                accent: SFTheme.textPrimary
+            )
+            statTile(
+                label: l10n.statExpiring,
+                value: "\(expiringSoon)",
+                accent: expiringSoon > 0 ? SFTheme.warning : SFTheme.textPrimary
+            )
+            statTile(
+                label: l10n.statNextExpiry,
+                value: l10n.formatHoursRemaining(nextHrs),
+                accent: SFTheme.textPrimary
+            )
         }
     }
 
-    private func statTile(title: String, value: String, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.caption2.weight(.medium))
-                .foregroundColor(SFTheme.textSecondary)
+    private func statTile(label: String, value: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(label)
+                .font(.system(size: 12, weight: .regular))
+                .foregroundColor(SFTheme.textMuted)
                 .lineLimit(1)
             Text(value)
-                .font(.system(.callout, design: .monospaced).weight(.bold))
+                .font(.system(size: 20, weight: .medium, design: .monospaced))
                 .foregroundColor(accent)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .sfCard(padding: 12)
+        .sfCard(padding: 14)
     }
 
-    private func emptyShieldCard(l10n: L10n) -> some View {
-        VStack(spacing: 14) {
-            Image(systemName: "shield.lefthalf.filled")
-                .font(.system(size: 44))
-                .foregroundColor(SFTheme.cyan.opacity(0.85))
-            Text(l10n.noAppsTitle)
-                .font(.headline)
-                .foregroundColor(SFTheme.textPrimary)
-            Text(l10n.noAppsHint)
-                .font(.subheadline)
-                .foregroundColor(SFTheme.textSecondary)
-                .multilineTextAlignment(.center)
+    @ViewBuilder
+    private func actionControls(l10n: L10n) -> some View {
+        VStack(spacing: 8) {
+            if !store.apps.isEmpty {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    Task { await store.renewAllApps() }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 15, weight: .medium))
+                        Text(l10n.renewAll)
+                    }
+                }
+                .buttonStyle(SFPrimaryButtonStyle(isDisabled: store.activeMode == .offline))
+                .disabled(store.activeMode == .offline)
+            }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button {
-                    store.selectedTab = 3
+                    Task { await store.selfRenewSignForge() }
                 } label: {
-                    Text(l10n.tabPairing)
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(SFTheme.cyan)
-                        .foregroundColor(.black)
-                        .clipShape(Capsule())
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(SFTheme.textSecondary)
+                        Text(l10n.t("تجديد SignForge ذاتياً", "Self-renew app"))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
                 }
+                .buttonStyle(SFSecondaryButtonStyle(height: 40))
+
                 Button {
-                    store.selectedTab = 1
+                    store.addHomeScreenQuickRenewIcon()
                 } label: {
-                    Text(l10n.tabInstall)
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(SFTheme.surfaceRaised)
-                        .foregroundColor(SFTheme.textPrimary)
-                        .clipShape(Capsule())
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus.square")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(SFTheme.textSecondary)
+                        Text(l10n.t("أيقونة للشاشة الرئيسية", "Home icon"))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
                 }
+                .buttonStyle(SFSecondaryButtonStyle(height: 40))
             }
         }
-        .frame(maxWidth: .infinity)
-        .sfCard(padding: 24)
     }
 
-    private func alertBanner(_ msg: String, isError: Bool) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .foregroundColor(isError ? SFTheme.crimson : SFTheme.emerald)
-            Text(msg)
-                .font(.caption)
-                .foregroundColor(SFTheme.textPrimary)
-            Spacer()
-            Button {
-                store.bannerMessage = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
+    private func emptyStateCard(l10n: L10n) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n.noAppsTitle)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(SFTheme.textPrimary)
+                Text(l10n.noAppsHint)
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundColor(SFTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 8) {
+                if ContainerBridge.isRunningInsideContainer {
+                    Button {
+                        ContainerBridge.returnToContainerLauncher()
+                    } label: {
+                        Text(l10n.t("فتح الحاوية", "Open Container"))
+                    }
+                    .buttonStyle(SFPrimaryButtonStyle())
+
+                    Button {
+                        store.selectedTab = 3
+                    } label: {
+                        Text(l10n.t("إعداد الربط", "Setup pairing"))
+                    }
+                    .buttonStyle(SFSecondaryButtonStyle(height: 44))
+                } else {
+                    Button {
+                        store.selectedTab = 3
+                    } label: {
+                        Text(l10n.t("إعداد الربط", "Setup pairing"))
+                    }
+                    .buttonStyle(SFPrimaryButtonStyle())
+
+                    Button {
+                        store.selectedTab = 1
+                    } label: {
+                        Text(l10n.tabInstall)
+                    }
+                    .buttonStyle(SFSecondaryButtonStyle(height: 44))
+                }
             }
         }
-        .padding(12)
-        .background((isError ? SFTheme.crimson : SFTheme.emerald).opacity(0.14))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func actionEngineBadge(l10n: L10n) -> String {
-        switch store.activeMode {
-        case .pcCompanion: return l10n.t("عبر Wi-Fi", "PC Wi-Fi")
-        case .zeroPcLocalVpn: return "Zero-PC"
-        case .offline: return l10n.t("غير متصل", "Offline")
-        }
+        .sfCard(padding: 20)
     }
 }
 
-private struct ShieldAppCard: View {
+private struct ShieldAppRow: View {
     let app: UnifiedShieldApp
     let l10n: L10n
     let onRenew: () -> Void
@@ -310,99 +287,92 @@ private struct ShieldAppCard: View {
 
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                appIconView
+                appIcon
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(app.displayName)
-                        .font(.headline)
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundColor(SFTheme.textPrimary)
                         .lineLimit(1)
-                    Text("\(app.bundleId) • v\(app.version)")
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundColor(SFTheme.textSecondary)
+                    Text("\(app.bundleId) · v\(app.version)")
+                        .font(.system(size: 12, weight: .regular, design: .monospaced))
+                        .foregroundColor(SFTheme.textMuted)
                         .lineLimit(1)
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 VStack(alignment: .trailing, spacing: 4) {
                     Text(l10n.formatHoursRemaining(app.hoursRemaining))
-                        .font(.system(.subheadline, design: .monospaced).weight(.bold))
-                        .foregroundColor(color)
-                    Text(badgeLabel)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(color.opacity(0.15))
-                        .foregroundColor(color)
-                        .clipShape(Capsule())
+                        .font(.system(size: 14, weight: .medium, design: .monospaced))
+                        .foregroundColor(SFTheme.textPrimary)
+                    HStack(spacing: 5) {
+                        SFStatusDot(color: color)
+                        Text(badgeLabel)
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundColor(SFTheme.textSecondary)
+                    }
                 }
             }
 
-            // Remaining Lifetime Bar
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    Capsule()
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(SFTheme.surfaceRaised)
-                        .frame(height: 6)
-                    Capsule()
+                        .frame(height: 4)
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(color)
                         .frame(
-                            width: max(6, geo.size.width * CGFloat(min(max(app.percentRemaining, 0), 100)) / 100.0),
-                            height: 6
+                            width: max(4, geo.size.width * CGFloat(min(max(app.percentRemaining, 0), 100)) / 100.0),
+                            height: 4
                         )
                 }
             }
-            .frame(height: 6)
+            .frame(height: 4)
 
             HStack {
-                HStack(spacing: 6) {
-                    Image(systemName: app.canRenewViaPc ? "wifi" : (app.cachedLocalIpaPath != nil ? "internaldrive" : "info.circle"))
-                        .font(.caption2)
-                    Text(app.sourceLabel)
-                        .font(.caption2)
-                }
-                .foregroundColor(SFTheme.textSecondary)
+                Text(app.sourceLabel)
+                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                    .foregroundColor(SFTheme.textMuted)
 
                 Spacer()
 
                 Button(action: onRenew) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.caption.weight(.bold))
-                        Text(l10n.renewNow)
-                            .font(.caption.weight(.semibold))
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(SFTheme.surfaceRaised)
-                    .foregroundColor(SFTheme.cyan)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(SFTheme.cyan.opacity(0.35), lineWidth: 1))
+                    Text(l10n.renewNow)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(SFTheme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(SFTheme.surfaceRaised)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(SFTheme.borderStrong, lineWidth: 1)
+                        )
                 }
             }
         }
-        .sfCard()
+        .sfCard(padding: 16)
     }
 
     @ViewBuilder
-    private var appIconView: some View {
+    private var appIcon: some View {
         if let b64 = app.iconB64,
            let data = Data(base64Encoded: b64),
            let uiImg = UIImage(data: data) {
             Image(uiImage: uiImg)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
-                .frame(width: 44, height: 44)
-                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .frame(width: 40, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         } else {
             ZStack {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(SFTheme.surfaceRaised)
-                    .frame(width: 44, height: 44)
-                Image(systemName: "app.badge.checkmark.fill")
-                    .font(.title3)
-                    .foregroundColor(SFTheme.cyan)
+                    .frame(width: 40, height: 40)
+                Image(systemName: "app")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(SFTheme.textSecondary)
             }
         }
     }

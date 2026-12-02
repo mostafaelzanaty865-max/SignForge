@@ -11,6 +11,12 @@ struct PairingTabView: View {
 
     var body: some View {
         let l10n = store.l10n
+        let pcConnected: Bool = {
+            if case .pcCompanion = store.activeMode { return true }
+            return false
+        }()
+        let appleSaved = !store.appleIdEmail.isEmpty && !store.appleIdPassword.isEmpty
+
         NavigationView {
             ZStack {
                 SFTheme.bg.ignoresSafeArea()
@@ -19,69 +25,52 @@ struct PairingTabView: View {
                     VStack(spacing: 16) {
                         // Section 1: PC Companion Bridge (Zero VPN)
                         VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Image(systemName: "desktopcomputer")
-                                    .foregroundColor(SFTheme.emerald)
-                                Text(l10n.pcBridgeHeader)
-                                    .font(.headline)
-                                    .foregroundColor(SFTheme.textPrimary)
-                            }
+                            sectionHeader(
+                                step: "01",
+                                title: l10n.t("كمبيوتر SignForge (بدون VPN)", "SignForge PC Bridge (no VPN)"),
+                                ready: pcConnected,
+                                statusText: pcConnected ? l10n.t("متصل", "Online") : l10n.t("غير متصل", "Offline")
+                            )
 
                             Button {
                                 showQRScanner = true
                             } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: "qrcode.viewfinder")
-                                        .font(.title3)
+                                        .font(.system(size: 16, weight: .medium))
                                     Text(l10n.scanQrBtn)
-                                        .font(.subheadline.weight(.bold))
                                 }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 13)
-                                .background(SFTheme.cyan)
-                                .foregroundColor(.black)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
+                            .buttonStyle(SFPrimaryButtonStyle())
 
                             VStack(spacing: 8) {
-                                sfTextField(l10n.t("عنوان LAN للكمبيوتر (مثال 192.168.1.50)", "PC LAN IP (e.g. 192.168.1.50)"), text: $store.pcHost)
-                                sfTextField(l10n.t("عنوان Tailscale (اختياري للوصول خارج المنزل)", "Tailscale IP (optional for 4G/5G)"), text: $store.pcTailscaleHost)
+                                sfTextField(l10n.t("عنوان LAN للكمبيوتر", "PC LAN IP (e.g. 192.168.1.50)"), text: $store.pcHost)
+                                sfTextField(l10n.t("عنوان Tailscale (اختياري)", "Tailscale IP (optional)"), text: $store.pcTailscaleHost)
                                 HStack(spacing: 8) {
                                     sfTextField(l10n.t("المنفذ", "Port"), text: $store.pcPort)
-                                        .frame(width: 96)
-                                    sfSecureField(l10n.t("مفتاح الأمان Bearer Token", "Security Bearer Token"), text: $store.pcToken)
+                                        .frame(width: 88)
+                                    sfSecureField(l10n.t("مفتاح الربط Bearer Token", "Bearer token"), text: $store.pcToken)
                                 }
                             }
 
-                            HStack(spacing: 10) {
+                            HStack(spacing: 8) {
                                 Button {
                                     store.savePcCompanionSettings()
                                     Task { await store.refreshHybridState() }
                                 } label: {
                                     Text(l10n.testPcBtn)
-                                        .font(.caption.weight(.semibold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 10)
-                                        .background(SFTheme.surfaceRaised)
-                                        .foregroundColor(SFTheme.cyan)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
+                                .buttonStyle(SFSecondaryButtonStyle(height: 40))
 
                                 Button {
                                     store.savePcCompanionSettings()
                                     Task { await store.pullPairingFileFromPC() }
                                 } label: {
-                                    Text(l10n.pullPairingBtn)
-                                        .font(.caption.weight(.semibold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 10)
-                                        .background(SFTheme.surfaceRaised)
-                                        .foregroundColor(SFTheme.emerald)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    Text(l10n.t("سحب ملف الاقتران", "Pull pairing file"))
                                 }
+                                .buttonStyle(SFSecondaryButtonStyle(height: 40))
                             }
 
-                            // Quick Paste signforge://pair URI
                             HStack(spacing: 8) {
                                 sfTextField("signforge://pair?...", text: $manualPairingUri)
                                 Button {
@@ -90,169 +79,172 @@ struct PairingTabView: View {
                                     store.handlePairingURI(uri)
                                 } label: {
                                     Text(l10n.t("ربط", "Pair"))
-                                        .font(.caption.weight(.bold))
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 10)
-                                        .background(SFTheme.surfaceRaised)
+                                        .font(.system(size: 13, weight: .medium))
                                         .foregroundColor(SFTheme.textPrimary)
+                                        .padding(.horizontal, 14)
+                                        .frame(height: 40)
+                                        .background(SFTheme.surfaceRaised)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(SFTheme.borderStrong, lineWidth: 1)
+                                        )
                                 }
                                 .disabled(manualPairingUri.isEmpty)
                             }
                         }
                         .sfCard()
 
-                        // Section 2: Zero-PC On-Device Pairing File & LocalDevVPN
+                        // Section 2: Zero-PC Local VPN & Pairing File
                         VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Image(systemName: "iphone.radiowaves.left.and.right")
-                                    .foregroundColor(SFTheme.violet)
-                                Text(l10n.zeroPcHeader)
-                                    .font(.headline)
-                                    .foregroundColor(SFTheme.textPrimary)
-                            }
+                            sectionHeader(
+                                step: "02",
+                                title: l10n.t("وضع Zero-PC (بدون كمبيوتر)", "Zero-PC local VPN (no PC)"),
+                                ready: store.pairingValidation?.ok == true,
+                                statusText: store.pairingValidation?.ok == true ? l10n.t("ملف موثّق", "Verified") : l10n.t("غير مهيّأ", "Missing")
+                            )
 
                             if let pv = store.pairingValidation {
-                                HStack(spacing: 10) {
-                                    Image(systemName: pv.ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                                        .foregroundColor(pv.ok ? SFTheme.emerald : SFTheme.crimson)
-                                    VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        SFStatusDot(color: pv.ok ? SFTheme.positive : SFTheme.negative)
                                         Text(
                                             pv.ok
-                                                ? l10n.t("ملف الاقتران موثّق وجاهز لـ Zero-PC", "Pairing file verified for Zero-PC")
+                                                ? l10n.t("ملف الاقتران موثّق وجاهز", "Pairing file verified")
                                                 : (pv.error ?? "Invalid pairing file")
                                         )
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundColor(pv.ok ? SFTheme.emerald : SFTheme.crimson)
-                                        if let udid = pv.udid {
-                                            Text("UDID: \(udid)")
-                                                .font(.system(.caption2, design: .monospaced))
-                                                .foregroundColor(SFTheme.textSecondary)
-                                        }
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundColor(SFTheme.textPrimary)
                                     }
-                                    Spacer()
+                                    if let udid = pv.udid {
+                                        Text("UDID · \(udid)")
+                                            .font(.system(size: 11, weight: .regular, design: .monospaced))
+                                            .foregroundColor(SFTheme.textMuted)
+                                            .lineLimit(1)
+                                    }
                                 }
-                                .padding(10)
-                                .background(SFTheme.surfaceRaised)
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(SFTheme.deepest)
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(SFTheme.border, lineWidth: 1)
+                                )
                             }
 
-                            sfTextField(l10n.t("عنوان VPN المحلي (الافتراضي 10.7.0.1)", "Local VPN IP (default 10.7.0.1)"), text: $store.localVpnIp)
+                            sfTextField(l10n.t("عنوان VPN المحلي (10.7.0.1)", "Local VPN IP (10.7.0.1)"), text: $store.localVpnIp)
 
-                            HStack(spacing: 10) {
+                            HStack(spacing: 8) {
                                 Button {
                                     showPairingPicker = true
                                 } label: {
-                                    Text(l10n.importPairingBtn)
-                                        .font(.caption.weight(.semibold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 10)
-                                        .background(SFTheme.surfaceRaised)
-                                        .foregroundColor(SFTheme.textPrimary)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    Text(l10n.t("استيراد ملف الاقتران", "Import pairing file"))
                                 }
+                                .buttonStyle(SFSecondaryButtonStyle(height: 40))
 
                                 Button {
                                     store.saveZeroPcSettings()
                                     Task { await store.testLocalVpn() }
                                 } label: {
-                                    Text(l10n.testVpnBtn)
-                                        .font(.caption.weight(.semibold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 10)
-                                        .background(SFTheme.violet.opacity(0.22))
-                                        .foregroundColor(SFTheme.violet)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    Text(l10n.t("فحص LocalDevVPN", "Test LocalDevVPN"))
                                 }
+                                .buttonStyle(SFSecondaryButtonStyle(height: 40))
                             }
 
                             if let vpn = store.localVpnStatus {
                                 Text(
                                     vpn.ok
-                                        ? "Connected: \(vpn.deviceName ?? "iPhone") • iOS \(vpn.productVersion ?? "")"
+                                        ? "\(vpn.deviceName ?? "iPhone") · iOS \(vpn.productVersion ?? "")"
                                         : (vpn.error ?? "LocalDevVPN offline")
                                 )
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundColor(vpn.ok ? SFTheme.emerald : SFTheme.amber)
+                                .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                .foregroundColor(vpn.ok ? SFTheme.positive : SFTheme.warning)
                             }
                         }
                         .sfCard()
 
-                        // Section 3: On-Device Apple ID (Keychain Encrypted) + Anisette v3
+                        // Section 3: On-Device Apple ID (Keychain Encrypted)
                         VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Image(systemName: "key.icloud.fill")
-                                    .foregroundColor(SFTheme.amber)
-                                Text(l10n.appleIdHeader)
-                                    .font(.headline)
-                                    .foregroundColor(SFTheme.textPrimary)
-                            }
+                            sectionHeader(
+                                step: "03",
+                                title: l10n.t("حساب Apple ID للتجديد الذاتي", "On-device Apple ID (Keychain)"),
+                                ready: appleSaved,
+                                statusText: appleSaved ? l10n.t("محفوظ", "Saved") : l10n.t("غير مدخل", "Not set")
+                            )
 
                             Text(
                                 l10n.t(
-                                    "تُستخدم فقط عند التوقيع الذاتي على الآيفون بدون كمبيوتر وتُحفظ مشفّرة داخل شريحة أمان iOS Keychain ولا تغادر جهازك.",
-                                    "Used only for on-device Zero-PC signing. Stored encrypted in your iPhone's Hardware Keychain and never leaves your device."
+                                    "يُحفظ مشفراً داخل iOS Hardware Keychain ويُستخدم فقط عند التجديد أو التوقيع بدون كمبيوتر",
+                                    "Stored encrypted inside iOS Hardware Keychain and used only when signing or renewing without a PC"
                                 )
                             )
-                            .font(.caption)
+                            .font(.system(size: 13, weight: .regular))
                             .foregroundColor(SFTheme.textSecondary)
 
-                            sfTextField("Apple ID (example@icloud.com)", text: $store.appleIdEmail)
-                                .keyboardType(.emailAddress)
-                            sfSecureField(l10n.t("كلمة مرور Apple ID", "Apple ID Password"), text: $store.appleIdPassword)
-                            sfTextField("Anisette v3 URL", text: $store.anisetteUrl)
-                                .keyboardType(.URL)
+                            VStack(spacing: 8) {
+                                sfTextField("Apple ID", text: $store.appleIdEmail)
+                                    .keyboardType(.emailAddress)
+                                sfSecureField(l10n.t("كلمة المرور", "Password"), text: $store.appleIdPassword)
+                                sfTextField("Anisette v3 URL", text: $store.anisetteUrl)
+                                    .keyboardType(.URL)
+                            }
 
-                            HStack(spacing: 8) {
-                                ForEach(
-                                    ["https://ani.jkcoxson.com", "https://new.ani.sidestore.io", "https://mac-ani.jkcoxson.com"],
-                                    id: \.self
-                                ) { srv in
-                                    Button {
-                                        store.anisetteUrl = srv
-                                    } label: {
-                                        Text(URL(string: srv)?.host ?? srv)
-                                            .font(.system(.caption2, design: .monospaced))
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 5)
-                                            .background(store.anisetteUrl == srv ? SFTheme.cyan.opacity(0.2) : SFTheme.surfaceRaised)
-                                            .foregroundColor(store.anisetteUrl == srv ? SFTheme.cyan : SFTheme.textSecondary)
-                                            .clipShape(Capsule())
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(
+                                        ["https://ani.jkcoxson.com", "https://new.ani.sidestore.io", "https://mac-ani.jkcoxson.com"],
+                                        id: \.self
+                                    ) { srv in
+                                        let active = store.anisetteUrl == srv
+                                        Button {
+                                            store.anisetteUrl = srv
+                                        } label: {
+                                            Text(URL(string: srv)?.host ?? srv)
+                                                .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                                .foregroundColor(active ? SFTheme.textPrimary : SFTheme.textMuted)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(active ? SFTheme.surfaceRaised : SFTheme.deepest)
+                                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                        .stroke(active ? SFTheme.borderStrong : SFTheme.border, lineWidth: 1)
+                                                )
+                                        }
                                     }
                                 }
                             }
 
-                            HStack(spacing: 10) {
+                            HStack(spacing: 8) {
                                 Button {
                                     store.saveZeroPcSettings()
-                                    store.showBanner(l10n.t("تم حفظ بيانات التوقيع الذاتي في Keychain", "Saved Zero-PC credentials in iOS Keychain"), isError: false)
+                                    store.showBanner(l10n.t("تم حفظ بيانات Apple ID في Keychain", "Saved Apple ID credentials in Keychain"), isError: false)
                                 } label: {
                                     Text(l10n.saveCredsBtn)
-                                        .font(.caption.weight(.bold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 11)
-                                        .background(SFTheme.cyan)
-                                        .foregroundColor(.black)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
+                                .buttonStyle(SFPrimaryButtonStyle())
 
                                 Button {
                                     store.clearZeroPcAppleCredentials()
                                 } label: {
                                     Text(l10n.clearCredsBtn)
-                                        .font(.caption.weight(.semibold))
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(SFTheme.negative)
                                         .padding(.horizontal, 14)
-                                        .padding(.vertical, 11)
+                                        .frame(height: 44)
                                         .background(SFTheme.surfaceRaised)
-                                        .foregroundColor(SFTheme.crimson)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(SFTheme.border, lineWidth: 1)
+                                        )
                                 }
                             }
                         }
                         .sfCard()
                     }
-                    .padding()
+                    .padding(16)
                 }
             }
             .navigationTitle(l10n.pairingTitle)
@@ -270,25 +262,52 @@ struct PairingTabView: View {
         .navigationViewStyle(.stack)
     }
 
+    private func sectionHeader(step: String, title: String, ready: Bool, statusText: String) -> some View {
+        HStack(spacing: 8) {
+            SFKeycap(text: step)
+            Text(title)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(SFTheme.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            HStack(spacing: 5) {
+                SFStatusDot(color: ready ? SFTheme.positive : SFTheme.textMuted)
+                Text(statusText)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundColor(ready ? SFTheme.positive : SFTheme.textMuted)
+            }
+        }
+    }
+
     private func sfTextField(_ placeholder: String, text: Binding<String>) -> some View {
         TextField(placeholder, text: text)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled(true)
-            .font(.system(.subheadline, design: .monospaced))
+            .font(.system(size: 13, weight: .regular, design: .monospaced))
             .foregroundColor(SFTheme.textPrimary)
-            .padding(11)
+            .padding(.horizontal, 12)
+            .frame(height: 40)
             .background(SFTheme.surfaceRaised)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(SFTheme.border, lineWidth: 1)
+            )
     }
 
     private func sfSecureField(_ placeholder: String, text: Binding<String>) -> some View {
         SecureField(placeholder, text: text)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled(true)
-            .font(.system(.subheadline, design: .monospaced))
+            .font(.system(size: 13, weight: .regular, design: .monospaced))
             .foregroundColor(SFTheme.textPrimary)
-            .padding(11)
+            .padding(.horizontal, 12)
+            .frame(height: 40)
             .background(SFTheme.surfaceRaised)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(SFTheme.border, lineWidth: 1)
+            )
     }
 }

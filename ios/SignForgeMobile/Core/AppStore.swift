@@ -743,6 +743,23 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func installSelectedLocalIPAIntoContainer() {
+        guard let url = selectedIpaURL else {
+            showBanner(l10n.t("اختر ملف IPA أولاً", "Select an .ipa file first"), isError: true)
+            return
+        }
+        let cachedURL = url.path.hasPrefix(ipaVaultDirectory.path) ? url : (cacheIpaToVault(from: url) ?? url)
+        if !ContainerBridge.installLocalIpaIntoContainer(localIpaURL: cachedURL) {
+            showBanner(
+                l10n.t(
+                    "تثبيت الحاوية متاح داخل SignForge-AllInOne — افتح الحاوية واضغط + لإضافة الملف.",
+                    "Container install requires SignForge-AllInOne — open Container and tap + to add the IPA."
+                ),
+                isError: true
+            )
+        }
+    }
+
     func installSelectedLocalIPA(overrideMode: HybridModePreference? = nil) async {
         guard let url = selectedIpaURL else {
             showBanner(l10n.t("اختر ملف IPA أولاً", "Select an .ipa file first"), isError: true)

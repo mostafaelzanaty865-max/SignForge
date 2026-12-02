@@ -124,7 +124,16 @@ jobs:
           mv "$SF_FW/SignForgeMobile.dylib" "$SF_FW/SignForgeMobile"
           ldid -S"" "$SF_FW/SignForgeMobile"
 
-          # Configure Info.plist, LCAppInfo.plist, URL schemes, and Settings cleanly via Python plistlib
+          # Replace host Container Home Screen AppIcon PNGs with SignForge's flat machined icon
+          ICON_SRC="ios/SignForgeMobile/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+          rm -f "$LC_APP"/AppIcon*.png "$LC_APP"/DefaultIcon.png
+          sips -z 120 120 "$ICON_SRC" --out "$LC_APP/AppIcon60x60@2x.png" >/dev/null
+          sips -z 180 180 "$ICON_SRC" --out "$LC_APP/AppIcon60x60@3x.png" >/dev/null
+          sips -z 152 152 "$ICON_SRC" --out "$LC_APP/AppIcon76x76@2x~ipad.png" >/dev/null
+          sips -z 167 167 "$ICON_SRC" --out "$LC_APP/AppIcon83.5x83.5@2x~ipad.png" >/dev/null
+          sips -z 180 180 "$ICON_SRC" --out "$LC_APP/DefaultIcon.png" >/dev/null
+
+          # Configure Info.plist, LCAppInfo.plist, URL schemes, AppIcon plist, and Settings cleanly via Python plistlib
           python3 - "$LC_APP" "$SF_FW" << 'PYEOF'
           import plistlib, sys
           from pathlib import Path
@@ -159,11 +168,24 @@ jobs:
           }
           (sf_fw / "LCAppInfo.plist").write_bytes(plistlib.dumps(lc_app_info, fmt=plistlib.FMT_XML))
 
-          # 3. Host Container Info.plist branding, TCC privacy descriptions (Camera QR / Local Network), ATS & URL schemes
+          # 3. Host Container Info.plist branding, SignForge AppIcon override, TCC privacy keys, ATS & URL schemes
           lc_info_p = lc_app / "Info.plist"
           lc_pl = plistlib.loads(lc_info_p.read_bytes())
           lc_pl["CFBundleDisplayName"] = "SignForge"
           lc_pl["CFBundleName"] = "SignForge"
+          # Point SpringBoard directly to our generated SignForge AppIcon PNGs instead of old LiveContainer Assets.car icon
+          lc_pl["CFBundleIcons"] = {
+              "CFBundlePrimaryIcon": {
+                  "CFBundleIconFiles": ["AppIcon60x60"],
+                  "UIPrerenderedIcon": True,
+              }
+          }
+          lc_pl["CFBundleIcons~ipad"] = {
+              "CFBundlePrimaryIcon": {
+                  "CFBundleIconFiles": ["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5"],
+                  "UIPrerenderedIcon": True,
+              }
+          }
           lc_pl["NSCameraUsageDescription"] = (
               "SignForge uses the camera to scan your SignForge PC Companion pairing QR code."
           )
@@ -201,7 +223,7 @@ jobs:
                       item["Title"] = "Open SignForge Mobile"
               settings_p.write_bytes(plistlib.dumps(sp, fmt=plistlib.FMT_XML))
 
-          print("Patched SignForge-AllInOne plists cleanly!")
+          print("Patched SignForge-AllInOne plists and SignForge AppIcon cleanly!")
           PYEOF
 
           # Strip _CodeSignature so fresh SignForge PC / isideload signing starts clean
