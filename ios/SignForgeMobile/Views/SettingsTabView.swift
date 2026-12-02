@@ -25,12 +25,20 @@ struct SettingsTabView: View {
                 SFTheme.bg.ignoresSafeArea()
 
                 ScrollView {
-                    VStack(spacing: 16) {
-                        // 1. On-Device System Doctor (v1.2.0)
-                        VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: SFTheme.sectionGap) {
+                        SFPageHeader(
+                            title: l10n.settingsTitle,
+                            subtitle: l10n.t(
+                                "فحص صحة النظام وسرعة خوادم Anisette وتخصيص اللغة والتجديد التلقائي",
+                                "System Doctor diagnostics, Anisette speed benchmarker, language & automation"
+                            )
+                        )
+
+                        // 1. On-Device System Doctor (matches Windows DoctorView)
+                        VStack(alignment: .leading, spacing: 14) {
                             HStack {
                                 Text(l10n.t("فحص صحة النظام (System Doctor)", "System Doctor"))
-                                    .font(.system(size: 14, weight: .medium))
+                                    .font(.system(size: 16, weight: .semibold))
                                     .foregroundColor(SFTheme.textPrimary)
                                 Spacer()
                                 Button {
@@ -41,59 +49,70 @@ struct SettingsTabView: View {
                                     }
                                 } label: {
                                     Text(l10n.t("فحص الآن", "Run check"))
-                                        .font(.system(size: 12, weight: .medium))
+                                        .font(.system(size: 13, weight: .medium))
                                         .foregroundColor(SFTheme.textPrimary)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
+                                        .padding(.horizontal, 12)
+                                        .frame(height: 34)
                                         .background(SFTheme.surfaceRaised)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .stroke(SFTheme.borderStrong, lineWidth: 1)
+                                        )
                                 }
                             }
 
-                            doctorRow(
-                                ok: inContainer,
-                                label: l10n.t("حاوية التطبيقات (100% Native)", "Container runtime"),
-                                value: inContainer ? "\(store.containerApps.count) app(s)" : "Standalone"
-                            )
-                            if inContainer {
+                            VStack(spacing: 12) {
                                 doctorRow(
-                                    ok: ContainerBridge.hasJitlessCertificate,
-                                    label: l10n.t("شهادة JIT-less ZSign", "JIT-less ZSign cert"),
-                                    value: ContainerBridge.hasJitlessCertificate ? l10n.t("مفعّلة", "Armed") : l10n.t("بانتظار التفعيل", "Pending")
+                                    ok: inContainer,
+                                    label: l10n.t("حاوية التطبيقات (100% Native)", "Container runtime"),
+                                    value: inContainer ? "\(store.containerApps.count) app(s)" : "Standalone"
+                                )
+                                if inContainer {
+                                    SFDivider()
+                                    doctorRow(
+                                        ok: ContainerBridge.hasJitlessCertificate,
+                                        label: l10n.t("شهادة JIT-less ZSign", "JIT-less ZSign cert"),
+                                        value: ContainerBridge.hasJitlessCertificate ? l10n.t("مفعّلة", "Armed") : l10n.t("بانتظار التفعيل", "Pending")
+                                    )
+                                }
+                                SFDivider()
+                                doctorRow(
+                                    ok: store.pairingValidation?.ok == true,
+                                    label: l10n.t("ملف الاقتران", "Pairing file"),
+                                    value: store.pairingValidation?.ok == true ? l10n.t("موثّق", "Verified") : l10n.t("غير موجود", "Missing")
+                                )
+                                SFDivider()
+                                doctorRow(
+                                    ok: vpnOnline,
+                                    label: "LocalDevVPN (\(store.localVpnIp))",
+                                    value: vpnOnline ? l10n.t("متصل", "Online") : l10n.t("خامل", "Idle")
+                                )
+                                SFDivider()
+                                doctorRow(
+                                    ok: pcOnline != nil,
+                                    label: l10n.t("جسر كمبيوتر SignForge", "SignForge PC Bridge"),
+                                    value: pcOnline ?? l10n.t("غير متصل", "Offline")
+                                )
+                                SFDivider()
+                                doctorRow(
+                                    ok: appleSaved,
+                                    label: l10n.t("حساب Apple ID (Keychain)", "Apple ID (Keychain)"),
+                                    value: appleSaved ? l10n.t("محفوظ", "Saved") : l10n.t("غير مدخل", "Not set")
                                 )
                             }
-                            doctorRow(
-                                ok: store.pairingValidation?.ok == true,
-                                label: l10n.t("ملف الاقتران (.mobiledevicepairing)", "Pairing file"),
-                                value: store.pairingValidation?.ok == true ? l10n.t("موثّق", "Verified") : l10n.t("غير موجود", "Missing")
-                            )
-                            doctorRow(
-                                ok: vpnOnline,
-                                label: "LocalDevVPN (\(store.localVpnIp))",
-                                value: vpnOnline ? l10n.t("متصل", "Online") : l10n.t("خامل", "Idle")
-                            )
-                            doctorRow(
-                                ok: pcOnline != nil,
-                                label: l10n.t("جسر كمبيوتر SignForge", "SignForge PC Bridge"),
-                                value: pcOnline ?? l10n.t("غير متصل", "Offline")
-                            )
-                            doctorRow(
-                                ok: appleSaved,
-                                label: l10n.t("حساب Apple ID (Keychain)", "Apple ID (Keychain)"),
-                                value: appleSaved ? l10n.t("محفوظ", "Saved") : l10n.t("غير مدخل", "Not set")
-                            )
                         }
                         .sfCard()
 
-                        // 2. Live Anisette v3 Speed Benchmarker (v1.2.0)
-                        VStack(alignment: .leading, spacing: 12) {
+                        // 2. Live Anisette v3 Speed Benchmarker
+                        VStack(alignment: .leading, spacing: 14) {
                             HStack {
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 4) {
                                     Text(l10n.t("قياس سرعة خوادم Anisette v3", "Anisette v3 speed benchmark"))
-                                        .font(.system(size: 14, weight: .medium))
+                                        .font(.system(size: 16, weight: .semibold))
                                         .foregroundColor(SFTheme.textPrimary)
                                     Text(URL(string: store.anisetteUrl)?.host ?? store.anisetteUrl)
-                                        .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                        .font(.system(size: 12.5, weight: .regular, design: .monospaced))
                                         .foregroundColor(SFTheme.textMuted)
                                 }
                                 Spacer()
@@ -106,11 +125,11 @@ struct SettingsTabView: View {
                                             ProgressView().tint(SFTheme.textPrimary)
                                         }
                                         Text(l10n.t("قياس السرعة", "Benchmark"))
-                                            .font(.system(size: 12, weight: .medium))
+                                            .font(.system(size: 13, weight: .medium))
                                             .foregroundColor(SFTheme.textPrimary)
                                     }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 36)
                                     .background(SFTheme.surfaceRaised)
                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                     .overlay(
@@ -122,7 +141,7 @@ struct SettingsTabView: View {
                             }
 
                             if !store.anisetteProbes.isEmpty {
-                                VStack(spacing: 6) {
+                                VStack(spacing: 10) {
                                     ForEach(store.anisetteProbes) { probe in
                                         let active = store.anisetteUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                                             .caseInsensitiveCompare(probe.url) == .orderedSame
@@ -130,24 +149,24 @@ struct SettingsTabView: View {
                                             store.anisetteUrl = probe.url
                                             store.saveZeroPcSettings()
                                         } label: {
-                                            HStack(spacing: 8) {
+                                            HStack(spacing: 10) {
                                                 SFStatusDot(color: probe.online ? SFTheme.positive : SFTheme.negative)
                                                 Text(URL(string: probe.url)?.host ?? probe.url)
-                                                    .font(.system(size: 12, weight: active ? .medium : .regular, design: .monospaced))
+                                                    .font(.system(size: 13, weight: active ? .medium : .regular, design: .monospaced))
                                                     .foregroundColor(active ? SFTheme.textPrimary : SFTheme.textSecondary)
                                                     .lineLimit(1)
                                                 Spacer()
                                                 Text(probe.online ? "\(probe.latencyMs) ms" : l10n.t("متوقف", "Offline"))
-                                                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                                                    .font(.system(size: 13, weight: .medium, design: .monospaced))
                                                     .foregroundColor(probe.online ? SFTheme.positive : SFTheme.negative)
                                             }
-                                            .padding(.horizontal, 10)
-                                            .frame(height: 36)
+                                            .padding(.horizontal, 14)
+                                            .frame(height: 44)
                                             .background(active ? SFTheme.surfaceRaised : SFTheme.deepest)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                             .overlay(
-                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                    .stroke(active ? SFTheme.borderStrong : SFTheme.border, lineWidth: 1)
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .stroke(active ? SFTheme.cobalt.opacity(0.55) : SFTheme.border, lineWidth: 1)
                                             )
                                         }
                                         .buttonStyle(.plain)
@@ -159,15 +178,15 @@ struct SettingsTabView: View {
                                 } label: {
                                     Text(l10n.t("اختيار أسرع خادم تلقائياً", "Use fastest server"))
                                 }
-                                .buttonStyle(SFSecondaryButtonStyle(height: 38))
+                                .buttonStyle(SFSecondaryButtonStyle(height: 44))
                             }
                         }
                         .sfCard()
 
                         // 3. Language
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 14) {
                             Text(l10n.languageLabel)
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.system(size: 16, weight: .semibold))
                                 .foregroundColor(SFTheme.textPrimary)
 
                             Picker("", selection: $store.language) {
@@ -180,37 +199,37 @@ struct SettingsTabView: View {
                         .sfCard()
 
                         // 4. Hybrid Routing Priority
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 14) {
                             Text(l10n.t("أولوية الاتصال الهجين", "Hybrid connection priority"))
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.system(size: 16, weight: .semibold))
                                 .foregroundColor(SFTheme.textPrimary)
 
-                            VStack(spacing: 8) {
+                            VStack(spacing: 10) {
                                 ForEach(HybridModePreference.allCases) { pref in
                                     let selected = store.modePreference == pref
                                     Button {
                                         store.modePreference = pref
                                         Task { await store.refreshHybridState() }
                                     } label: {
-                                        HStack(spacing: 10) {
-                                            SFStatusDot(color: selected ? SFTheme.positive : SFTheme.textMuted.opacity(0.4))
+                                        HStack(spacing: 12) {
+                                            SFStatusDot(color: selected ? SFTheme.cobalt : SFTheme.textMuted.opacity(0.4))
                                             Text(prefTitle(pref, l10n: l10n))
-                                                .font(.system(size: 14, weight: .regular))
+                                                .font(.system(size: 14.5, weight: selected ? .medium : .regular))
                                                 .foregroundColor(selected ? SFTheme.textPrimary : SFTheme.textSecondary)
                                             Spacer()
                                             if selected {
                                                 Image(systemName: "checkmark")
-                                                    .font(.system(size: 13, weight: .medium))
-                                                    .foregroundColor(SFTheme.textPrimary)
+                                                    .font(.system(size: 13.5, weight: .semibold))
+                                                    .foregroundColor(SFTheme.cobalt)
                                             }
                                         }
-                                        .padding(.horizontal, 12)
-                                        .frame(height: 40)
+                                        .padding(.horizontal, 14)
+                                        .frame(height: 46)
                                         .background(selected ? SFTheme.surfaceRaised : SFTheme.deepest)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .stroke(selected ? SFTheme.borderStrong : SFTheme.border, lineWidth: 1)
+                                                .stroke(selected ? SFTheme.cobalt.opacity(0.5) : SFTheme.border, lineWidth: 1)
                                         )
                                     }
                                     .buttonStyle(.plain)
@@ -220,13 +239,13 @@ struct SettingsTabView: View {
                         .sfCard()
 
                         // 5. Notifications
-                        VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 10) {
                             Toggle(isOn: $store.notificationsEnabled) {
                                 Text(l10n.enableAlertsLabel)
-                                    .font(.system(size: 14, weight: .medium))
+                                    .font(.system(size: 15.5, weight: .semibold))
                                     .foregroundColor(SFTheme.textPrimary)
                             }
-                            .tint(SFTheme.positive)
+                            .tint(SFTheme.cobalt)
 
                             Text(
                                 l10n.t(
@@ -234,76 +253,84 @@ struct SettingsTabView: View {
                                     "Schedules local alerts at 48h, 24h, and 6h before any 7-day app expires"
                                 )
                             )
-                            .font(.system(size: 13, weight: .regular))
+                            .font(.system(size: 13.5, weight: .regular))
                             .foregroundColor(SFTheme.textSecondary)
+                            .lineSpacing(4)
                         }
                         .sfCard()
 
                         // 6. Shortcuts Daily Zero-PC Renewal Guide
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 14) {
                             Text(l10n.t("التجديد التلقائي اليومي (Shortcuts)", "Daily hands-free renewal (Shortcuts)"))
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.system(size: 16, weight: .semibold))
                                 .foregroundColor(SFTheme.textPrimary)
 
                             Text(
                                 l10n.t(
-                                    "افتح تطبيق الاختصارات (Shortcuts) ← التحكم التلقائي ← وقت محدد يومياً أو عند الشحن ← أضف اختصار «Renew All SignForge Apps» أو الرابط signforge://auto-renew",
-                                    "Open Apple Shortcuts -> Automation -> Time of Day or Charger -> Run 'Renew All SignForge Apps' or open signforge://auto-renew"
+                                    "افتح تطبيق الاختصارات (Shortcuts) ← التحكم التلقائي ← وقت محدد يومياً أو عند الشحن ← شغّل LocalDevVPN ثم اختصار «Renew All SignForge Apps» ليتجدّد كل شيء تلقائياً بدون كمبيوتر",
+                                    "Open Apple Shortcuts -> Automation -> Time of Day or Charger -> Connect LocalDevVPN then run 'Renew All SignForge Apps'"
                                 )
                             )
-                            .font(.system(size: 13, weight: .regular))
+                            .font(.system(size: 13.5, weight: .regular))
                             .foregroundColor(SFTheme.textSecondary)
+                            .lineSpacing(4)
 
                             Button {
                                 store.addHomeScreenQuickRenewIcon()
                             } label: {
                                 Text(l10n.t("إضافة أيقونة التجديد للشاشة الرئيسية", "Add quick-renew Home Screen icon"))
                             }
-                            .buttonStyle(SFSecondaryButtonStyle(height: 40))
+                            .buttonStyle(SFSecondaryButtonStyle(height: 44))
                         }
                         .sfCard()
 
                         // 7. Embedded Engine Diagnostics
-                        VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 12) {
                             Text(l10n.diagnosticsHeader)
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.system(size: 16, weight: .semibold))
                                 .foregroundColor(SFTheme.textPrimary)
-                                .padding(.bottom, 4)
 
-                            diagRow("Version", "SignForge Mobile v1.2.2")
-                            diagRow("Mode", inContainer ? "All-in-One Container" : "Standalone")
-                            if inContainer {
-                                diagRow("JIT-less ZSign", ContainerBridge.hasJitlessCertificate ? "Armed" : "Pending")
+                            VStack(spacing: 10) {
+                                diagRow("Version", "SignForge Mobile v1.3.0")
+                                SFDivider()
+                                diagRow("Mode", inContainer ? "All-in-One Container" : "Standalone")
+                                if inContainer {
+                                    SFDivider()
+                                    diagRow("JIT-less ZSign", ContainerBridge.hasJitlessCertificate ? "Armed" : "Pending")
+                                }
+                                SFDivider()
+                                diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "1.2.0")")
+                                SFDivider()
+                                diagRow("Vault IPAs", "\(store.vaultItems.count)")
+                                SFDivider()
+                                diagRow("Author", "Mostafa Elzanaty (GPL-3.0)")
                             }
-                            diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "1.2.0")")
-                            diagRow("TLS / Signer", store.rustVersion?.engine ?? "isideload+idevice-rustls-ring+ipa-studio")
-                            diagRow("Vault IPAs", "\(store.vaultItems.count)")
-                            diagRow("Author", "Mostafa Elzanaty (GPL-3.0)")
                         }
                         .sfCard()
                     }
-                    .padding(16)
+                    .padding(.horizontal, SFTheme.pageMargin)
+                    .padding(.top, 12)
+                    .padding(.bottom, 32)
                 }
             }
-            .navigationTitle(l10n.settingsTitle)
+            .navigationBarTitleDisplayMode(.inline)
         }
         .navigationViewStyle(.stack)
     }
 
     private func doctorRow(ok: Bool, label: String, value: String) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             SFStatusDot(color: ok ? SFTheme.positive : SFTheme.textMuted)
             Text(label)
-                .font(.system(size: 13, weight: .regular))
+                .font(.system(size: 14, weight: .regular))
                 .foregroundColor(SFTheme.textSecondary)
                 .lineLimit(1)
             Spacer(minLength: 8)
             Text(value)
-                .font(.system(size: 12, weight: .regular, design: .monospaced))
+                .font(.system(size: 13, weight: .medium, design: .monospaced))
                 .foregroundColor(ok ? SFTheme.positive : SFTheme.textMuted)
                 .lineLimit(1)
         }
-        .padding(.vertical, 2)
     }
 
     private func prefTitle(_ pref: HybridModePreference, l10n: L10n) -> String {
@@ -317,13 +344,12 @@ struct SettingsTabView: View {
     private func diagRow(_ label: String, _ value: String) -> some View {
         HStack {
             Text(label)
-                .font(.system(size: 13, weight: .regular))
+                .font(.system(size: 13.5, weight: .regular))
                 .foregroundColor(SFTheme.textMuted)
             Spacer()
             Text(value)
-                .font(.system(size: 12, weight: .regular, design: .monospaced))
+                .font(.system(size: 13, weight: .regular, design: .monospaced))
                 .foregroundColor(SFTheme.textSecondary)
         }
-        .padding(.vertical, 3)
     }
 }

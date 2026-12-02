@@ -238,7 +238,7 @@ final class AppStore: ObservableObject {
                 isError: false
             )
         }
-        ContainerBridge.refreshHostSideStoreIconCacheIfNeeded(currentVersion: "1.2.2")
+        ContainerBridge.refreshHostSideStoreIconCacheIfNeeded(currentVersion: "1.3.0")
         importAutoPushedFilesFromDocuments()
         await refreshPairingValidation()
         await refreshContainerApps()

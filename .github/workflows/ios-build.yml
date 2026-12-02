@@ -104,10 +104,10 @@ jobs:
           rm -rf "$WORK"
           mkdir -p "$WORK"
 
-          echo "=== Fetching official LiveContainer+SideStore container runtime & building native dylibify ==="
-          curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors -o "$WORK/LiveContainer+SideStore.ipa" \
-            "https://github.com/LiveContainer/LiveContainer/releases/latest/download/LiveContainer+SideStore.ipa"
-          curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors -o "$WORK/dylibify_main.m" \
+          echo "=== Fetching official LiveContainer+SideStore v3.8.0 container runtime & building native dylibify ==="
+          curl -fsSL --retry 5 --retry-delay 2 --connect-timeout 15 --max-time 90 -o "$WORK/LiveContainer+SideStore.ipa" \
+            "https://github.com/LiveContainer/LiveContainer/releases/download/3.8.0/LiveContainer+SideStore.ipa"
+          curl -fsSL --retry 5 --retry-delay 2 --connect-timeout 15 --max-time 60 -o "$WORK/dylibify_main.m" \
             "https://raw.githubusercontent.com/LiveContainer/dylibify/master/main.m"
           clang "$WORK/dylibify_main.m" -framework Foundation -fobjc-arc -o "$WORK/dylibify"
           chmod +x "$WORK/dylibify"
@@ -181,8 +181,8 @@ jobs:
           lc_pl = plistlib.loads(lc_info_p.read_bytes())
           lc_pl["CFBundleDisplayName"] = "SignForge"
           lc_pl["CFBundleName"] = "SignForge"
-          lc_pl["CFBundleShortVersionString"] = "1.2.2"
-          lc_pl["CFBundleVersion"] = "5"
+          lc_pl["CFBundleShortVersionString"] = "1.3.0"
+          lc_pl["CFBundleVersion"] = "6"
           lc_pl.pop("CFBundleIconName", None)
           # Point SpringBoard directly to our unique SFAppIcon PNGs instead of old LiveContainer Assets.car icon
           lc_pl["CFBundleIcons"] = {

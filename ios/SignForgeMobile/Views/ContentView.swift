@@ -40,15 +40,16 @@ struct ContentView: View {
                     }
                     .tag(4)
             }
-            .accentColor(SFTheme.textPrimary)
+            .accentColor(SFTheme.cobalt)
 
-            // Global status toast visible on EVERY tab (never silently redirect without clear feedback)
+            // Global status toast visible cleanly above EVERY tab
             if let msg = store.bannerMessage {
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     SFStatusDot(color: store.bannerIsError ? SFTheme.negative : SFTheme.positive)
                     Text(msg)
-                        .font(.system(size: 13, weight: .regular))
+                        .font(.system(size: 13.5, weight: .regular))
                         .foregroundColor(SFTheme.textPrimary)
+                        .lineSpacing(2)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     Button {
@@ -57,13 +58,13 @@ struct ContentView: View {
                         }
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(SFTheme.textMuted)
-                            .frame(width: 24, height: 24)
+                            .frame(width: 28, height: 28)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
                 .background(SFTheme.surfaceRaised)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
@@ -73,9 +74,9 @@ struct ContentView: View {
                             lineWidth: 1
                         )
                 )
-                .shadow(color: Color.black.opacity(0.35), radius: 12, x: 0, y: 6)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
+                .shadow(color: Color.black.opacity(0.42), radius: 14, x: 0, y: 8)
+                .padding(.horizontal, SFTheme.pageMargin)
+                .padding(.top, 10)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
