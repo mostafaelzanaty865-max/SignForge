@@ -1,17 +1,18 @@
 from __future__ import annotations
 
+import base64
 import binascii
 import ctypes
-import ctypes.wintypes as wintypes
-import base64
 import os
 
+if os.name == "nt":
+    import ctypes.wintypes as wintypes
 
-class DATA_BLOB(ctypes.Structure):
-    _fields_ = [
-        ("cbData", wintypes.DWORD),
-        ("pbData", ctypes.POINTER(ctypes.c_char)),
-    ]
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [
+            ("cbData", wintypes.DWORD),
+            ("pbData", ctypes.POINTER(ctypes.c_char)),
+        ]
 
 
 _PREFIX = "dpapi:"

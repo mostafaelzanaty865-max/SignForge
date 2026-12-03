@@ -7,6 +7,7 @@ import os
 import plistlib
 import struct
 import subprocess
+import sys
 import tempfile
 import zipfile
 import zlib
@@ -251,7 +252,7 @@ def _make_test_p12_and_profile(
 def test_dpapi_vault_roundtrip():
     secret = "s3cr3t-Apple-P@ss-2026!"
     protected = protect_secret(secret)
-    assert protected.startswith("dpapi:") or protected.startswith("plain:")
+    assert protected.startswith(("dpapi:", "aesgcm:", "plain:"))
     assert secret not in protected
     assert unprotect_secret(protected) == secret
 
@@ -857,7 +858,7 @@ def test_v102_session_dpapi_safe_json_toast_and_port_guard():
     raw_session = {"email": "dev@example.com", "adsid": "001-ADSID", "token": "SECRET-GS-TOKEN"}
     protected = dump_session_json(raw_session)
     assert "SECRET-GS-TOKEN" not in protected
-    assert protected.startswith("dpapi:") or protected.startswith("plain:")
+    assert protected.startswith(("dpapi:", "aesgcm:", "plain:"))
     assert load_session_json(protected) == raw_session
     # Legacy plaintext JSON backward-compatibility
     assert load_session_json('{"token":"LEGACY-TOK","adsid":"001"}') == {"token": "LEGACY-TOK", "adsid": "001"}
@@ -1491,13 +1492,14 @@ def test_v106_config_rcodesign_priority_vault_validation_and_api_bounds():
     import core.config as cfg
 
     # 1. rcodesign in a later root MUST beat zsign in an earlier root
+    ext = ".exe" if sys.platform == "win32" else ""
     with tempfile.TemporaryDirectory() as td:
         r1 = Path(td) / "root1"
         r2 = Path(td) / "root2"
         (r1 / "bin").mkdir(parents=True)
         (r2 / "bin").mkdir(parents=True)
-        (r1 / "bin" / "zsign.exe").write_bytes(b"z")
-        (r2 / "bin" / "rcodesign.exe").write_bytes(b"r")
+        (r1 / "bin" / f"zsign{ext}").write_bytes(b"z")
+        (r2 / "bin" / f"rcodesign{ext}").write_bytes(b"r")
 
         orig_exe, orig_bundle, orig_bin, orig_proj = cfg.EXE_DIR, cfg.BUNDLE_DIR, cfg.BIN_DIR, cfg.PROJECT_ROOT
         try:
@@ -1507,16 +1509,16 @@ def test_v106_config_rcodesign_priority_vault_validation_and_api_bounds():
             cfg.PROJECT_ROOT = r2
             kind, path = cfg.find_signer_binary()
             assert kind == "rcodesign"
-            assert path is not None and path.endswith("rcodesign.exe")
+            assert path is not None and path.endswith(f"rcodesign{ext}")
         finally:
             cfg.EXE_DIR, cfg.BUNDLE_DIR, cfg.BIN_DIR, cfg.PROJECT_ROOT = orig_exe, orig_bundle, orig_bin, orig_proj
 
-    # 2. Vault rejects malformed base64 & empty DPAPI payload cleanly
-    for bad in ("dpapi:", "dpapi:!!!not-base64!!!", "plain:!!!not-base64!!!"):
+    # 2. Vault rejects malformed base64 & empty DPAPI/AES-GCM payloads cleanly
+    for bad in ("dpapi:", "dpapi:!!!not-base64!!!", "aesgcm:!!!not-base64!!!", "plain:!!!not-base64!!!"):
         try:
             unprotect_secret(bad)
-            assert False, f"Expected ValueError for {bad}"
-        except ValueError:
+            assert False, f"Expected ValueError/RuntimeError for {bad}"
+        except (ValueError, RuntimeError):
             pass
 
     # 3. API input bounds and version check
