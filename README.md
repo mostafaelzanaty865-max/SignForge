@@ -4,11 +4,11 @@
 [![Windows CI](https://github.com/mostafaelzanaty865-max/SignForge/actions/workflows/ci-release.yml/badge.svg)](https://github.com/mostafaelzanaty865-max/SignForge/actions/workflows/ci-release.yml)
 [![iOS Build](https://github.com/mostafaelzanaty865-max/SignForge/actions/workflows/ios-build.yml/badge.svg)](https://github.com/mostafaelzanaty865-max/SignForge/actions/workflows/ios-build.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-4cc38a.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Platforms-Windows%20x64%20%7C%20iOS%2015%E2%80%9327-19191b)](#quick-start)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20iOS%2015%E2%80%9327-19191b)](#quick-start)
 
-**Open-source 4-stack ecosystem for iOS sideloading, unlimited 100%-native multi-app containers (`LiveProcess` Multitask), 3-tier zero-delay notifications, and hybrid Zero-PC + Wi-Fi 7-day auto-renewal (Windows x64 & iOS 15 – iOS 27).**
+**Open-source 4-stack ecosystem for iOS sideloading, Mach-O `.dylib`/`.deb` tweak injection, 1-tap hardware JIT (PC + Zero-PC iOS), unlimited 100%-native multi-app containers (`LiveProcess`), 3-tier zero-delay notifications, curated open-source repo updates, and hybrid 7-day auto-renewal (Windows, macOS, Linux & iOS 15–27).**
 
-> **منظومة مفتوحة المصدر متكاملة (كمبيوتر ويندوز + تطبيق آيفون + حاوية تطبيقات غير محدودة) لتوقيع وتعديل وتثبيت تطبيقات iOS، وتشغيل أكثر من تطبيق معدّل في نفس الوقت داخل نفس الـ Slot عبر `LiveProcess`، ونظام إشعارات فوري من 3 طبقات بدون تأخير، وتجديد تلقائي هجين (عبر Wi-Fi أو بدون كمبيوتر عبر `LocalDevVPN`) حتى iOS 27.**
+> **منظومة مفتوحة المصدر متكاملة (ويندوز + ماك + لينكس + تطبيق آيفون + حاوية تطبيقات غير محدودة) لتوقيع وحقن التويكات `.dylib`/`.deb` وتفعيل JIT بضغطة زر (بدون كمبيوتر أو عبر الكمبيوتر)، وتشغيل أكثر من تطبيق في نفس الوقت عبر `LiveProcess`، ودليل سورسات مفتوحة المصدر مع فحص التحديثات الذكي، وإشعارات فورية من 3 طبقات، ونسخ احتياطي مشفّر `.sfbak` حتى iOS 27.**
 
 [Quick Start](#quick-start) · [Multi-App Multitask & Zero-Delay Notifications](docs/MULTITASK_AND_NOTIFICATIONS.md) · [Architecture](#architecture) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
@@ -44,23 +44,24 @@
 
 ---
 
-## What Makes SignForge v1.4 Different?
+## What Makes SignForge v1.5 Different?
 
-Most iOS sideloading tools force you to choose between closed-source Windows utilities or juggling multiple fragile apps on your iPhone. **SignForge** unifies **four tightly integrated stacks** — **Windows Desktop (`Tauri v2` + `React 19` + `FastAPI`)**, **Native iOS (`SwiftUI`)**, **Pure-Rust On-Device Core (`mobile-core` FFI)**, and the **`SignForge-AllInOne` Unlimited Container (`LiveContainer` + `LiveProcess.appex`)** — with first-class **Arabic (RTL)** and **English (LTR)** UX:
+Most iOS sideloading tools force you to choose between closed-source desktop utilities or juggling multiple fragile apps on your iPhone. **SignForge** unifies **four tightly integrated stacks** — **Cross-Platform Desktop (`Windows`, `macOS`, `Linux` — `Tauri v2` + `React 19` + `FastAPI`)**, **Native iOS (`SwiftUI`)**, **Pure-Rust On-Device Core (`mobile-core` FFI)**, and the **`SignForge-AllInOne` Unlimited Container (`LiveContainer` + `LiveProcess.appex`)** — with first-class **Arabic (RTL)** and **English (LTR)** UX:
 
-| Capability | SignForge v1.4 | Sideloadly | AltServer | SideStore + LC | iloader |
+| Capability | SignForge v1.5 | Sideloadly | AltServer | SideStore + LC | iloader |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **100% Open Source (GPL-3.0)** | Yes | No | Partial | Yes | Yes |
+| **100% Open Source (GPL-3.0) + Windows / macOS / Linux** | Yes | No | Partial | Yes | Yes |
+| **Built-In `.dylib` / `.deb` Mach-O Tweak Injector (PC + On-Device iOS)** | Yes | PC Only | No | No | No |
+| **1-Tap Hardware JIT Enabler (PC + Zero-PC On-Device iOS 17–27)** | Yes | No | Partial | Separate App | No |
 | **All-in-One iPhone App + Unlimited Native Container (1 Slot)** | Yes | No | No | Manual 2-step | No |
 | **Simultaneous Multi-App (`LiveProcess.appex` + Shared Apps)** | Yes (Auto-Signed) | No | No | Manual | No |
 | **3-Tier Zero-Delay Container Notifications (Hooks + SSE + APNs Bridge)** | Yes | No | No | Tier 1 Only | No |
+| **Official Open-Source Repo Directory + Smart Update Tracker** | Yes (PC + iOS) | No | Partial | iOS Only | No |
+| **Encrypted `.sfbak` Profile Backup (AES-256-GCM) & 60s Onboarding** | Yes | No | No | No | No |
 | **Hybrid Renewal: Parallel PC LAN/Tailscale + On-Device Rust Zero-PC** | Yes | PC Only | PC Only | VPN Only | PC Only |
 | **iOS 26.4+ / iOS 27 Same-Subnet `LocalDevVPN` Auto-Helper** | Yes | N/A | N/A | Manual | N/A |
 | **Tri-State App Group Preservation (Protects AyuGram / Telegram Data)** | Yes | No | No | No | No |
 | **2-Step Nested `.appex` Signing (Fresh Slot 5 XML + Slot 7 DER + WWDR G3)** | Yes | Custom | Custom | Partial | Partial |
-| **On-Device Pure-Rust IPA Studio, App Cloner & CgBI Icon Uncrusher** | Yes | PC Only | No | No | No |
-| **Exclusive Per-PC Private Anisette v3 + LockoutGuard + SPD Session Cache** | Yes | N/A | Mail/iCloud | Remote v3 | Yes |
-| **1-Year `.p12` + `.mobileprovision` Vault (with Cert Fingerprint Match)** | Yes | No | No | No | No |
 | **Full Native Arabic (RTL) & English (LTR) Desktop + iOS UI** | Yes | No | No | No | No |
 
 ---

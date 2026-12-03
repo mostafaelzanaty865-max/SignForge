@@ -1,11 +1,16 @@
 import type {
+  AppUpdateInfo,
   AppleAccount,
   CertificateRecord,
   CompanionStatus,
+  CuratedRepo,
   DeviceAppsResponse,
   DeviceInfo,
   DoctorReport,
   IpaMetadata,
+  JitApp,
+  RepoCatalog,
+  RepoUpdateItem,
   ShieldResponse,
   ShieldSettings,
   SideloadJob,
@@ -275,4 +280,77 @@ export const api = {
       server_url: string
       provisioned_at: string | null
     }>(`/api/anisette/provision?force=${force ? 'true' : 'false'}`, { method: 'POST' }),
+
+  // v1.5.0: Tweak injector upload (.dylib / .deb)
+  uploadTweak: (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return req<{ ok: boolean; file_path: string; file_name: string; file_size_bytes: number }>(
+      '/api/ipa/upload-tweak',
+      { method: 'POST', body: fd },
+    )
+  },
+
+  // v1.5.0: 1-Tap JIT Enabler
+  jitApps: (udid: string) =>
+    req<{ ok: boolean; udid: string; device_name?: string; ios_version?: string; apps: JitApp[] }>(
+      `/api/jit/apps/${encodeURIComponent(udid)}`,
+    ),
+
+  enableJit: (device_udid: string, bundle_id: string) =>
+    req<{ ok: boolean; bundle_id: string; pid?: number; method?: string; detail?: string }>(
+      '/api/jit/enable',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_udid, bundle_id }),
+      },
+    ),
+
+  // v1.5.0: Open-Source Repo Directory & Smart Updates
+  repoCatalog: () =>
+    req<{ catalogs: RepoCatalog[]; updates: RepoUpdateItem[]; curated: CuratedRepo[] }>(
+      '/api/repos/catalog',
+    ),
+
+  subscribeRepo: (url: string, name?: string) =>
+    req<{ ok: boolean; catalog: RepoCatalog; subscribed: { id: string; name: string; url: string }[] }>(
+      '/api/repos/subscribe',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, name }),
+      },
+    ),
+
+  unsubscribeRepo: (url: string) =>
+    req<{ ok: boolean }>(`/api/repos/subscribe?url=${encodeURIComponent(url)}`, {
+      method: 'DELETE',
+    }),
+
+  downloadRepoIpa: (download_url: string, app_name: string) =>
+    req<{ ok: boolean; file_path: string; ipa: IpaMetadata }>('/api/repos/download-ipa', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ download_url, app_name }),
+    }),
+
+  // v1.5.0: Encrypted Profile Backup & Restore (.sfbak)
+  exportBackup: (passphrase: string) =>
+    req<{ ok: boolean; filename: string; envelope: Record<string, unknown> }>('/api/backup/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase }),
+    }),
+
+  importBackup: (passphrase: string, envelope: Record<string, unknown>) =>
+    req<{ ok: boolean; restored_keys: string[]; settings: ShieldSettings }>('/api/backup/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase, envelope }),
+    }),
+
+  // v1.5.0: In-App Release Update Checker
+  checkAppUpdate: (force = false) =>
+    req<AppUpdateInfo>(`/api/app/check-update?force=${force ? 'true' : 'false'}`),
 }

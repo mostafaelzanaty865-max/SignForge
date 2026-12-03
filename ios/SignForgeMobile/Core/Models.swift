@@ -5,11 +5,11 @@ import Foundation
 
 enum AppMetadata {
     static var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.5.0"
     }
 
     static var buildNumber: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "11"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "12"
     }
 }
 
@@ -563,4 +563,40 @@ struct AltStoreRepoVersion: Codable {
     let downloadURL: String?
     let size: Int64?
     let date: String?
+}
+
+// MARK: - v1.5.0 Pure-Rust Zero-PC JIT & Open-Source Repo Directory DTOs
+
+struct RustJitEnableResult: Codable {
+    let ok: Bool
+    let bundleId: String?
+    let pid: UInt64?
+    let method: String?
+    let detail: String?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, pid, method, detail, error
+        case bundleId = "bundle_id"
+    }
+}
+
+struct CuratedRepoItem: Identifiable {
+    let id: String
+    let name: String
+    let url: String
+    let category: String
+    let summaryAr: String
+    let summaryEn: String
+}
+
+struct SmartRepoUpdate: Identifiable {
+    var id: String { "\(installedBundleId):\(latestVersion)" }
+    let installedBundleId: String
+    let displayName: String
+    let installedVersion: String
+    let latestVersion: String
+    let sourceName: String
+    let repoApp: AltStoreRepoApp
+    let isContainerApp: Bool
 }

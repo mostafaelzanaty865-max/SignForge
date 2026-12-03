@@ -3,6 +3,7 @@ export type Lang = 'ar' | 'en'
 export type NavTab =
   | 'workbench'
   | 'shield'
+  | 'repos'
   | 'devices'
   | 'accounts'
   | 'zeropc'
@@ -81,6 +82,7 @@ export interface PatchOptions {
   remove_supported_devices: boolean
   strip_plugins: boolean
   strip_watch: boolean
+  inject_dylibs?: string[]
 }
 
 export interface AppleAccount {
@@ -241,4 +243,63 @@ export interface CompanionStatus {
   firewall_rule_present?: boolean | null
   firewall_command?: string
   last_error: string | null
+}
+
+export interface JitApp {
+  bundle_id: string
+  display_name: string
+  version: string
+  is_sideloaded: boolean
+  signer_identity?: string | null
+}
+
+export interface CuratedRepo {
+  id: string
+  name: string
+  url: string
+  category: string
+  summary_en: string
+  summary_ar: string
+}
+
+export interface RepoAppEntry {
+  name: string
+  bundle_id: string
+  developer: string
+  subtitle: string
+  icon_url: string | null
+  version: string
+  version_date: string | null
+  download_url: string
+  size_bytes: number
+}
+
+export interface RepoCatalog {
+  name: string
+  url: string
+  app_count: number
+  apps: RepoAppEntry[]
+  error?: string | null
+}
+
+export interface RepoUpdateItem {
+  bundle_id: string
+  repo_bundle_id: string
+  display_name: string
+  installed_version: string
+  latest_version: string
+  download_url: string
+  source_name: string
+  icon_url?: string | null
+  size_bytes: number
+}
+
+export interface AppUpdateInfo {
+  ok: boolean
+  current_version: string
+  latest_version: string
+  update_available: boolean
+  release_url: string
+  published_at: string | null
+  error: string | null
 }

@@ -1,0 +1,34 @@
+# SignForge Windows Package Manager (winget) Manifest — submit to microsoft/winget-pkgs
+PackageIdentifier: MostafaElzanaty.SignForge
+PackageVersion: 1.5.0
+PackageLocale: en-US
+Publisher: Mostafa Elzanaty
+PublisherUrl: https://github.com/mostafaelzanaty865-max/SignForge
+PublisherSupportUrl: https://github.com/mostafaelzanaty865-max/SignForge/issues
+PackageName: SignForge
+PackageUrl: https://github.com/mostafaelzanaty865-max/SignForge
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/mostafaelzanaty865-max/SignForge/blob/main/LICENSE
+ShortDescription: Open-source iOS sideloading studio, Mach-O tweak injector, 1-tap JIT enabler, unlimited multi-app container, and 7-day auto-renewal suite (iOS 14–27).
+Tags:
+  - ios
+  - sideloading
+  - ipa
+  - altstore
+  - sidestore
+  - livecontainer
+  - jit
+  - rust
+  - tauri
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: SignForge-Windows-x64\signforge.exe
+        PortableCommandAlias: signforge
+    InstallerUrl: https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v1.5.0/SignForge-v1.5.0-Windows-x64-Portable.zip
+    # Update InstallerSha256 from GitHub Release checksum before submitting PR to microsoft/winget-pkgs
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: singleton
+ManifestVersion: 1.9.0

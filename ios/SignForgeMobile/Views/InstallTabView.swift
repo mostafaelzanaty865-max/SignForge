@@ -3,6 +3,7 @@
 
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct InstallTabView: View {
     @EnvironmentObject private var store: AppStore
@@ -12,6 +13,8 @@ struct InstallTabView: View {
 
     // Collapsible On-Device IPA Studio & App Cloner
     @State private var showStudio: Bool = false
+    @State private var showTweakPicker: Bool = false
+    @State private var stagedTweakPaths: [String] = []
     @State private var patchName: String = ""
     @State private var patchBundleId: String = ""
     @State private var patchVersion: String = ""
@@ -513,8 +516,85 @@ struct InstallTabView: View {
                             .tint(SFTheme.cobalt)
                         }
 
+                        // v1.5.0: Pure-Rust On-Device Mach-O Tweak Injector (.dylib / .deb)
+                        SFDivider()
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(l10n.t("حقن تويكات Mach-O (.dylib / .deb)", "Mach-O Tweak Injector (.dylib / .deb)"))
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(SFTheme.textPrimary)
+                                    Text(l10n.t("يفك .deb ويحقن LC_LOAD_DYLIB محلياً بمحرك Rust", "Unpacks .deb & patches LC_LOAD_DYLIB on-device in pure Rust"))
+                                        .font(.system(size: 12, weight: .regular))
+                                        .foregroundColor(SFTheme.textMuted)
+                                }
+                                Spacer()
+                                Button {
+                                    showTweakPicker = true
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 12, weight: .semibold))
+                                        Text(l10n.t("إضافة", "Add"))
+                                            .font(.system(size: 12.5, weight: .medium))
+                                    }
+                                    .foregroundColor(SFTheme.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 34)
+                                    .background(SFTheme.surfaceRaised)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(SFTheme.borderStrong, lineWidth: 1)
+                                    )
+                                }
+                            }
+                            .sheet(isPresented: $showTweakPicker) {
+                                DocumentPicker(allowedTypes: [.data, .item]) { url in
+                                    if let staged = store.stageIncomingTweakFile(url),
+                                       !stagedTweakPaths.contains(staged.path) {
+                                        stagedTweakPaths.append(staged.path)
+                                    }
+                                }
+                            }
+
+                            if !stagedTweakPaths.isEmpty {
+                                VStack(spacing: 8) {
+                                    ForEach(stagedTweakPaths, id: \.self) { tPath in
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "puzzlepiece.extension")
+                                                .font(.system(size: 13))
+                                                .foregroundColor(SFTheme.cobalt)
+                                            Text(URL(fileURLWithPath: tPath).lastPathComponent)
+                                                .font(.system(size: 12.5, design: .monospaced))
+                                                .foregroundColor(SFTheme.textPrimary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Button {
+                                                stagedTweakPaths.removeAll { $0 == tPath }
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .font(.system(size: 15))
+                                                    .foregroundColor(SFTheme.textMuted)
+                                            }
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .frame(height: 38)
+                                        .background(SFTheme.deepest)
+                                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                .stroke(SFTheme.cobalt.opacity(0.35), lineWidth: 1)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         Button {
                             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            let tweaks = stagedTweakPaths
                             Task {
                                 await store.applyOnDeviceIpaPatch(
                                     displayName: patchName,
@@ -524,7 +604,8 @@ struct InstallTabView: View {
                                     enableFileSharing: patchFileSharing,
                                     removeSupportedDevices: patchRemoveDevices,
                                     stripPlugins: patchStripPlugins,
-                                    stripWatch: patchStripWatch
+                                    stripWatch: patchStripWatch,
+                                    injectTweakPaths: tweaks
                                 )
                             }
                         } label: {

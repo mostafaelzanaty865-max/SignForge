@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.5.0] - 2026-12-03
+
+### Added
+- **Built-In Mach-O Tweak Injector (`.dylib` / `.deb` / `.framework` / `.bundle`) — PC & On-Device iOS:**
+  - Pure-Python (`backend/core/macho_injector.py`) and Pure-Rust (`mobile-core/src/macho_injector.rs`) ARM64/Fat `LC_LOAD_DYLIB` injector requiring zero macOS-only CLI dependencies (`optool`/`insert_dylib` not needed).
+  - Native Debian `ar` `.deb` archive unpacker with path-traversal protection and automatic in-place legacy CydiaSubstrate `@rpath` remapping.
+  - Integrated into Desktop **Workbench → Pre-sign bundle patching** and iOS **Install → On-Device IPA Studio**.
+- **1-Tap Hardware JIT Enabler (`CS_DEBUGGED`) — PC & Pure-Rust Zero-PC iOS:**
+  - Pure-Rust On-Device Zero-PC JIT (`mobile-core/src/jit.rs` + `sf_enable_jit` FFI) using `idevice` `CoreDeviceProxy` + `jktcp` software tunnel + `RsdHandshake` + DVT `ProcessControl` + `DebugProxy` (`vAttach` → clean `D` detach) over `LocalDevVPN` for iOS 17–27.
+  - Desktop PC JIT (`backend/core/jit_enabler.py` + `/api/jit/*`) supporting iOS 14–16 Lockdown debugserver and iOS 17–27 CoreDevice RSD tunnels.
+- **Official Open-Source Repo Directory & Smart Update Tracker (Desktop + iOS):**
+  - Curated 100% open-source repository directory (`AltStore Official`, `SideStore Community`, `UTM`, `Provenance`) with SSRF-hardened HTTPS catalog fetching.
+  - Semantic version comparator stripping Free Team 10-character suffixes to highlight 1-tap `Update Available (vX → vY)` badges across Desktop (**Repos & JIT**) and iOS (**Sources**).
+- **Encrypted Profile Backup & Restore (`.sfbak`) + 60-Second Setup Checklist + In-App Update Checker:**
+  - PBKDF2-HMAC-SHA256 (600,000 iterations) + AES-256-GCM encrypted `.sfbak` export/import for repos, Shield policy, and Anisette mirrors (Apple ID passwords and P12 private keys strictly excluded).
+  - Interactive 60-second setup checklist and GitHub latest release update checker on Desktop & iOS.
+- **Cross-Platform Desktop (`Windows + macOS Apple Silicon + Linux x64`) & Package Manager Manifests:**
+  - Cross-platform AES-256-GCM local vault (`0o600` key) on macOS/Linux (keeping native DPAPI on Windows), Unix-safe Tauri engine discovery, 3-OS GitHub Actions CI & Release pipeline, plus `packaging/winget/` and `packaging/homebrew/` manifests.
+
 ## [1.4.0] - 2026-12-02
 
 ### Added

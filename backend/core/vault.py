@@ -15,12 +15,40 @@ class DATA_BLOB(ctypes.Structure):
 
 
 _PREFIX = "dpapi:"
+_AES_PREFIX = "aesgcm:"
 _CRYPT32 = None
 _KERNEL32 = None
 
 
 def _dpapi_available() -> bool:
     return os.name == "nt" and hasattr(ctypes, "windll")
+
+
+def _posix_machine_key() -> bytes:
+    """Return a 32-byte AES-256-GCM key stored with 0o600 permissions for macOS/Linux vaults."""
+    from pathlib import Path
+
+    override = os.environ.get("SIGNFORGE_DATA_DIR")
+    if override:
+        base = Path(override)
+    elif os.name == "posix" and os.uname().sysname == "Darwin":
+        base = Path.home() / "Library" / "Application Support" / "SignForge"
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        base = (Path(xdg) if xdg else Path.home() / ".config") / "SignForge"
+    base.mkdir(parents=True, exist_ok=True)
+    key_file = base / ".vault.key"
+    if key_file.is_file():
+        raw = key_file.read_bytes()
+        if len(raw) == 32:
+            return raw
+    key = os.urandom(32)
+    fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, key)
+    finally:
+        os.close(fd)
+    return key
 
 
 def _get_win32_dpapi():
@@ -58,12 +86,17 @@ def _get_win32_dpapi():
 
 
 def protect_secret(plaintext: str) -> str:
-    """Encrypt a secret string using Windows DPAPI tied to the current Windows user."""
+    """Encrypt a secret string using Windows DPAPI (Windows) or AES-256-GCM local key (macOS/Linux)."""
     if not plaintext:
         return ""
     raw = plaintext.encode("utf-8")
     if not _dpapi_available():
-        return "plain:" + base64.b64encode(raw).decode("ascii")
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        key = _posix_machine_key()
+        nonce = os.urandom(12)
+        ct = AESGCM(key).encrypt(nonce, raw, b"SignForgeVault")
+        return _AES_PREFIX + base64.b64encode(nonce + ct).decode("ascii")
 
     crypt32, kernel32 = _get_win32_dpapi()
 
@@ -103,6 +136,18 @@ def unprotect_secret(blob: str) -> str:
         except (binascii.Error, ValueError) as exc:
             raise ValueError("Corrupted vault secret encoding") from exc
         return raw.decode("utf-8")
+    if blob.startswith(_AES_PREFIX):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        try:
+            packed = base64.b64decode(blob[len(_AES_PREFIX) :], validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Corrupted AES-GCM vault secret encoding") from exc
+        if len(packed) < 29:
+            raise ValueError("Truncated AES-GCM vault secret")
+        key = _posix_machine_key()
+        nonce, ct = packed[:12], packed[12:]
+        return AESGCM(key).decrypt(nonce, ct, b"SignForgeVault").decode("utf-8")
     if not blob.startswith(_PREFIX):
         return blob
     if not _dpapi_available():

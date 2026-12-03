@@ -1,6 +1,6 @@
 [package]
 name = "signforge"
-version = "1.4.0"
+version = "1.5.0"
 description = "SignForge iOS Sideloading and 7-Day Renewal Studio"
 authors = ["Mostafa Elzanaty"]
 license = "GPL-3.0-or-later"

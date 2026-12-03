@@ -513,43 +513,23 @@ def patch_app_bundle(app_dir: str | Path, options: dict[str, Any] | None) -> lis
 
     inject_paths = options.get("inject_dylibs") or []
     if inject_paths:
-        fw_dir = app_path / "Frameworks"
-        fw_dir.mkdir(exist_ok=True)
-        for src_str in inject_paths:
-            if not isinstance(src_str, str) or not src_str.strip():
-                continue
-            cleaned_src = src_str.strip()
-            if cleaned_src.startswith("\\\\") or cleaned_src.startswith("//"):
-                raise ValueError(f"Network/UNC paths are not permitted for dylib injection: {cleaned_src}")
-            src = Path(cleaned_src)
-            if not src.exists():
-                raise FileNotFoundError(f"Inject payload not found: {src}")
-            low_name = src.name.lower()
-            if src.is_dir():
-                if not low_name.endswith(".framework"):
-                    raise ValueError(f"Unsupported directory inject payload (expected .framework): {src.name}")
-            else:
-                if not low_name.endswith(".dylib"):
-                    raise ValueError(f"Unsupported file inject payload (expected .dylib): {src.name}")
-            dst = fw_dir / src.name
-            if dst.exists() or dst.is_symlink():
-                _remove_path(dst)
-            if src.is_dir():
-                shutil.copytree(src, dst)
-                for item in dst.rglob("*"):
-                    try:
-                        os.chmod(item, 0o777 if item.is_dir() else 0o666)
-                    except OSError:
-                        pass
-            else:
-                shutil.copy2(src, dst)
-                try:
-                    os.chmod(dst, 0o666)
-                except OSError:
-                    pass
-            applied.append(
-                f"Copied payload into Frameworks/{src.name} (embedded for signing; requires LC_LOAD_DYLIB or host loader)"
+        from core.macho_injector import install_tweak_payloads_into_app
+
+        exec_name = str(plist.get("CFBundleExecutable") or "").strip()
+        exec_path = (app_path / exec_name) if exec_name and (app_path / exec_name).is_file() else None
+        staging_parent = app_path.parent.parent / "_tweak_stage"
+        staging_parent.mkdir(parents=True, exist_ok=True)
+        try:
+            applied.extend(
+                install_tweak_payloads_into_app(
+                    app_path=app_path,
+                    executable_path=exec_path,
+                    payload_paths=list(inject_paths),
+                    staging_parent=staging_parent,
+                )
             )
+        finally:
+            _remove_path(staging_parent)
 
     info_path.write_bytes(dump_plist_preserving_format(raw_info_bytes, plist))
     return applied

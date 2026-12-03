@@ -5,7 +5,7 @@ import shutil
 import sys
 from pathlib import Path
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
@@ -45,7 +45,19 @@ FRONTEND_DIST = _resolve_frontend_dist()
 APPLE_ROOTS_PEM = _resolve_cert_file("apple_roots.pem")
 APPLE_WWDR_G3_PEM = _resolve_cert_file("apple_wwdr_g3.pem")
 
-APP_DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "SignForge"
+def _resolve_app_data_dir() -> Path:
+    override = (os.environ.get("SIGNFORGE_DATA_DIR") or "").strip()
+    if override:
+        return Path(override)
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "SignForge"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "SignForge"
+    xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    return (Path(xdg) if xdg else Path.home() / ".config") / "SignForge"
+
+
+APP_DATA_DIR = _resolve_app_data_dir()
 DB_PATH = APP_DATA_DIR / "signforge.db"
 CERTS_DIR = APP_DATA_DIR / "certs"
 PROFILES_DIR = APP_DATA_DIR / "profiles"
@@ -101,9 +113,10 @@ def find_signer_binary() -> tuple[str | None, str | None]:
         PROJECT_ROOT / "bin",
     ]
     # Always prefer rcodesign across ALL search roots before falling back to zsign
+    exe_ext = ".exe" if sys.platform == "win32" else ""
     for kind, rel_paths in (
-        ("rcodesign", (Path("bin") / "rcodesign.exe", Path("rcodesign.exe"))),
-        ("zsign", (Path("bin") / "zsign.exe", Path("zsign.exe"))),
+        ("rcodesign", (Path("bin") / f"rcodesign{exe_ext}", Path(f"rcodesign{exe_ext}"))),
+        ("zsign", (Path("bin") / f"zsign{exe_ext}", Path(f"zsign{exe_ext}"))),
     ):
         seen: set[Path] = set()
         for root in search_roots:

@@ -3,13 +3,16 @@
 
 pub mod device_ops;
 pub mod ipa_inspector;
+pub mod jit;
 pub mod jobs;
+pub mod macho_injector;
 pub mod profile_parser;
 
 use crate::device_ops::{DEFAULT_LOOPBACK_VPN_IP, check_local_vpn, inspect_device_apps};
 use crate::ipa_inspector::{
     PatchIpaRequest, inspect_ipa, patch_ipa, probe_anisette_servers, uncrush_png_file_to_b64,
 };
+use crate::jit::enable_jit_on_device;
 use crate::jobs::{
     JobStore, SideloadRequest, TwoFactorSubmitRequest, clear_spd_cache, run_sideload_job,
 };
@@ -327,6 +330,26 @@ pub extern "C" fn sf_clear_credentials_cache(apple_id: *const c_char) -> *mut c_
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn sf_enable_jit(
+    pairing_path: *const c_char,
+    device_ip: *const c_char,
+    bundle_id: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let Some(path_str) = cstr_to_string(pairing_path) else {
+            return json!({"ok": false, "error": "pairing_path is null"});
+        };
+        let Some(bid) = cstr_to_string(bundle_id) else {
+            return json!({"ok": false, "error": "bundle_id is null"});
+        };
+        let ip_str = cstr_to_string(device_ip).unwrap_or_else(|| DEFAULT_LOOPBACK_VPN_IP.to_string());
+        let rt = ensure_runtime();
+        let res = rt.block_on(enable_jit_on_device(std::path::Path::new(&path_str), &ip_str, &bid));
+        serde_json::to_value(res).unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn sf_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
@@ -523,6 +546,7 @@ mod tests {
             remove_supported_devices: true,
             strip_plugins: true,
             strip_watch: true,
+            inject_tweak_paths: Vec::new(),
         });
         assert!(p_res.ok, "patch failed: {:?}", p_res.error);
         assert!(p_res.applied_patches.len() >= 6);

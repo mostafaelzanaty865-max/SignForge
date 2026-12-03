@@ -87,6 +87,8 @@ pub struct PatchIpaRequest {
     pub strip_plugins: bool,
     #[serde(default)]
     pub strip_watch: bool,
+    #[serde(default)]
+    pub inject_tweak_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -705,27 +707,64 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
     let mut stripped_plugins_logged = false;
     let mut stripped_watch_logged = false;
 
-    // Pre-read original main CFBundleIdentifier so PlugIns/*.appex bundle IDs stay synced
-    // whenever the main app Bundle ID is rewritten (critical for LiveProcess & in-place renewal).
+    // Pre-load any requested `.dylib` / `.deb` tweak payloads before streaming the ZIP
+    let mut injected_files: Vec<crate::macho_injector::DebExtractedFile> = Vec::new();
+    let mut overwritten_zip_paths: BTreeSet<String> = BTreeSet::new();
+    let mut lc_install_names: Vec<String> = Vec::new();
+    for raw_tweak in &req.inject_tweak_paths {
+        let trimmed = raw_tweak.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match crate::macho_injector::load_tweak_file(Path::new(trimmed)) {
+            Ok(items) => {
+                for item in items {
+                    let full_zip = format!("{app_prefix}{}", item.app_rel_path);
+                    overwritten_zip_paths.insert(full_zip);
+                    if let Some(ref lc) = item.lc_install_name {
+                        if !lc_install_names.contains(lc) {
+                            lc_install_names.push(lc.clone());
+                        }
+                    }
+                    injected_files.push(item);
+                }
+            }
+            Err(e) => return fail(e),
+        }
+    }
+
+    // Pre-read original main CFBundleIdentifier & CFBundleExecutable from Info.plist
     let target_bundle_id = req
         .bundle_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let original_bundle_id: Option<String> = if target_bundle_id.is_some() {
-        archive.by_name(&info_target).ok().and_then(|mut e| {
-            let mut raw = Vec::new();
-            e.read_to_end(&mut raw).ok()?;
-            let val = Value::from_reader(Cursor::new(&raw)).ok()?;
-            val.as_dictionary()?
-                .get("CFBundleIdentifier")?
-                .as_string()
-                .map(str::to_string)
-        })
-    } else {
-        None
-    };
+    let (original_bundle_id, main_exec_zip_path): (Option<String>, Option<String>) =
+        if target_bundle_id.is_some() || !lc_install_names.is_empty() {
+            archive
+                .by_name(&info_target)
+                .ok()
+                .and_then(|mut e| {
+                    let mut raw = Vec::new();
+                    e.read_to_end(&mut raw).ok()?;
+                    let val = Value::from_reader(Cursor::new(&raw)).ok()?;
+                    let dict = val.as_dictionary()?;
+                    let bid = dict
+                        .get("CFBundleIdentifier")
+                        .and_then(|v| v.as_string())
+                        .map(str::to_string);
+                    let exe = dict
+                        .get("CFBundleExecutable")
+                        .and_then(|v| v.as_string())
+                        .map(|s| format!("{app_prefix}{s}"));
+                    Some((bid, exe))
+                })
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+    let mut exec_was_patched = false;
 
     for i in 0..archive.len() {
         let mut entry = match archive.by_index(i) {
@@ -734,8 +773,12 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
         };
         let name = entry.name().to_string();
 
-        // Skip macOS AppleDouble junk and stale signatures
-        if name.starts_with("__MACOSX/") || name.contains("/_CodeSignature/") || name.ends_with("/_CodeSignature") {
+        // Skip macOS AppleDouble junk, stale signatures, and any files being replaced by injected tweaks
+        if name.starts_with("__MACOSX/")
+            || name.contains("/_CodeSignature/")
+            || name.ends_with("/_CodeSignature")
+            || overwritten_zip_paths.contains(&name)
+        {
             continue;
         }
         if req.strip_plugins && (name.starts_with(&plugins_prefix) || name == plugins_prefix.trim_end_matches('/')) {
@@ -880,12 +923,51 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
             if let Err(e) = writer.write_all(&final_bytes) {
                 return fail(format!("Failed writing extension Info.plist bytes '{name}': {e}"));
             }
+        } else if !lc_install_names.is_empty()
+            && main_exec_zip_path.as_deref() == Some(name.as_str())
+        {
+            let mut exec_bytes = Vec::new();
+            if let Err(e) = entry.read_to_end(&mut exec_bytes) {
+                return fail(format!("Failed reading main Mach-O executable '{name}': {e}"));
+            }
+            for lc in &lc_install_names {
+                match crate::macho_injector::inject_load_dylib_bytes(&mut exec_bytes, lc, false) {
+                    Ok(true) => applied.push(format!("Injected LC_LOAD_DYLIB -> {lc}")),
+                    Ok(false) => applied.push(format!("LC_LOAD_DYLIB already present -> {lc}")),
+                    Err(e) => return fail(format!("Mach-O tweak injection failed: {e}")),
+                }
+            }
+            exec_was_patched = true;
+            if let Err(e) = writer.start_file(&name, options) {
+                return fail(format!("Failed writing patched executable '{name}': {e}"));
+            }
+            if let Err(e) = writer.write_all(&exec_bytes) {
+                return fail(format!("Failed writing patched executable bytes: {e}"));
+            }
         } else {
             // Preserve original compressed payload, Unix permissions, and symlink mode bits verbatim
             // (20x faster on large IPAs and never corrupts framework symlinks).
             if let Err(e) = writer.raw_copy_file(entry) {
                 return fail(format!("Zip raw_copy_file failed on '{name}': {e}"));
             }
+        }
+    }
+
+    if !lc_install_names.is_empty() && !exec_was_patched {
+        return fail("Main app Mach-O executable was not found in IPA for tweak injection".to_string());
+    }
+
+    for item in injected_files {
+        let full_zip = format!("{app_prefix}{}", item.app_rel_path);
+        let perms = if item.lc_install_name.is_some() { 0o755 } else { 0o644 };
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .unix_permissions(perms);
+        if let Err(e) = writer.start_file(&full_zip, opts) {
+            return fail(format!("Failed adding injected tweak '{full_zip}': {e}"));
+        }
+        if let Err(e) = writer.write_all(&item.bytes) {
+            return fail(format!("Failed writing injected tweak '{full_zip}': {e}"));
         }
     }
 

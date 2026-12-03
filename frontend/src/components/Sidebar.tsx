@@ -7,6 +7,7 @@ import {
   Smartphone,
   Wifi,
   Usb,
+  Zap,
 } from 'lucide-react'
 import { getCopy } from '../i18n'
 import type { DeviceInfo, Lang, NavTab } from '../types'
@@ -40,6 +41,11 @@ export function Sidebar({
       label: t.navShield,
       icon: ShieldCheck,
       meta: expiringCount > 0 ? String(expiringCount) : undefined,
+    },
+    {
+      id: 'repos',
+      label: lang === 'ar' ? 'المتجر و JIT' : 'Repos & JIT',
+      icon: Zap,
     },
     {
       id: 'devices',

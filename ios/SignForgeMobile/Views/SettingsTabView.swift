@@ -313,12 +313,29 @@ struct SettingsTabView: View {
                                     diagRow("LiveProcess Multitask", ContainerBridge.isLiveProcessInstalled ? "Armed" : "Unavailable")
                                 }
                                 SFDivider()
-                                diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "1.4.0")")
+                                diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "1.5.0")")
                                 SFDivider()
                                 diagRow("Vault IPAs", "\(store.vaultItems.count)")
                                 SFDivider()
                                 diagRow("Author", "Mostafa Elzanaty (GPL-3.0)")
                             }
+
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                Task { await store.checkForSignForgeUpdate() }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if store.isCheckingUpdate {
+                                        ProgressView().tint(SFTheme.textPrimary)
+                                    } else {
+                                        Image(systemName: "arrow.down.circle")
+                                            .font(.system(size: 14, weight: .medium))
+                                    }
+                                    Text(l10n.t("فحص تحديثات SignForge على GitHub", "Check for SignForge updates"))
+                                }
+                            }
+                            .buttonStyle(SFSecondaryButtonStyle(height: 44))
+                            .disabled(store.isCheckingUpdate)
                         }
                         .sfCard()
                     }

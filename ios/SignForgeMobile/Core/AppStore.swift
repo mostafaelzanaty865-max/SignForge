@@ -184,6 +184,12 @@ final class AppStore: ObservableObject {
     @Published var isJobSheetPresented: Bool = false
     @Published var rustVersion: RustVersionResponse?
 
+    // v1.5.0: Zero-PC JIT & In-App Update Checker
+    @Published var isEnablingJitBundleId: String? = nil
+    @Published var latestReleaseTag: String? = nil
+    @Published var latestReleaseUrl: String? = nil
+    @Published var isCheckingUpdate: Bool = false
+
     var hasRunningJob: Bool {
         guard let st = activeJob?.status else { return false }
         return st == "running" || st == "awaiting_2fa"
@@ -619,7 +625,8 @@ final class AppStore: ObservableObject {
         enableFileSharing: Bool,
         removeSupportedDevices: Bool,
         stripPlugins: Bool,
-        stripWatch: Bool
+        stripWatch: Bool,
+        injectTweakPaths: [String] = []
     ) async {
         guard let sourceURL = selectedIpaURL else {
             showBanner(l10n.t("اختر ملف IPA أولاً", "Select an .ipa file first"), isError: true)
@@ -646,7 +653,8 @@ final class AppStore: ObservableObject {
             enableFileSharing: enableFileSharing,
             removeSupportedDevices: removeSupportedDevices,
             stripPlugins: stripPlugins,
-            stripWatch: stripWatch
+            stripWatch: stripWatch,
+            injectTweakPaths: injectTweakPaths
         )
 
         if res.ok {
@@ -2007,6 +2015,216 @@ final class AppStore: ObservableObject {
             activeJob?.stage = "error"
             activeJob?.error = error.localizedDescription
             activeJob?.logs.append("Download error: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - v1.5.0: On-Device Tweak Staging, Zero-PC JIT, Curated Open-Source Repos & Smart Updates
+
+    var curatedOpenSourceRepos: [CuratedRepoItem] {
+        [
+            CuratedRepoItem(
+                id: "altstore-official",
+                name: "AltStore Official",
+                url: "https://apps.altstore.io",
+                category: "Official & Emulators",
+                summaryAr: "دليل AltStore الرسمي ويضم محاكي Delta وتطبيقات مفتوحة المصدر موثّقة.",
+                summaryEn: "Official AltStore catalog including Delta Emulator and verified open-source apps."
+            ),
+            CuratedRepoItem(
+                id: "sidestore-community",
+                name: "SideStore Community",
+                url: "https://community-apps.sidestore.io/sidecommunity.json",
+                category: "Open-Source",
+                summaryAr: "تطبيقات وأدوات ومحاكيات مفتوحة المصدر منتقاة بإشراف SideStore.",
+                summaryEn: "Curated open-source utilities, emulators, and community iOS projects."
+            ),
+            CuratedRepoItem(
+                id: "utm-official",
+                name: "UTM Virtual Machines",
+                url: "https://alt.getutm.app",
+                category: "Virtualization & JIT",
+                summaryAr: "إصدارات UTM الرسمية مفتوحة المصدر لتشغيل أنظمة التشغيل الافتراضية (تدعم JIT).",
+                summaryEn: "Official UTM & UTM SE open-source QEMU virtual machine releases (JIT-ready)."
+            ),
+            CuratedRepoItem(
+                id: "provenance-official",
+                name: "Provenance Emulator",
+                url: "https://provenance-emu.com/apps.json",
+                category: "Emulators & JIT",
+                summaryAr: "محاكي ألعاب كلاسيكية متعدد الأنظمة مفتوح المصدر مباشرة من فريق Provenance.",
+                summaryEn: "Multi-system open-source retro gaming emulator directly from Provenance."
+            ),
+        ]
+    }
+
+    private func normalizedBundleIdForUpdate(_ bid: String) -> String {
+        let lower = bid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let parts = lower.split(separator: ".")
+        if let last = parts.last, last.count == 10, last.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }), parts.count >= 3 {
+            return parts.dropLast().joined(separator: ".")
+        }
+        return lower
+    }
+
+    private func isNewerVersion(_ installed: String, candidate: String) -> Bool {
+        func nums(_ v: String) -> [Int] {
+            let cleaned = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            var out: [Int] = []
+            var cur = ""
+            for ch in cleaned {
+                if ch.isNumber {
+                    cur.append(ch)
+                } else if !cur.isEmpty {
+                    if let n = Int(cur) { out.append(n) }
+                    cur = ""
+                }
+            }
+            if !cur.isEmpty, let n = Int(cur) { out.append(n) }
+            return out.isEmpty ? [0] : out
+        }
+        var a = nums(installed)
+        var b = nums(candidate)
+        let n = max(a.count, b.count)
+        while a.count < n { a.append(0) }
+        while b.count < n { b.append(0) }
+        for i in 0..<n {
+            if b[i] != a[i] { return b[i] > a[i] }
+        }
+        return false
+    }
+
+    var availableRepoUpdates: [SmartRepoUpdate] {
+        var latestByNormBid: [String: (AltStoreRepoApp, String)] = [:]
+        for src in sources {
+            for app in (repoAppsBySource[src.id] ?? []) {
+                guard let bid = app.bundleIdentifier, !bid.isEmpty else { continue }
+                let norm = normalizedBundleIdForUpdate(bid)
+                if let existing = latestByNormBid[norm] {
+                    if isNewerVersion(existing.0.effectiveVersion, candidate: app.effectiveVersion) {
+                        latestByNormBid[norm] = (app, src.name)
+                    }
+                } else {
+                    latestByNormBid[norm] = (app, src.name)
+                }
+            }
+        }
+
+        var updates: [SmartRepoUpdate] = []
+        var seen = Set<String>()
+        for cApp in containerApps {
+            let norm = normalizedBundleIdForUpdate(cApp.bundleId)
+            if let (repoApp, srcName) = latestByNormBid[norm],
+               isNewerVersion(cApp.version, candidate: repoApp.effectiveVersion),
+               !seen.contains(norm) {
+                seen.insert(norm)
+                updates.append(SmartRepoUpdate(
+                    installedBundleId: cApp.bundleId,
+                    displayName: cApp.displayName,
+                    installedVersion: cApp.version,
+                    latestVersion: repoApp.effectiveVersion,
+                    sourceName: srcName,
+                    repoApp: repoApp,
+                    isContainerApp: true
+                ))
+            }
+        }
+        for sApp in apps {
+            let norm = normalizedBundleIdForUpdate(sApp.bundleId)
+            if let (repoApp, srcName) = latestByNormBid[norm],
+               isNewerVersion(sApp.version, candidate: repoApp.effectiveVersion),
+               !seen.contains(norm) {
+                seen.insert(norm)
+                updates.append(SmartRepoUpdate(
+                    installedBundleId: sApp.bundleId,
+                    displayName: sApp.displayName,
+                    installedVersion: sApp.version,
+                    latestVersion: repoApp.effectiveVersion,
+                    sourceName: srcName,
+                    repoApp: repoApp,
+                    isContainerApp: false
+                ))
+            }
+        }
+        return updates
+    }
+
+    func stageIncomingTweakFile(_ sourceUrl: URL) -> URL? {
+        let accessed = sourceUrl.startAccessingSecurityScopedResource()
+        defer { if accessed { sourceUrl.stopAccessingSecurityScopedResource() } }
+        let fname = sourceUrl.lastPathComponent
+        let low = fname.lowercased()
+        guard low.hasSuffix(".dylib") || low.hasSuffix(".deb") else {
+            showBanner(l10n.t("يدعم حقن التويكات ملفات .dylib و .deb فقط", "Tweak injector supports .dylib and .deb files"), isError: true)
+            return nil
+        }
+        let stageDir = documentsDirectory.appendingPathComponent("Tweaks_Stage", isDirectory: true)
+        try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        let dst = stageDir.appendingPathComponent(fname)
+        try? FileManager.default.removeItem(at: dst)
+        do {
+            try FileManager.default.copyItem(at: sourceUrl, to: dst)
+            return dst
+        } catch {
+            showBanner(l10n.t("تعذر نسخ ملف التويك: \(error.localizedDescription)", "Could not stage tweak: \(error.localizedDescription)"), isError: true)
+            return nil
+        }
+    }
+
+    func enableJitForApp(bundleId: String, displayName: String) async {
+        let cleanPairing = pairingPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPairing.isEmpty else {
+            showBanner(l10n.t("استورد ملف الاقتران .mobiledevicepairing في تبويب الربط أولاً", "Import your .mobiledevicepairing file in Pairing first"), isError: true)
+            return
+        }
+        isEnablingJitBundleId = bundleId
+        defer { isEnablingJitBundleId = nil }
+        let res = await RustCoreBridge.shared.enableJit(
+            pairingPath: cleanPairing,
+            deviceIp: localVpnIp,
+            bundleId: bundleId
+        )
+        if res.ok {
+            let pidStr = res.pid.map { " (PID \($0))" } ?? ""
+            showBanner(
+                l10n.t(
+                    "تم تفعيل تسريع JIT بنجاح لتطبيق \(displayName)\(pidStr)",
+                    "Hardware JIT armed for \(displayName)\(pidStr)"
+                ),
+                isError: false
+            )
+        } else {
+            showBanner(res.error ?? l10n.t("فشل تفعيل JIT — تأكد من تشغيل LocalDevVPN", "JIT failed — ensure LocalDevVPN is connected"), isError: true)
+        }
+    }
+
+    func checkForSignForgeUpdate() async {
+        guard let url = URL(string: "https://api.github.com/repos/mostafaelzanaty865-max/SignForge/releases/latest") else { return }
+        isCheckingUpdate = true
+        defer { isCheckingUpdate = false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8.0
+        req.setValue("SignForgeMobile/\(AppMetadata.appVersion)", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = obj["tag_name"] as? String else { return }
+            let cleanLatest = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+            latestReleaseTag = cleanLatest
+            latestReleaseUrl = (obj["html_url"] as? String) ?? "https://github.com/mostafaelzanaty865-max/SignForge/releases/latest"
+            if isNewerVersion(AppMetadata.appVersion, candidate: cleanLatest) {
+                showBanner(
+                    l10n.t("يتوفر تحديث جديد لـ SignForge: v\(cleanLatest)", "New SignForge release available: v\(cleanLatest)"),
+                    isError: false
+                )
+            } else {
+                showBanner(
+                    l10n.t("أنت على أحدث إصدار (v\(AppMetadata.appVersion))", "You are up to date (v\(AppMetadata.appVersion))"),
+                    isError: false
+                )
+            }
+        } catch {
+            showBanner(l10n.t("تعذر التحقق من التحديثات حالياً", "Could not reach GitHub releases"), isError: true)
         }
     }
 }

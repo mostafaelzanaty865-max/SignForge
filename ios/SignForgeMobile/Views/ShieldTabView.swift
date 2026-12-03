@@ -442,10 +442,19 @@ struct ShieldTabView: View {
             } else {
                 LazyVStack(spacing: 14) {
                     ForEach(store.apps) { app in
-                        ShieldAppCard(app: app, l10n: l10n) {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            Task { await store.renewSingleApp(app) }
-                        }
+                        ShieldAppCard(
+                            app: app,
+                            l10n: l10n,
+                            isEnablingJit: store.isEnablingJitBundleId == app.bundleId,
+                            onRenew: {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                Task { await store.renewSingleApp(app) }
+                            },
+                            onEnableJit: {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                Task { await store.enableJitForApp(bundleId: app.bundleId, displayName: app.displayName) }
+                            }
+                        )
                     }
                 }
             }
@@ -611,7 +620,9 @@ private struct ContainerAppCard: View {
 private struct ShieldAppCard: View {
     let app: UnifiedShieldApp
     let l10n: L10n
+    let isEnablingJit: Bool
     let onRenew: () -> Void
+    let onEnableJit: () -> Void
 
     var body: some View {
         let dotColor = SFTheme.statusColor(for: app.status)
@@ -677,22 +688,48 @@ private struct ShieldAppCard: View {
 
                 Spacer()
 
-                Button(action: onRenew) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .medium))
-                        Text(l10n.renewNow)
-                            .font(.system(size: 13.5, weight: .medium))
+                HStack(spacing: 8) {
+                    Button(action: onEnableJit) {
+                        HStack(spacing: 4) {
+                            if isEnablingJit {
+                                ProgressView().tint(SFTheme.positive).scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "bolt.fill")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(SFTheme.positive)
+                            }
+                            Text("JIT")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundColor(SFTheme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
+                        .background(SFTheme.surfaceRaised)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(SFTheme.borderStrong, lineWidth: 1)
+                        )
                     }
-                    .foregroundColor(SFTheme.textPrimary)
-                    .padding(.horizontal, 16)
-                    .frame(height: 38)
-                    .background(SFTheme.surfaceRaised)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .stroke(SFTheme.borderStrong, lineWidth: 1)
-                    )
+                    .disabled(isEnablingJit)
+
+                    Button(action: onRenew) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 12, weight: .medium))
+                            Text(l10n.renewNow)
+                                .font(.system(size: 13.5, weight: .medium))
+                        }
+                        .foregroundColor(SFTheme.textPrimary)
+                        .padding(.horizontal, 14)
+                        .frame(height: 38)
+                        .background(SFTheme.surfaceRaised)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(SFTheme.borderStrong, lineWidth: 1)
+                        )
+                    }
                 }
             }
         }

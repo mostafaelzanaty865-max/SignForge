@@ -229,10 +229,16 @@ fn pick_available_port() -> (u16, bool) {
 fn find_standalone_engine() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
+    let bin_name = if cfg!(target_os = "windows") {
+        "signforge-engine.exe"
+    } else {
+        "signforge-engine"
+    };
     let candidates = [
-        exe_dir.join("engine").join("signforge-engine.exe"),
-        exe_dir.join("resources").join("engine").join("signforge-engine.exe"),
-        exe_dir.join("signforge-engine.exe"),
+        exe_dir.join("engine").join(bin_name),
+        exe_dir.join("resources").join("engine").join(bin_name),
+        exe_dir.join("../Resources/engine").join(bin_name),
+        exe_dir.join(bin_name),
     ];
     for c in candidates {
         if c.is_file() {
@@ -282,7 +288,11 @@ fn spawn_backend_if_needed() -> (Option<Child>, u16, isize, Result<(), String>) 
         }
         c
     } else if let Some(backend_dir) = find_dev_backend_dir() {
-        let venv_python = backend_dir.join(".venv").join("Scripts").join("python.exe");
+        let venv_python = if cfg!(target_os = "windows") {
+            backend_dir.join(".venv").join("Scripts").join("python.exe")
+        } else {
+            backend_dir.join(".venv").join("bin").join("python3")
+        };
         let mut c = if venv_python.is_file() {
             let mut p = Command::new(venv_python);
             p.args(["-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", &port_str]);
@@ -463,7 +473,7 @@ fn main() {
         None => return,
     };
 
-    let (backend_child, active_port, job_handle, startup_result) = spawn_backend_if_needed();
+    let (backend_child, active_port, _job_handle, startup_result) = spawn_backend_if_needed();
     let is_ready = startup_result.is_ok();
     let startup_err = startup_result.err();
 
@@ -473,7 +483,7 @@ fn main() {
             port: active_port,
             backend_ready: AtomicBool::new(is_ready),
             #[cfg(target_os = "windows")]
-            _job_handle: job_handle,
+            _job_handle,
         })
         .setup(move |app| {
             if let Some(ref err_msg) = startup_err {

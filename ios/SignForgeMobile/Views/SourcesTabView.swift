@@ -26,6 +26,120 @@ struct SourcesTabView: View {
                             )
                         )
 
+                        // v1.5.0: Smart Updates Available Banner
+                        if !store.availableRepoUpdates.isEmpty {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "arrow.up.circle.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(SFTheme.cobalt)
+                                    Text(l10n.t("تحديثات متوفرة لتطبيقاتك", "Smart updates available"))
+                                        .font(.system(size: 15.5, weight: .semibold))
+                                        .foregroundColor(SFTheme.textPrimary)
+                                    SFKeycap(text: "\(store.availableRepoUpdates.count)", color: SFTheme.positive)
+                                }
+
+                                VStack(spacing: 10) {
+                                    ForEach(store.availableRepoUpdates) { upd in
+                                        HStack(spacing: 12) {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(upd.displayName)
+                                                    .font(.system(size: 14.5, weight: .semibold))
+                                                    .foregroundColor(SFTheme.textPrimary)
+                                                    .lineLimit(1)
+                                                Text("v\(upd.installedVersion) -> v\(upd.latestVersion) · \(upd.sourceName)")
+                                                    .font(.system(size: 12, design: .monospaced))
+                                                    .foregroundColor(SFTheme.positive)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer(minLength: 8)
+                                            Button {
+                                                if upd.isContainerApp && inContainer, let dl = upd.repoApp.effectiveDownloadURL {
+                                                    _ = ContainerBridge.installUrlIntoContainer(dl)
+                                                } else {
+                                                    Task { await store.installRepoApp(upd.repoApp) }
+                                                }
+                                            } label: {
+                                                Text(l10n.t("تحديث", "Update"))
+                                                    .font(.system(size: 13, weight: .semibold))
+                                                    .foregroundColor(SFTheme.deepest)
+                                                    .padding(.horizontal, 14)
+                                                    .frame(height: 34)
+                                                    .background(SFTheme.textPrimary)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            }
+                                        }
+                                        .padding(12)
+                                        .background(SFTheme.deepest)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(SFTheme.cobalt.opacity(0.4), lineWidth: 1)
+                                        )
+                                    }
+                                }
+                            }
+                            .sfCard(padding: 16)
+                        }
+
+                        // v1.5.0: Curated Official Open-Source Repo Directory
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(l10n.t("دليل السورسات الموثوقة مفتوحة المصدر", "Official Open-Source Repo Directory"))
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(SFTheme.textPrimary)
+
+                            VStack(spacing: 10) {
+                                ForEach(store.curatedOpenSourceRepos) { item in
+                                    let isAdded = store.sources.contains {
+                                        $0.url.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                                            .caseInsensitiveCompare(item.url.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) == .orderedSame
+                                    }
+                                    HStack(spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                Text(item.name)
+                                                    .font(.system(size: 14, weight: .semibold))
+                                                    .foregroundColor(SFTheme.textPrimary)
+                                                SFKeycap(text: item.category)
+                                            }
+                                            Text(l10n.t(item.summaryAr, item.summaryEn))
+                                                .font(.system(size: 12, weight: .regular))
+                                                .foregroundColor(SFTheme.textSecondary)
+                                                .lineLimit(2)
+                                        }
+                                        Spacer(minLength: 6)
+                                        if isAdded {
+                                            SFKeycap(text: l10n.t("مضاف", "Added"), color: SFTheme.positive)
+                                        } else {
+                                            Button {
+                                                Task { await store.addRepoSource(urlString: item.url) }
+                                            } label: {
+                                                Text(l10n.t("إضافة", "Add"))
+                                                    .font(.system(size: 12.5, weight: .medium))
+                                                    .foregroundColor(SFTheme.textPrimary)
+                                                    .padding(.horizontal, 12)
+                                                    .frame(height: 32)
+                                                    .background(SFTheme.surfaceRaised)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                            .stroke(SFTheme.borderStrong, lineWidth: 1)
+                                                    )
+                                            }
+                                        }
+                                    }
+                                    .padding(12)
+                                    .background(SFTheme.deepest)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(SFTheme.border, lineWidth: 1)
+                                    )
+                                }
+                            }
+                        }
+                        .sfCard(padding: 16)
+
                         // Add source bar
                         HStack(spacing: 10) {
                             TextField(l10n.t("رابط سورس AltStore / SideStore", "AltStore / SideStore source URL"), text: $newRepoURL)

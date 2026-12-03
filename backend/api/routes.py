@@ -30,10 +30,12 @@ from core.apple_gsa import (
     dump_session_json,
 )
 from core.auto_refresh import shield_daemon
+from core.backup_vault import decrypt_backup_payload, encrypt_backup_payload
 from core.cert_manager import parse_mobileprovision, parse_p12, verify_p12_matches_profile
 from core.companion import companion_bridge
 from core.config import (
     APP_VERSION,
+    CACHE_DIR,
     CERTS_DIR,
     IPA_VAULT_DIR,
     PROFILES_DIR,
@@ -52,8 +54,17 @@ from core.device_manager import (
 )
 from core.doctor import run_diagnostics
 from core.ipa_studio import inspect_ipa
+from core.jit_enabler import enable_jit_for_app, list_jit_apps
 from core.live_container import download_ecosystem_ipa, generate_device_pairing, get_zeropc_status
 from core.pipeline import ensure_fresh_apple_session, event_bus, pick_preferred_team, pipeline
+from core.repo_directory import (
+    CURATED_OPEN_SOURCE_REPOS,
+    compute_app_updates,
+    fetch_repo_catalog,
+    parse_saved_repo_urls,
+    validate_public_https_url,
+)
+from core.update_checker import check_signforge_update
 from core.vault import protect_secret, unprotect_secret
 
 router = APIRouter()
@@ -846,6 +857,255 @@ async def api_doctor_run() -> dict[str, Any]:
         return await run_diagnostics()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Diagnostics failed: {exc}")
+
+
+# --- v1.5.0: Tweak Upload (.dylib / .deb) ---
+_MAX_TWEAK_UPLOAD_BYTES = 128 * 1024 * 1024  # 128 MB
+
+
+@router.post("/api/ipa/upload-tweak")
+async def api_upload_tweak(file: UploadFile = File(...)) -> dict[str, Any]:
+    ensure_app_dirs()
+    orig_name = Path(file.filename or "tweak.dylib").name
+    low = orig_name.lower()
+    if not (low.endswith(".dylib") or low.endswith(".deb")):
+        raise HTTPException(status_code=400, detail="Only .dylib and .deb tweak payloads are supported for upload")
+    safe_name = re.sub(r"[^A-Za-z0-9._+-]", "_", orig_name)
+    tweaks_dir = TEMP_DIR / "tweaks"
+    tweaks_dir.mkdir(parents=True, exist_ok=True)
+    dst = tweaks_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+    total = 0
+    try:
+        with dst.open("wb") as out:
+            while True:
+                chunk = await file.read(1024 * 512)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_TWEAK_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Tweak file exceeds 128 MB limit")
+                out.write(chunk)
+    except HTTPException:
+        dst.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        dst.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Failed saving tweak file: {exc}")
+    return {
+        "ok": True,
+        "file_path": str(dst),
+        "file_name": orig_name,
+        "file_size_bytes": total,
+    }
+
+
+# --- v1.5.0: 1-Tap JIT Enabler (PC USB / Wi-Fi / RSD) ---
+class JitEnableRequest(BaseModel):
+    device_udid: str = Field(..., min_length=6, max_length=128)
+    bundle_id: str = Field(..., min_length=3, max_length=255)
+
+
+@router.get("/api/jit/apps/{udid}")
+async def api_jit_list_apps(udid: str) -> dict[str, Any]:
+    try:
+        return await list_jit_apps(udid)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/jit/enable")
+async def api_jit_enable(body: JitEnableRequest) -> dict[str, Any]:
+    try:
+        return await enable_jit_for_app(body.device_udid, body.bundle_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- v1.5.0: Curated Open-Source Repo Directory & Smart Update Tracker ---
+class RepoSubscribeRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=1024)
+    name: str | None = Field(default=None, max_length=128)
+
+
+class RepoDownloadRequest(BaseModel):
+    download_url: str = Field(..., min_length=8, max_length=2048)
+    app_name: str = Field(default="app", max_length=128)
+
+
+@router.get("/api/repos/directory")
+async def api_repos_directory() -> dict[str, Any]:
+    settings = db.get_settings()
+    subscribed = parse_saved_repo_urls(settings.get("repo_sources_json"))
+    return {
+        "curated": CURATED_OPEN_SOURCE_REPOS,
+        "subscribed": subscribed,
+    }
+
+
+@router.post("/api/repos/subscribe")
+async def api_repos_subscribe(body: RepoSubscribeRequest) -> dict[str, Any]:
+    try:
+        safe_url = validate_public_https_url(body.url)
+        catalog = await asyncio.to_thread(fetch_repo_catalog, safe_url)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    settings = db.get_settings()
+    subscribed = parse_saved_repo_urls(settings.get("repo_sources_json"))
+    if not any(r["url"].rstrip("/").lower() == safe_url.rstrip("/").lower() for r in subscribed):
+        subscribed.append(
+            {
+                "id": uuid.uuid4().hex[:10],
+                "name": (body.name or catalog.get("name") or "Custom Repo").strip(),
+                "url": safe_url,
+            }
+        )
+        db.update_settings({"repo_sources_json": subscribed})
+    return {"ok": True, "catalog": catalog, "subscribed": subscribed}
+
+
+@router.delete("/api/repos/subscribe")
+async def api_repos_unsubscribe(url: str = Query(..., min_length=8)) -> dict[str, Any]:
+    settings = db.get_settings()
+    subscribed = parse_saved_repo_urls(settings.get("repo_sources_json"))
+    target = url.strip().rstrip("/").lower()
+    updated = [r for r in subscribed if r["url"].rstrip("/").lower() != target]
+    db.update_settings({"repo_sources_json": updated})
+    return {"ok": True, "subscribed": updated}
+
+
+@router.get("/api/repos/catalog")
+async def api_repos_catalog() -> dict[str, Any]:
+    settings = db.get_settings()
+    subscribed = parse_saved_repo_urls(settings.get("repo_sources_json"))
+
+    async def _load_one(entry: dict[str, str]) -> dict[str, Any]:
+        try:
+            cat = await asyncio.to_thread(fetch_repo_catalog, entry["url"])
+            cat["error"] = None
+            return cat
+        except Exception as exc:
+            return {
+                "name": entry.get("name") or entry["url"],
+                "url": entry["url"],
+                "app_count": 0,
+                "apps": [],
+                "error": str(exc),
+            }
+
+    catalogs = await asyncio.gather(*(_load_one(r) for r in subscribed))
+    tracked = db.list_tracked_apps()
+    updates = compute_app_updates(tracked, list(catalogs))
+    return {
+        "catalogs": list(catalogs),
+        "updates": updates,
+        "curated": CURATED_OPEN_SOURCE_REPOS,
+    }
+
+
+@router.post("/api/repos/download-ipa")
+async def api_repos_download_ipa(body: RepoDownloadRequest) -> dict[str, Any]:
+    ensure_app_dirs()
+    try:
+        safe_url = validate_public_https_url(body.download_url)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", body.app_name or "repo_app")[:64]
+    out_path = CACHE_DIR / f"{safe_stem}_{uuid.uuid4().hex[:6]}.ipa"
+    max_bytes = 2 * 1024 * 1024 * 1024  # 2 GB
+    total = 0
+    try:
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True, max_redirects=5) as client:
+            async with client.stream("GET", safe_url, headers={"User-Agent": f"SignForge/{APP_VERSION}"}) as resp:
+                resp.raise_for_status()
+                validate_public_https_url(str(resp.url))
+                with out_path.open("wb") as f:
+                    async for chunk in resp.aiter_bytes(1024 * 512):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError("Downloaded IPA exceeds 2 GB safety limit")
+                        f.write(chunk)
+        meta = await asyncio.to_thread(inspect_ipa, out_path)
+        return {"ok": True, "file_path": str(out_path), "ipa": meta}
+    except Exception as exc:
+        out_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Failed downloading repo IPA: {exc}")
+
+
+# --- v1.5.0: Encrypted Profile Backup & Restore (.sfbak) ---
+class BackupExportRequest(BaseModel):
+    passphrase: str = Field(..., min_length=6, max_length=256)
+
+
+class BackupImportRequest(BaseModel):
+    passphrase: str = Field(..., min_length=1, max_length=256)
+    envelope: dict[str, Any]
+
+
+@router.post("/api/backup/export")
+async def api_backup_export(body: BackupExportRequest) -> dict[str, Any]:
+    try:
+        settings = db.get_settings()
+        payload = {
+            "app_version": APP_VERSION,
+            "settings": {
+                "auto_refresh_enabled": settings.get("auto_refresh_enabled", True),
+                "refresh_threshold_hours": settings.get("refresh_threshold_hours", 48),
+                "check_interval_seconds": settings.get("check_interval_seconds", 1800),
+                "notify_on_refresh": settings.get("notify_on_refresh", True),
+                "notify_low_expiry_hours": settings.get("notify_low_expiry_hours", 24),
+                "wifi_silent_refresh": settings.get("wifi_silent_refresh", True),
+                "anisette_url": settings.get("anisette_url"),
+                "anisette_servers": settings.get("anisette_servers"),
+                "language": settings.get("language", "en"),
+            },
+            "repo_sources": parse_saved_repo_urls(settings.get("repo_sources_json")),
+        }
+        envelope = encrypt_backup_payload(payload, body.passphrase)
+        return {"ok": True, "filename": f"SignForge-Backup-v{APP_VERSION}.sfbak", "envelope": envelope}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/backup/import")
+async def api_backup_import(body: BackupImportRequest) -> dict[str, Any]:
+    try:
+        restored = decrypt_backup_payload(body.envelope, body.passphrase)
+        patch: dict[str, Any] = {}
+        raw_settings = restored.get("settings")
+        if isinstance(raw_settings, dict):
+            allowed = {
+                "auto_refresh_enabled",
+                "refresh_threshold_hours",
+                "check_interval_seconds",
+                "notify_on_refresh",
+                "notify_low_expiry_hours",
+                "wifi_silent_refresh",
+                "anisette_url",
+                "anisette_servers",
+                "language",
+            }
+            for k, v in raw_settings.items():
+                if k in allowed and v is not None:
+                    patch[k] = v
+        raw_repos = restored.get("repo_sources")
+        if isinstance(raw_repos, list):
+            valid_repos = [
+                r
+                for r in raw_repos
+                if isinstance(r, dict) and isinstance(r.get("url"), str) and r["url"].startswith("https://")
+            ]
+            if valid_repos:
+                patch["repo_sources_json"] = valid_repos
+        updated = db.update_settings(patch) if patch else db.get_settings()
+        return {"ok": True, "restored_keys": sorted(patch.keys()), "settings": updated}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --- v1.5.0: In-App Release Update Checker ---
+@router.get("/api/app/check-update")
+async def api_app_check_update(force: bool = False) -> dict[str, Any]:
+    return await asyncio.to_thread(check_signforge_update, APP_VERSION, force=force)
 
 
 @router.get("/api/anisette/probe")

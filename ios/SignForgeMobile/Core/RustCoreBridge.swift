@@ -247,7 +247,8 @@ final class RustCoreBridge {
         enableFileSharing: Bool,
         removeSupportedDevices: Bool,
         stripPlugins: Bool,
-        stripWatch: Bool
+        stripWatch: Bool,
+        injectTweakPaths: [String] = []
     ) async -> RustPatchIpaResult {
         var payload: [String: Any] = [
             "source_path": sourcePath,
@@ -257,6 +258,9 @@ final class RustCoreBridge {
             "strip_plugins": stripPlugins,
             "strip_watch": stripWatch
         ]
+        if !injectTweakPaths.isEmpty {
+            payload["inject_tweak_paths"] = injectTweakPaths
+        }
         if let dn = displayName, !dn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             payload["display_name"] = dn.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -307,6 +311,22 @@ final class RustCoreBridge {
                 self.consumeCString(sf_probe_anisette(cStr))
             }
             return self.decodeJSON(raw, as: RustAnisetteProbeEnvelope.self)?.servers ?? []
+        }.value
+    }
+
+    // MARK: - v1.5.0 On-Device Zero-PC Hardware JIT Enabler (CoreDeviceProxy RSD + debugproxy)
+
+    func enableJit(pairingPath: String, deviceIp: String, bundleId: String) async -> RustJitEnableResult {
+        await Task.detached(priority: .userInitiated) {
+            let raw = pairingPath.withCString { pPtr in
+                deviceIp.withCString { ipPtr in
+                    bundleId.withCString { bPtr in
+                        self.consumeCString(sf_enable_jit(pPtr, ipPtr, bPtr))
+                    }
+                }
+            }
+            return self.decodeJSON(raw, as: RustJitEnableResult.self)
+                ?? RustJitEnableResult(ok: false, bundleId: bundleId, pid: nil, method: nil, detail: nil, error: "Failed to parse JIT response JSON")
         }.value
     }
 }

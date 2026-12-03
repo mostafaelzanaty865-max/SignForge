@@ -1,4 +1,4 @@
-name: CI & Windows Release
+name: CI & Cross-Platform Release
 
 on:
   push:
@@ -12,10 +12,27 @@ permissions:
 
 jobs:
   verify:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows x64
+          - os: macos-latest
+            name: macOS Apple Silicon
+          - os: ubuntu-latest
+            name: Linux x64
+    name: Verify (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system libraries
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v5
@@ -32,18 +49,24 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo & rcodesign
+      - name: Cache Cargo (src-tauri + mobile-core)
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: |
+            src-tauri
+            mobile-core
 
       - name: Install backend dependencies
         working-directory: backend
         run: uv sync --dev --locked
 
-      - name: Run backend test suite
+      - name: Run full backend test suite
         working-directory: backend
-        run: uv run pytest tests/test_engine.py -v
+        run: uv run pytest tests/ -v
+
+      - name: Run mobile-core Rust unit tests
+        working-directory: mobile-core
+        run: cargo test -- --nocapture
 
       - name: Build React + TypeScript frontend
         working-directory: frontend
@@ -55,7 +78,7 @@ jobs:
         working-directory: src-tauri
         run: cargo check
 
-  release:
+  release-windows:
     needs: verify
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
@@ -117,8 +140,107 @@ jobs:
           & (Join-Path $bundle "bin/rcodesign.exe") --version
           if ($LASTEXITCODE -ne 0) { throw "rcodesign.exe failed smoke check" }
 
-      - name: Upload GitHub Release artifact
+      - name: Upload Windows Release artifact
         uses: softprops/action-gh-release@v2
         with:
           files: release/SignForge-*.zip
+          generate_release_notes: true
+
+  release-unix:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: macOS-arm64
+            cache_key: rcodesign-macos-0.29.0
+          - os: ubuntu-latest
+            arch: Linux-x64
+            cache_key: rcodesign-linux-0.29.0
+    name: Release (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system libraries
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Cache apple-codesign binary
+        id: cache-rcodesign
+        uses: actions/cache@v4
+        with:
+          path: bin
+          key: ${{ matrix.cache_key }}
+
+      - name: Install apple-codesign (rcodesign)
+        if: steps.cache-rcodesign.outputs.cache-hit != 'true'
+        run: cargo install apple-codesign --version 0.29.0 --root bin
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build standalone backend engine (PyInstaller)
+        working-directory: backend
+        run: |
+          uv sync --dev --locked
+          uv run pyinstaller --noconfirm --clean --onedir --name signforge-engine \
+            --add-data "core/certs:core/certs" \
+            --add-data "../frontend/dist:frontend_dist" \
+            --collect-all pymobiledevice3 \
+            main.py
+
+      - name: Build Tauri release shell
+        working-directory: src-tauri
+        run: cargo build --release
+
+      - name: Package portable Unix archive
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          BUNDLE="release/SignForge-${{ matrix.arch }}"
+          mkdir -p "$BUNDLE/bin" "$BUNDLE/engine"
+          cp "src-tauri/target/release/signforge" "$BUNDLE/signforge"
+          chmod +x "$BUNDLE/signforge"
+          cp "bin/bin/rcodesign" "$BUNDLE/bin/rcodesign"
+          chmod +x "$BUNDLE/bin/rcodesign"
+          cp -R "backend/dist/signforge-engine/." "$BUNDLE/engine/"
+          cp LICENSE README.md "$BUNDLE/"
+          "$BUNDLE/bin/rcodesign" --version
+          tar -czf "release/SignForge-v${TAG}-${{ matrix.arch }}-Portable.tar.gz" -C release "SignForge-${{ matrix.arch }}"
+
+      - name: Upload Unix Release artifact
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/SignForge-*-Portable.tar.gz
           generate_release_notes: true

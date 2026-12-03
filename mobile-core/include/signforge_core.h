@@ -93,6 +93,12 @@ char *sf_cancel_job(const char *job_id);
 char *sf_clear_credentials_cache(const char *apple_id);
 
 /**
+ * Arm hardware JIT (CS_DEBUGGED) on-device over LocalDevVPN via CoreDeviceProxy RSD + debugproxy.
+ * Caller must release the returned pointer with sf_free_string().
+ */
+char *sf_enable_jit(const char *pairing_path, const char *device_ip, const char *bundle_id);
+
+/**
  * Free a string previously returned by any sf_* function.
  */
 void sf_free_string(char *ptr);

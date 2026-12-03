@@ -59,7 +59,9 @@ export function WorkbenchView({
   onNavigateTab,
 }: WorkbenchViewProps) {
   const t = getCopy(lang)
+  const isAr = lang === 'ar'
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const tweakInputRef = useRef<HTMLInputElement | null>(null)
   const logsEndRef = useRef<HTMLDivElement | null>(null)
   const dragDepthRef = useRef(0)
 
@@ -67,6 +69,8 @@ export function WorkbenchView({
   const [localPath, setLocalPath] = useState('')
   const [inspecting, setInspecting] = useState(false)
   const [inspectError, setInspectError] = useState<string | null>(null)
+  const [uploadingTweak, setUploadingTweak] = useState(false)
+  const [tweakError, setTweakError] = useState<string | null>(null)
 
   const [showPatch, setShowPatch] = useState(false)
 
@@ -507,6 +511,94 @@ export function WorkbenchView({
                           <span>{opt.label}</span>
                         </label>
                       ))}
+                    </div>
+
+                    {/* v1.5.0: Mach-O Tweak Injector (.dylib / .deb) */}
+                    <div className="pt-2 border-t border-[rgba(237,237,237,0.06)] flex flex-col gap-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-[13px] font-medium text-[#ededed]">
+                            {isAr
+                              ? 'حقن تويكات Mach-O (.dylib / .deb)'
+                              : 'Mach-O Tweak Injector (.dylib / .deb)'}
+                          </div>
+                          <div className="text-[11.5px] text-[#85858b]">
+                            {isAr
+                              ? 'يفك ملفات .deb ويحقن LC_LOAD_DYLIB تلقائياً داخل التطبيق ويعيد توقيعه'
+                              : 'Unpacks .deb archives, injects LC_LOAD_DYLIB directly into ARM64 Mach-O, and re-signs'}
+                          </div>
+                        </div>
+                        <input
+                          ref={tweakInputRef}
+                          type="file"
+                          accept=".dylib,.deb"
+                          className="sr-only"
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0]
+                            e.target.value = ''
+                            if (!f) return
+                            setUploadingTweak(true)
+                            setTweakError(null)
+                            try {
+                              const res = await api.uploadTweak(f)
+                              const existing = patch.inject_dylibs || []
+                              setPatch({
+                                ...patch,
+                                inject_dylibs: [...existing, res.file_path],
+                              })
+                            } catch (err) {
+                              setTweakError(err instanceof Error ? err.message : String(err))
+                            } finally {
+                              setUploadingTweak(false)
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={uploadingTweak}
+                          onClick={() => tweakInputRef.current?.click()}
+                          className="sf-btn-secondary h-8 px-3 text-[12px] flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Upload size={13} />
+                          <span>
+                            {uploadingTweak
+                              ? isAr
+                                ? 'جاري الرفع...'
+                                : 'Uploading...'
+                              : isAr
+                                ? 'إضافة .dylib / .deb'
+                                : 'Add .dylib / .deb'}
+                          </span>
+                        </button>
+                      </div>
+                      {tweakError && <div className="text-[12px] text-[#e5484d]">{tweakError}</div>}
+                      {(patch.inject_dylibs || []).length > 0 && (
+                        <div className="flex flex-wrap gap-2">
+                          {(patch.inject_dylibs || []).map((tp) => {
+                            const fname = tp.split(/[\\/]/).pop() || tp
+                            return (
+                              <span
+                                key={tp}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[7px] bg-[#141415] border border-[#3b82f6]/40 text-[12px] font-mono-tabular text-[#ededed]"
+                              >
+                                <span dir="ltr">{fname}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPatch({
+                                      ...patch,
+                                      inject_dylibs: (patch.inject_dylibs || []).filter((x) => x !== tp),
+                                    })
+                                  }
+                                  className="text-[#85858b] hover:text-[#e5484d] cursor-pointer"
+                                >
+                                  <X size={12} />
+                                </button>
+                              </span>
+                            )
+                          })}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}

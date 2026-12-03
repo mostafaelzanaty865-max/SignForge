@@ -1,8 +1,18 @@
-import { useCallback, useEffect, useState } from 'react'
-import { AlertTriangle, CheckCircle2, ExternalLink, RefreshCw, XCircle } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  AlertTriangle,
+  ArrowUpCircle,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Lock,
+  RefreshCw,
+  Upload,
+  XCircle,
+} from 'lucide-react'
 import { api } from '../api'
 import { getCopy } from '../i18n'
-import type { DoctorReport, Lang } from '../types'
+import type { AppUpdateInfo, DoctorReport, Lang } from '../types'
 
 interface DoctorViewProps {
   lang: Lang
@@ -13,10 +23,23 @@ interface DoctorViewProps {
 
 export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteChanged }: DoctorViewProps) {
   const t = getCopy(lang)
+  const isAr = lang === 'ar'
+  const tr = (ar: string, en: string) => (isAr ? ar : en)
+
   const [report, setReport] = useState<DoctorReport | null>(null)
   const [running, setRunning] = useState(false)
   const [selectingUrl, setSelectingUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  // v1.5.0: In-App Release Update Checker
+  const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+
+  // v1.5.0: Encrypted .sfbak Backup & Restore
+  const [backupPass, setBackupPass] = useState('')
+  const [backupBusy, setBackupBusy] = useState(false)
+  const [backupMsg, setBackupMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const restoreInputRef = useRef<HTMLInputElement | null>(null)
 
   const runCheck = useCallback(async () => {
     setRunning(true)
@@ -31,10 +54,87 @@ export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteC
     }
   }, [])
 
+  const checkReleaseUpdate = useCallback(async (force = false) => {
+    setCheckingUpdate(true)
+    try {
+      const res = await api.checkAppUpdate(force)
+      setAppUpdate(res)
+    } catch {
+      // Non-fatal offline check
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }, [])
+
   useEffect(() => {
     if (!engineOnline) return
     runCheck()
-  }, [runCheck, engineOnline])
+    checkReleaseUpdate(false)
+  }, [runCheck, checkReleaseUpdate, engineOnline])
+
+  async function handleExportBackup() {
+    if (backupPass.trim().length < 6) {
+      setBackupMsg({
+        ok: false,
+        text: tr('كلمة مرور النسخة الاحتياطية يجب ألا تقل عن 6 أحرف', 'Passphrase must be at least 6 characters'),
+      })
+      return
+    }
+    setBackupBusy(true)
+    setBackupMsg(null)
+    try {
+      const res = await api.exportBackup(backupPass.trim())
+      const blob = new Blob([JSON.stringify(res.envelope, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = res.filename || 'SignForge-Backup.sfbak'
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      setBackupMsg({
+        ok: true,
+        text: tr(
+          `تم تصدير النسخة المشفّرة (${res.filename}) بنجاح — بدون كلمات مرور Apple ID`,
+          `Encrypted backup exported (${res.filename}) — Apple ID passwords excluded`,
+        ),
+      })
+    } catch (err) {
+      setBackupMsg({ ok: false, text: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setBackupBusy(false)
+    }
+  }
+
+  async function handleImportBackup(file: File) {
+    if (!backupPass.trim()) {
+      setBackupMsg({
+        ok: false,
+        text: tr('أدخل كلمة مرور النسخة الاحتياطية أولاً قبل الاستيراد', 'Enter the backup passphrase before importing'),
+      })
+      return
+    }
+    setBackupBusy(true)
+    setBackupMsg(null)
+    try {
+      const text = await file.text()
+      const envelope = JSON.parse(text)
+      const res = await api.importBackup(backupPass.trim(), envelope)
+      await onAnisetteChanged()
+      setBackupMsg({
+        ok: true,
+        text: tr(
+          `تمت استعادة الإعدادات والسورسات بنجاح (${res.restored_keys.length} عنصر)`,
+          `Restored settings and repos successfully (${res.restored_keys.length} fields)`,
+        ),
+      })
+    } catch (err) {
+      setBackupMsg({ ok: false, text: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setBackupBusy(false)
+    }
+  }
 
   async function handleSelectAnisette(url: string) {
     setSelectingUrl(url)
@@ -217,6 +317,147 @@ export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteC
               })}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      {/* v1.5.0: 60-Second Onboarding Checklist + In-App Release Update Checker */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="sf-card p-5 flex flex-col gap-3">
+          <div className="text-[15px] font-medium text-[#ededed]">
+            {tr('معالج الإعداد السريع (60 ثانية)', '60-Second Quick-Start Checklist')}
+          </div>
+          <div className="flex flex-col gap-2 text-[13px] text-[#a1a1a6]">
+            {[
+              {
+                ok: Boolean(report?.checks.some((c) => c.id === 'signer' && c.status === 'ok')),
+                text: tr('1. محرك التوقيع الأصلي rcodesign + شهادات Apple WWDR G3', '1. Native rcodesign signer & Apple WWDR G3 certs'),
+              },
+              {
+                ok: Boolean(report?.checks.some((c) => c.id === 'anisette' && c.status === 'ok')),
+                text: tr('2. هوية Private Anisette v3 الخاصة بالجهاز', '2. Per-PC Private Anisette v3 identity'),
+              },
+              {
+                ok: Boolean(report?.checks.some((c) => (c.id === 'usbmuxd' || c.id === 'drivers') && c.status === 'ok')),
+                text: tr('3. تعريفات Apple Mobile Device واقتران الآيفون', '3. Apple Mobile Device drivers & iPhone pairing'),
+              },
+              {
+                ok: true,
+                text: tr('4. تثبيت SignForge-AllInOne لتفعيل الحاوية + Multi-App + Zero-PC', '4. Install SignForge-AllInOne for Multi-App Container & Zero-PC'),
+              },
+            ].map((step, i) => (
+              <div key={i} className="flex items-center gap-2.5 p-2 rounded-[8px] bg-[#141415] border border-[rgba(237,237,237,0.06)]">
+                <CheckCircle2 size={15} className={step.ok ? 'text-[#4cc38a] shrink-0' : 'text-[#85858b] shrink-0'} />
+                <span>{step.text}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* In-App Release Update Checker + Encrypted Backup */}
+        <div className="flex flex-col gap-4">
+          <div className="sf-card p-5 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <ArrowUpCircle size={16} className={appUpdate?.update_available ? 'text-[#3b82f6]' : 'text-[#4cc38a]'} />
+                <span className="text-[14.5px] font-medium text-[#ededed]">
+                  {tr('تحديثات SignForge', 'SignForge Release Updates')}
+                </span>
+              </div>
+              <div className="text-[12.5px] text-[#a1a1a6] mt-1">
+                {appUpdate?.update_available
+                  ? tr(
+                      `يتوفر إصدار جديد v${appUpdate.latest_version} (الحالي v${appUpdate.current_version})`,
+                      `New release v${appUpdate.latest_version} available (current v${appUpdate.current_version})`,
+                    )
+                  : tr(
+                      `أنت على أحدث إصدار (v${appUpdate?.current_version || '1.5.0'})`,
+                      `You are up to date (v${appUpdate?.current_version || '1.5.0'})`,
+                    )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {appUpdate?.update_available && (
+                <a
+                  href={appUpdate.release_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="sf-btn-primary h-8 px-3 text-[12px] inline-flex items-center gap-1.5"
+                >
+                  <ExternalLink size={12} />
+                  <span>{tr('تحميل', 'Download')}</span>
+                </a>
+              )}
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={() => checkReleaseUpdate(true)}
+                className="sf-btn-secondary h-8 px-3 text-[12px] cursor-pointer"
+              >
+                {checkingUpdate ? '...' : tr('فحص', 'Check')}
+              </button>
+            </div>
+          </div>
+
+          <div className="sf-card p-5 flex flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <Lock size={15} className="text-[#3b82f6]" />
+              <span className="text-[14.5px] font-medium text-[#ededed]">
+                {tr('نسخ احتياطي مشفّر للإعدادات (.sfbak)', 'Encrypted Profile Backup (.sfbak)')}
+              </span>
+            </div>
+            <p className="text-[12px] text-[#85858b]">
+              {tr(
+                'تشفير AES-256-GCM لحفظ واستعادة السورسات وسياسة الدرع وسيرفرات Anisette بأمان (لا يتضمن كلمات المرور)',
+                'AES-256-GCM + PBKDF2-SHA256 encrypted export/import for repos, Shield policy & Anisette mirrors (passwords excluded)',
+              )}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="password"
+                value={backupPass}
+                onChange={(e) => setBackupPass(e.target.value)}
+                placeholder={tr('كلمة مرور التشفير (6+ أحرف)', 'Backup passphrase (6+ chars)')}
+                className="sf-input flex-1 min-w-[180px] h-9 px-3 text-[13px]"
+              />
+              <button
+                type="button"
+                disabled={backupBusy}
+                onClick={handleExportBackup}
+                className="sf-btn-secondary h-9 px-3 text-[12.5px] flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download size={13} />
+                <span>{tr('تصدير', 'Export')}</span>
+              </button>
+              <input
+                ref={restoreInputRef}
+                type="file"
+                accept=".sfbak,.json"
+                className="sr-only"
+                onChange={(e) => {
+                  const f = e.target.files?.[0]
+                  e.target.value = ''
+                  if (f) handleImportBackup(f)
+                }}
+              />
+              <button
+                type="button"
+                disabled={backupBusy}
+                onClick={() => restoreInputRef.current?.click()}
+                className="sf-btn-secondary h-9 px-3 text-[12.5px] flex items-center gap-1.5 cursor-pointer"
+              >
+                <Upload size={13} />
+                <span>{tr('استعادة', 'Restore')}</span>
+              </button>
+            </div>
+            {backupMsg && (
+              <div
+                className="text-[12px]"
+                style={{ color: backupMsg.ok ? '#4cc38a' : '#e5484d' }}
+              >
+                {backupMsg.text}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

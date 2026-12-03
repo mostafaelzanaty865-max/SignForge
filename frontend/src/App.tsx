@@ -4,6 +4,7 @@ import { api, WS_URL } from './api'
 import { AccountsCertsView } from './components/AccountsCertsView'
 import { DevicesView } from './components/DevicesView'
 import { DoctorView } from './components/DoctorView'
+import { ReposJitView } from './components/ReposJitView'
 import { ShieldView } from './components/ShieldView'
 import { Sidebar } from './components/Sidebar'
 import { WorkbenchView } from './components/WorkbenchView'
@@ -39,7 +40,7 @@ export default function App() {
   })
   const [activeTab, setActiveTab] = useState<NavTab>('workbench')
   const [engineOnline, setEngineOnline] = useState(false)
-  const [engineVersion, setEngineVersion] = useState('1.4.0')
+  const [engineVersion, setEngineVersion] = useState('1.5.0')
   const [bootChecked, setBootChecked] = useState(false)
   const [devices, setDevices] = useState<DeviceInfo[]>([])
   const [accounts, setAccounts] = useState<AppleAccount[]>([])
@@ -393,6 +394,18 @@ export default function App() {
 
             {activeTab === 'shield' && (
               <ShieldView lang={lang} shield={shield} onReload={reloadShield} />
+            )}
+
+            {activeTab === 'repos' && (
+              <ReposJitView
+                lang={lang}
+                devices={devices}
+                engineOnline={engineOnline}
+                onOpenIpaInWorkbench={(ipa) => {
+                  applyIpaWithDefaults(ipa)
+                  setActiveTab('workbench')
+                }}
+              />
             )}
 
             {activeTab === 'devices' && (
