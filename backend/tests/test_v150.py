@@ -208,7 +208,7 @@ def test_v200_version_and_deb_xz_extraction():
     from core.jit_enabler import ensure_ddi_mounted, mount_ddi_for_device
     import inspect
 
-    assert APP_VERSION == "2.0.1"
+    assert APP_VERSION == "2.0.2"
     assert inspect.iscoroutinefunction(ensure_ddi_mounted)
     assert inspect.iscoroutinefunction(mount_ddi_for_device)
 

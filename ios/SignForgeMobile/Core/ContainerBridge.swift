@@ -10,6 +10,22 @@ import UIKit
 /// Supports LiveProcess.appex Simultaneous Multi-App Multitask, Shared App Group conversion, JIT-less ZSign,
 /// and Tier-1 native notification hooks.
 enum ContainerBridge {
+    /// Set right before relaunching into LiveContainer's Multi-App Host UI so `AppStore.handleIncomingURL`
+    /// never intercepts the dying process's `__PayloadURL` and accidentally forces Single-App mode!
+    static var isRelaunchingToHost: Bool = false
+
+    /// Reads the host container's primary URL scheme (`NSUserDefaults.lcAppUrlScheme`, i.e. `CFBundleURLTypes[0]`).
+    static var hostUrlScheme: String {
+        let sel = NSSelectorFromString("lcAppUrlScheme")
+        if UserDefaults.responds(to: sel),
+           let unmanaged = UserDefaults.perform(sel),
+           let s = unmanaged.takeUnretainedValue() as? String,
+           !s.isEmpty, s != "liveprocess" {
+            return s
+        }
+        return "signforge"
+    }
+
     /// Returns true when SignForge Mobile is running inside SignForge-AllInOne (LiveContainer host).
     static var isRunningInsideContainer: Bool {
         let env = ProcessInfo.processInfo.environment
@@ -187,6 +203,7 @@ enum ContainerBridge {
         if let hostUD = hostUserDefaults() {
             hostUD.set(true, forKey: "LCLaunchMultitaskMaximized")
             hostUD.set(true, forKey: "LCSharePrivateDataWithLiveProcess")
+            hostUD.set(true, forKey: "LCSwitchAppWithoutAsking")
             hostUD.synchronize()
         }
         UserDefaults.standard.set(true, forKey: "LCLaunchMultitaskMaximized")
@@ -333,14 +350,14 @@ enum ContainerBridge {
     /// and Tier-3 `ntfy` APNs `Click:` headers!
     static func buildLiveContainerLaunchURL(folderName: String, dataUUID: String?) -> String {
         var comps = URLComponents()
-        comps.scheme = "signforge"
+        comps.scheme = hostUrlScheme
         comps.host = "livecontainer-launch"
         var queryItems = [URLQueryItem(name: "bundle-name", value: folderName)]
         if let uuid = dataUUID, !uuid.isEmpty {
             queryItems.append(URLQueryItem(name: "container-folder-name", value: uuid))
         }
         comps.queryItems = queryItems
-        return comps.url?.absoluteString ?? "signforge://livecontainer-launch"
+        return comps.url?.absoluteString ?? "\(hostUrlScheme)://livecontainer-launch"
     }
 
     // MARK: - Unified Container Apps Launchpad
@@ -784,11 +801,15 @@ enum ContainerBridge {
         UserDefaults.standard.synchronize()
     }
 
-    /// Relaunches the host LiveContainer process (optionally delivering a `__PayloadURL` like a local `.ipa` or `signforge://install?url=...`).
+    /// Relaunches the host LiveContainer process (optionally delivering a `__PayloadURL` like a local `.ipa` or `signforge://livecontainer-launch?...`).
     private static func relaunchHostContainer(payloadURL: URL?, classicMode: UInt) {
         guard isRunningInsideContainer else { return }
+        isRelaunchingToHost = true
 
-        // 1. Optional FrontBoard __PayloadURL handoff (for direct local IPA or URL install into Container)
+        // 1. FrontBoard __PayloadURL handoff — match LCSharedUtils.m's 2-call pattern (`tries = 2`):
+        //    Call #1 triggers completion -> SIGKILL on the current SignForge Mobile process;
+        //    Call #2 (queued right behind it in FrontBoard) cold-boots LiveContainer's Multi-App Host UI
+        //    and delivers `__PayloadURL` cleanly to `LCTabView.onOpenURL` -> `LCUtils.launchMultitaskGuestApp`!
         if let payloadURL = payloadURL,
            let hostBundleId = hostMainBundle()?.bundleIdentifier,
            let wsClass = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
@@ -813,9 +834,12 @@ enum ContainerBridge {
                     }
                     withExtendedLifetime(block) {
                         let blockObj = unsafeBitCast(block, to: AnyObject.self)
+                        // Queue 2 FrontBoard launches back-to-back (matching LCSharedUtils.m `tries = 2`):
+                        // Call #1 terminates this SignForge Mobile process; Call #2 cold-boots LiveContainer Host with __PayloadURL!
+                        fn(workspace, openSel, hostBundleId as NSString, config, blockObj)
                         fn(workspace, openSel, hostBundleId as NSString, config, blockObj)
                     }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         Darwin.raise(SIGKILL)
                     }
                     return

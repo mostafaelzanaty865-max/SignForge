@@ -40,7 +40,7 @@ export default function App() {
   })
   const [activeTab, setActiveTab] = useState<NavTab>('workbench')
   const [engineOnline, setEngineOnline] = useState(false)
-  const [engineVersion, setEngineVersion] = useState('2.0.1')
+  const [engineVersion, setEngineVersion] = useState('2.0.2')
   const [bootChecked, setBootChecked] = useState(false)
   const [devices, setDevices] = useState<DeviceInfo[]>([])
   const [accounts, setAccounts] = useState<AppleAccount[]>([])

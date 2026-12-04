@@ -894,8 +894,10 @@ final class AppStore: ObservableObject {
     // MARK: - Deep Links & Incoming Files
 
     func handleIncomingURL(_ url: URL) {
+        // Ignore self-delivered __PayloadURL while SignForge Mobile is terminating to cold-boot LiveContainer Host!
+        guard !ContainerBridge.isRelaunchingToHost else { return }
         let scheme = url.scheme?.lowercased() ?? ""
-        if scheme == "signforge" || scheme == "sidestore" {
+        if scheme == "signforge" || scheme == "sidestore" || scheme == "livecontainer" {
             let host = (url.host ?? "").lowercased()
             if host == "livecontainer-launch" {
                 if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -903,7 +905,11 @@ final class AppStore: ObservableObject {
                     let bundleName = items.first(where: { $0.name == "bundle-name" })?.value
                     let containerName = items.first(where: { $0.name == "container-folder-name" })?.value
                     if let folder = bundleName, !folder.isEmpty {
-                        ContainerBridge.launchContainerApp(folderName: folder, dataUUID: containerName)
+                        if ContainerBridge.isLiveProcessInstalled && ContainerBridge.isGlobalMultitaskEnabled {
+                            ContainerBridge.launchContainerAppInMultitask(folderName: folder, dataUUID: containerName)
+                        } else {
+                            ContainerBridge.launchContainerApp(folderName: folder, dataUUID: containerName)
+                        }
                         return
                     }
                 }

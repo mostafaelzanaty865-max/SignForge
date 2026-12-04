@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [2.0.2] - 2026-12-04
+
+### Fixed
+- **LiveProcess Multi-App Relaunch Race & Primary URL Scheme (`CFBundleURLTypes[0]`):**
+  - Fixed a race condition where `ContainerBridge.relaunchHostContainer(payloadURL:)` delivered `signforge://livecontainer-launch?...` back into the still-running `SignForge Mobile` process (`AppStore.handleIncomingURL`) before `SIGKILL`, which accidentally fell back to single-app mode. Added `ContainerBridge.isRelaunchingToHost` guard + matched `LCSharedUtils.m`'s 2-call FrontBoard relaunch pattern (`tries = 2`) so the fresh process cold-boots directly into LiveContainer's Multi-App Host UI (`LiveProcess.appex` Virtual Windows + Dock).
+  - Placed `"signforge"` at `CFBundleURLTypes[0]` in `SignForge-AllInOne.ipa` (`ios-build.yml`) so LiveContainer's `NSUserDefaults.lcAppUrlScheme` and `TweakLoader` natively recognize `signforge://livecontainer-launch?...` Home Screen icons when switching between 2+ running Container apps (e.g. Music + Instagram) without closing SignForge.
+
+---
+
 ## [2.0.1] - 2026-12-04
 
 ### Fixed
