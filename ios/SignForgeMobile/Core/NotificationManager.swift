@@ -35,7 +35,11 @@ final class SignForgeNotificationDelegate: NSObject, UNUserNotificationCenterDel
 
         if let target = target {
             Task { @MainActor in
-                ContainerBridge.launchContainerApp(folderName: target.folder, dataUUID: target.uuid)
+                if ContainerBridge.isLiveProcessInstalled && ContainerBridge.isGlobalMultitaskEnabled {
+                    ContainerBridge.launchContainerAppInMultitask(folderName: target.folder, dataUUID: target.uuid)
+                } else {
+                    ContainerBridge.launchContainerApp(folderName: target.folder, dataUUID: target.uuid)
+                }
             }
         }
     }
@@ -65,7 +69,11 @@ final class SignForgeNotificationDelegate: NSObject, UNUserNotificationCenterDel
 
             if ready {
                 Task { @MainActor in
-                    ContainerBridge.launchContainerApp(folderName: folder, dataUUID: uuid)
+                    if ContainerBridge.isLiveProcessInstalled && ContainerBridge.isGlobalMultitaskEnabled {
+                        ContainerBridge.launchContainerAppInMultitask(folderName: folder, dataUUID: uuid)
+                    } else {
+                        ContainerBridge.launchContainerApp(folderName: folder, dataUUID: uuid)
+                    }
                 }
             }
         }
@@ -162,10 +170,28 @@ actor NtfyRelayService {
         guard let msg = ev.message, !msg.isEmpty else { return }
         let content = UNMutableNotificationContent()
         content.title = (ev.title?.isEmpty == false) ? "\(app.displayName) · \(ev.title!)" : app.displayName
+        content.subtitle = app.displayName
         content.body = msg
         content.sound = .default
+        content.threadIdentifier = "sf_container_\(app.folderName)"
         if #available(iOS 15.0, *) {
             content.interruptionLevel = (ev.priority ?? 3) >= 4 ? .timeSensitive : .active
+        }
+        // Attach the guest app's actual uncrushed PNG icon as a rich notification thumbnail
+        // (zero special entitlements needed — works 100% on Free Apple IDs!)
+        if let iconData = app.iconData, !iconData.isEmpty {
+            let tmpIcon = FileManager.default.temporaryDirectory
+                .appendingPathComponent("sf_notif_icon_\(UUID().uuidString).png")
+            if (try? iconData.write(to: tmpIcon, options: .atomic)) != nil,
+               let att = try? UNNotificationAttachment(
+                   identifier: "guest_icon_\(app.folderName)",
+                   url: tmpIcon,
+                   options: [UNNotificationAttachmentOptionsTypeHintKey: "public.png"]
+               ) {
+                content.attachments = [att]
+            } else {
+                try? FileManager.default.removeItem(at: tmpIcon)
+            }
         }
         var info: [AnyHashable: Any] = ["sf_container_folder": app.folderName]
         if let uuid = app.dataUUID, !uuid.isEmpty {

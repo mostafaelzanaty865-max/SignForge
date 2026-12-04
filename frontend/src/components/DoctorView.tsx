@@ -370,8 +370,8 @@ export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteC
                       `New release v${appUpdate.latest_version} available (current v${appUpdate.current_version})`,
                     )
                   : tr(
-                      `أنت على أحدث إصدار (v${appUpdate?.current_version || '2.0.0'})`,
-                      `You are up to date (v${appUpdate?.current_version || '2.0.0'})`,
+                      `أنت على أحدث إصدار (v${appUpdate?.current_version || '2.0.1'})`,
+                      `You are up to date (v${appUpdate?.current_version || '2.0.1'})`,
                     )}
               </div>
             </div>

@@ -458,8 +458,8 @@ final class AppStore: ObservableObject {
         guard ContainerBridge.isLiveProcessInstalled else {
             showBanner(
                 l10n.t(
-                    "ميزة تعدد التطبيقات (LiveProcess) تحتاج إعادة تثبيت SignForge v1.4.0 مع تفعيل LiveProcess",
-                    "Multi-App Multitask requires SignForge v1.4.0 signed with LiveProcess.appex"
+                    "ميزة تعدد التطبيقات (LiveProcess) تحتاج إعادة تثبيت SignForge v2.0.1 مع تفعيل LiveProcess",
+                    "Multi-App Multitask requires SignForge v2.0.1 signed with LiveProcess.appex"
                 ),
                 isError: true
             )
@@ -467,6 +467,11 @@ final class AppStore: ObservableObject {
         }
         isGlobalMultitaskEnabled = true
         ContainerBridge.launchContainerAppInMultitask(app)
+    }
+
+    func openMultiAppStage() {
+        isGlobalMultitaskEnabled = true
+        ContainerBridge.openMultiAppStage()
     }
 
     func toggleGlobalMultitask(_ enabled: Bool) {

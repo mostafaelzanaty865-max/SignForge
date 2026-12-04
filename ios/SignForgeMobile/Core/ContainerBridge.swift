@@ -174,20 +174,23 @@ enum ContainerBridge {
     }
 
     /// Configures LiveContainer's shared Multitask defaults for the smoothest simultaneous multi-app experience
-    /// (Virtual Window stage, bottom switcher bar, multiple apps on stage, auto-restart terminated processes).
+    /// (Full-screen Virtual Window stage, bottom switcher bar, multiple apps running simultaneously, auto-restart).
     static func configureOptimalMultitaskDefaults() {
         if let shared = hostSharedDefaults() {
             shared.set(0, forKey: "LCMultitaskMode") // Virtual Window (works on every iPhone + iPad)
             shared.set(true, forKey: "LCMultitaskBottomWindowBar")
-            shared.set(false, forKey: "LCMaxOneAppOnStage") // Allow 2+ apps simultaneously (Spotify + WhatsApp!)
+            shared.set(false, forKey: "LCMaxOneAppOnStage") // Allow 2+ apps simultaneously (Music + Instagram + WhatsApp!)
             shared.set(true, forKey: "LCRestartTerminatedApp")
             shared.set(true, forKey: "LCSkipTerminatedScreen")
             shared.synchronize()
         }
         if let hostUD = hostUserDefaults() {
+            hostUD.set(true, forKey: "LCLaunchMultitaskMaximized")
             hostUD.set(true, forKey: "LCSharePrivateDataWithLiveProcess")
             hostUD.synchronize()
         }
+        UserDefaults.standard.set(true, forKey: "LCLaunchMultitaskMaximized")
+        UserDefaults.standard.synchronize()
     }
 
     /// Updates per-app `MultitaskSpecified` in `LCAppInfo.plist` (0 = Default, 1 = Off, 2 = Always Multitask).
@@ -293,15 +296,37 @@ enum ContainerBridge {
         }
     }
 
-    /// Launches a Container app inside LiveContainer's Multi-App Multitask window so 2+ apps
-    /// (e.g. Spotify + WhatsApp) stay running at the exact same time!
+    /// Launches a Container app inside LiveContainer's REAL Multi-App Multitask stage (`LiveProcess.appex`)
+    /// so 2+ apps (e.g. Music/Spotify + Instagram + WhatsApp) run simultaneously in separate processes
+    /// without ever replacing the host or force-closing SignForge!
     @MainActor
     static func launchContainerAppInMultitask(_ app: ContainerAppItem) {
         isGlobalMultitaskEnabled = true
         _ = setAppMultitaskMode(for: app, mode: 2)
-        // LiveContainer boots Multitask windows from its main host launcher UI when LCLaunchInMultitaskMode is active
-        // and selected points to the requested app (or launches directly into Virtual Window stage).
-        launchContainerApp(folderName: app.folderName, dataUUID: app.dataUUID, classicMode: app.classicMode)
+        // CRITICAL (v2.0.1): Clear `selected` & `LCOpenSideStore` so LCBootstrap boots LiveContainer's
+        // real Multitask Host UI (LCTabView + VirtualWindowsHostView + MultitaskDock) instead of
+        // single-app process replacement, and deliver `signforge://livecontainer-launch?...` via
+        // FrontBoard `__PayloadURL` so LCAppListView spawns the app directly inside `LiveProcess.appex`!
+        clearHostSelectedApp()
+        let urlStr = buildLiveContainerLaunchURL(folderName: app.folderName, dataUUID: app.dataUUID)
+        relaunchHostContainer(payloadURL: URL(string: urlStr), classicMode: 0)
+    }
+
+    /// Launches a Container app by folderName + optional dataUUID into Multitask stage (used by notification taps).
+    @MainActor
+    static func launchContainerAppInMultitask(folderName: String, dataUUID: String?) {
+        isGlobalMultitaskEnabled = true
+        clearHostSelectedApp()
+        let urlStr = buildLiveContainerLaunchURL(folderName: folderName, dataUUID: dataUUID)
+        relaunchHostContainer(payloadURL: URL(string: urlStr), classicMode: 0)
+    }
+
+    /// Opens LiveContainer's Multi-App Stage with Global Multitask enabled so users can open & switch
+    /// between multiple Container apps (e.g. Music + Instagram) simultaneously in 1 tap.
+    @MainActor
+    static func openMultiAppStage() {
+        isGlobalMultitaskEnabled = true
+        returnToContainerLauncher()
     }
 
     /// Builds a collision-free `signforge://livecontainer-launch?...` deep link for Home Screen WebClips
@@ -547,6 +572,10 @@ enum ContainerBridge {
 
     @MainActor
     static func launchContainerApp(_ app: ContainerAppItem) {
+        if isLiveProcessInstalled && (isGlobalMultitaskEnabled || app.multitaskMode == 2) {
+            launchContainerAppInMultitask(app)
+            return
+        }
         launchContainerApp(folderName: app.folderName, dataUUID: app.dataUUID, classicMode: app.classicMode)
     }
 

@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [2.0.1] - 2026-12-04
+
+### Fixed
+- **True Simultaneous Multi-App Multitask (`LiveProcess.appex` — e.g. Music/Spotify + Instagram together):**
+  - Fixed a bug in `ContainerBridge.launchContainerAppInMultitask` where setting `selected = folderName` bypassed LiveContainer's Host UI (`VirtualWindowsHostView` + `MultitaskDock`) and launched the app in single-app process-replacement mode.
+  - Now clears `selected` & `LCOpenSideStore` and delivers `signforge://livecontainer-launch?...` via FrontBoard `__PayloadURL`, booting LiveContainer's real Multi-App Stage with `LCLaunchMultitaskMaximized = true`, `LCMaxOneAppOnStage = false`, and `LCMultitaskBottomWindowBar = true` so 2+ Container apps run simultaneously in separate `LiveProcess.appex` processes without ever force-closing SignForge.
+  - Added a 1-tap **"Open Multi-App Stage"** button directly inside the Shield tab's Multitask card, and updated notification taps to open in Multitask mode when enabled so tapping an alert never kills background music.
+- **Guest App Icons on Container Notification Banners (`NotificationManager.swift`):**
+  - Attached each Container app's real uncrushed PNG icon via `UNNotificationAttachment` + thread grouping (`sf_container_<folder>`) so Container notifications visually identify the exact guest app right inside the banner (works on Free Apple IDs with zero extra entitlements).
+
+---
+
 ## [2.0.0] - 2026-12-04
 
 ### Added

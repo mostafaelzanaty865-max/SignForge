@@ -318,12 +318,12 @@ struct ShieldTabView: View {
                     Text(
                         lpReady
                             ? l10n.t(
-                                "شغّل تطبيقين أو أكثر في نفس الوقت (مثل Spotify + WhatsApp) داخل نفس الحاوية عبر النوافذ المتعددة",
-                                "Run 2+ Container apps at the exact same time (e.g. Spotify + WhatsApp) in one slot via LiveProcess windows"
+                                "شغّل تطبيقين أو أكثر معاً في نفس الوقت (مثل أغاني/Spotify + إنستجرام) بدون إغلاق SignForge عبر نوافذ LiveProcess المتعددة",
+                                "Run 2+ Container apps at the exact same time (e.g. Music/Spotify + Instagram) without closing SignForge via LiveProcess windows"
                             )
                             : l10n.t(
-                                "أعد تثبيت SignForge v1.4.0 ليتم توقيع LiveProcess.appex وتفعيل تشغيل أكثر من تطبيق معاً",
-                                "Install SignForge v1.4.0 signed with LiveProcess.appex to run 2+ Container apps simultaneously"
+                                "أعد تثبيت SignForge v2.0.1 ليتم توقيع LiveProcess.appex وتفعيل تشغيل أكثر من تطبيق معاً",
+                                "Install SignForge v2.0.1 signed with LiveProcess.appex to run 2+ Container apps simultaneously"
                             )
                     )
                     .font(.system(size: 12.5, weight: .regular))
@@ -345,6 +345,21 @@ struct ShieldTabView: View {
                         .foregroundColor(SFTheme.textPrimary)
                 }
                 .tint(SFTheme.cobalt)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    store.openMultiAppStage()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "rectangle.on.rectangle")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(SFTheme.cobalt)
+                        Text(l10n.t("فتح ساحة تعدد التطبيقات (شغّل تطبيقين معاً)", "Open Multi-App Stage (Run 2+ apps together)"))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                }
+                .buttonStyle(SFSecondaryButtonStyle(height: 40))
             }
         }
         .sfCard(padding: 15)
