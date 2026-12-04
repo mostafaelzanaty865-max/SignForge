@@ -1213,25 +1213,29 @@ async def install_signed_ipa(
                                     retryable_pkg_type = any(
                                         k in err_txt
                                         for k in (
-                                            "package",
                                             "packagetype",
+                                            "package type",
                                             "mismatched",
-                                            "developer",
+                                            "developer package",
                                             "malformed",
-                                            "invalid",
-                                            "extraction",
                                         )
                                     )
                                     if retryable_pkg_type and fallback_opts != primary_opts:
-                                        await asyncio.wait_for(
-                                            installer.send_package(
-                                                "Install",
-                                                fallback_opts,
-                                                _handler,
-                                                remote_path,
-                                            ),
-                                            timeout=install_timeout_s,
-                                        )
+                                        try:
+                                            await asyncio.wait_for(
+                                                installer.send_package(
+                                                    "Install",
+                                                    fallback_opts,
+                                                    _handler,
+                                                    remote_path,
+                                                ),
+                                                timeout=install_timeout_s,
+                                            )
+                                        except AppInstallError as fb_exc:
+                                            cleanup_remote = True
+                                            if "missingpackagepath" in str(fb_exc).lower():
+                                                raise app_exc from None
+                                            raise
                                     else:
                                         cleanup_remote = True
                                         raise
