@@ -629,34 +629,42 @@ private struct ShieldAppCard: View {
         let barColor = SFTheme.barColor(for: app.status)
 
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
                 appIcon
 
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
-                        Text(app.displayName)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundColor(SFTheme.textPrimary)
-                            .lineLimit(1)
-                        SFKeycap(text: "v\(app.version)")
-                    }
-                    Text(app.bundleId)
-                        .font(.system(size: 12, weight: .regular, design: .monospaced))
-                        .foregroundColor(SFTheme.textMuted)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 8)
-
-                VStack(alignment: .trailing, spacing: 5) {
-                    Text(l10n.formatHoursRemaining(app.hoursRemaining))
-                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(app.displayName)
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(SFTheme.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.88)
+
                     HStack(spacing: 6) {
+                        SFKeycap(text: "v\(app.version)")
+                        Text(app.bundleId)
+                            .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                            .foregroundColor(SFTheme.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .layoutPriority(1)
+
+                Spacer(minLength: 6)
+
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(l10n.formatHoursRemaining(app.hoursRemaining))
+                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                        .foregroundColor(SFTheme.textPrimary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 5) {
                         SFStatusDot(color: dotColor, size: 7)
                         Text(badgeLabel)
                             .font(.system(size: 12, weight: .regular))
                             .foregroundColor(SFTheme.textSecondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
@@ -677,33 +685,38 @@ private struct ShieldAppCard: View {
             }
             .frame(height: 6)
 
-            HStack(spacing: 12) {
+            // v2.0.0: Spacious 2-row footer — zero button truncation on 375pt iPhone 11 Pro / SE!
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
                     SFStatusDot(color: app.cachedLocalIpaPath != nil || app.canRenewViaPc ? SFTheme.positive : SFTheme.textMuted, size: 6)
                     Text(app.sourceLabel)
                         .font(.system(size: 12, weight: .regular, design: .monospaced))
                         .foregroundColor(SFTheme.textMuted)
                         .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 6)
+                    if app.cachedLocalIpaPath != nil {
+                        SFKeycap(text: l10n.t("في الخزنة", "Vault Ready"), color: SFTheme.positive)
+                    }
                 }
 
-                Spacer()
-
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Button(action: onEnableJit) {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             if isEnablingJit {
                                 ProgressView().tint(SFTheme.positive).scaleEffect(0.75)
                             } else {
                                 Image(systemName: "bolt.fill")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundColor(SFTheme.positive)
                             }
                             Text("JIT")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .lineLimit(1)
                         }
                         .foregroundColor(SFTheme.textPrimary)
-                        .padding(.horizontal, 12)
-                        .frame(height: 38)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
                         .background(SFTheme.surfaceRaised)
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                         .overlay(
@@ -711,18 +724,21 @@ private struct ShieldAppCard: View {
                                 .stroke(SFTheme.borderStrong, lineWidth: 1)
                         )
                     }
+                    .frame(maxWidth: 108)
                     .disabled(isEnablingJit)
 
                     Button(action: onRenew) {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.system(size: 12.5, weight: .medium))
                             Text(l10n.renewNow)
-                                .font(.system(size: 13.5, weight: .medium))
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
                         .foregroundColor(SFTheme.textPrimary)
-                        .padding(.horizontal, 14)
-                        .frame(height: 38)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
                         .background(SFTheme.surfaceRaised)
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                         .overlay(

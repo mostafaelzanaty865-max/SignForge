@@ -11,6 +11,7 @@ ProcessControl + DebugServer GDB Remote Serial Protocol (`vAttach` -> `D` detach
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import socket
 from typing import Any
@@ -18,6 +19,29 @@ from typing import Any
 from core.device_manager import _connect_lockdown, get_installed_apps_and_profiles
 
 logger = logging.getLogger("signforge.jit")
+
+
+async def ensure_ddi_mounted(lockdown: Any) -> dict[str, Any]:
+    """Best-effort auto-mount Apple Developer Disk Image (DDI) required for JIT / DVT."""
+    try:
+        from pymobiledevice3.services.mobile_image_mounter import auto_mount
+
+        if inspect.iscoroutinefunction(auto_mount):
+            await auto_mount(lockdown)
+        else:
+            await asyncio.to_thread(auto_mount, lockdown)
+        return {"ok": True, "detail": "Developer Disk Image (DDI) verified / auto-mounted."}
+    except Exception as exc:
+        msg = str(exc)
+        if "already mounted" in msg.lower() or "already_mounted" in msg.lower():
+            return {"ok": True, "detail": "Developer Disk Image (DDI) already mounted."}
+        logger.info("DDI auto-mount notice: %s", msg)
+        return {"ok": False, "detail": msg}
+
+
+async def mount_ddi_for_device(udid: str) -> dict[str, Any]:
+    lockdown = await _connect_lockdown(udid.strip())
+    return await ensure_ddi_mounted(lockdown)
 
 
 def _gdb_checksum(payload: str) -> str:
@@ -196,6 +220,8 @@ async def enable_jit_for_app(udid: str, bundle_id: str) -> dict[str, Any]:
         raise ValueError("Both udid and bundle_id are required to enable JIT")
 
     lockdown = await _connect_lockdown(clean_udid)
+    # v2.0.0: Auto-mount Apple Developer Disk Image (DDI) automatically so 1-tap JIT works out of the box
+    await ensure_ddi_mounted(lockdown)
     ios_ver = str(getattr(lockdown, "product_version", "") or "")
     try:
         major = int(ios_ver.split(".")[0]) if ios_ver and ios_ver[0].isdigit() else 17

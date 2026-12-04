@@ -6,9 +6,9 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-4cc38a.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20iOS%2015%E2%80%9327-19191b)](#quick-start)
 
-**Open-source 4-stack ecosystem for iOS sideloading, Mach-O `.dylib`/`.deb` tweak injection, 1-tap hardware JIT (PC + Zero-PC iOS), unlimited 100%-native multi-app containers (`LiveProcess`), 3-tier zero-delay notifications, curated open-source repo updates, and hybrid 7-day auto-renewal (Windows, macOS, Linux & iOS 15–27).**
+**Open-source 5-surface ecosystem for iOS sideloading: Cross-Platform Desktop (`Windows`, `macOS`, `Linux`), Native iOS (`SwiftUI`), Unlimited Multi-App Container (`SignForge-AllInOne` + `LiveProcess`), Pure-Rust On-Device Core (`mobile-core` FFI), and Standalone Pure-Rust CLI (`signforge-cli`) — featuring Mach-O `.dylib`/`.deb` (`gz`/`xz`/`lzma`/`zst`) tweak injection, Auto-Mount DDI 1-Tap Hardware JIT, PC Auto-Vault Sync, Resilient 2-Phase Zero-PC Installer, 3-Tier Zero-Delay Notifications, Curated Open-Source Repos, and 7-Day Auto-Renewal (iOS 15–27).**
 
-> **منظومة مفتوحة المصدر متكاملة (ويندوز + ماك + لينكس + تطبيق آيفون + حاوية تطبيقات غير محدودة) لتوقيع وحقن التويكات `.dylib`/`.deb` وتفعيل JIT بضغطة زر (بدون كمبيوتر أو عبر الكمبيوتر)، وتشغيل أكثر من تطبيق في نفس الوقت عبر `LiveProcess`، ودليل سورسات مفتوحة المصدر مع فحص التحديثات الذكي، وإشعارات فورية من 3 طبقات، ونسخ احتياطي مشفّر `.sfbak` حتى iOS 27.**
+> **منظومة مفتوحة المصدر متكاملة (ويندوز + ماك + لينكس + أداة CLI بلغة Rust + تطبيق آيفون وحاوية بلا حدود) لتوقيع وحقن التويكات `.dylib`/`.deb` وتفعيل JIT بضغطة زر مع تحميل DDI تلقائياً، ومزامنة تلقائية لملفات IPA إلى خزنة الآيفون من اليوم الأول، وتثبيت مستقل على الشاشة الرئيسية بدون كمبيوتر عبر محرك Rust ثنائي المراحل فائق الثبات، وتشغيل عدة تطبيقات معاً عبر `LiveProcess`، وإشعارات فورية من 3 طبقات حتى iOS 27.**
 
 [Quick Start](#quick-start) · [Multi-App Multitask & Zero-Delay Notifications](docs/MULTITASK_AND_NOTIFICATIONS.md) · [Architecture](#architecture) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
@@ -18,7 +18,7 @@
 
 ## Screenshots
 
-### Native iOS App (`SignForge-AllInOne` v1.4.0 — iOS 15–27)
+### Native iOS App (`SignForge-AllInOne` v2.0.0 — iOS 15–27)
 
 | 7-Day Shield & LiveProcess Multi-App (EN) | 3-Tier Zero-Delay Container Alerts (EN) |
 | :---: | :---: |
@@ -28,32 +28,30 @@
 | :---: | :---: |
 | <img src="docs/screenshots/ios-settings-en.png" alt="SignForge iOS System Doctor and Anisette v3 Benchmark" width="310" /> | <img src="docs/screenshots/ios-shield-ar.png" alt="SignForge iOS Arabic RTL Renewal Shield" width="310" /> |
 
-### Windows Desktop Studio (v1.4.0 — Windows x64)
+### Cross-Platform Desktop Studio (v2.0.0 — Windows / macOS / Linux)
 
-| 7-Day Renewal Shield (EN) | Zero-PC & Companion Bridge Lab |
+| 7-Day Renewal Shield (EN) | Open-Source Repos & 1-Tap JIT + Auto-DDI |
 | :---: | :---: |
-| ![7-Day Renewal Shield](docs/screenshots/shield-en.png) | ![Zero-PC Lab](docs/screenshots/zeropc-en.png) |
+| ![7-Day Renewal Shield](docs/screenshots/shield-en.png) | ![Open-Source Repos and 1-Tap JIT](docs/screenshots/repos-jit-en.png) |
 
-<details open>
-<summary><strong>Full Native Arabic Desktop Interface (RTL) — واجهة الكمبيوتر العربية الكاملة</strong></summary>
-<br />
-
-![SignForge Arabic RTL](docs/screenshots/shield-ar.png)
-
-</details>
+| Zero-PC & Companion Bridge Lab | Full Native Arabic Interface (RTL) |
+| :---: | :---: |
+| ![Zero-PC Lab](docs/screenshots/zeropc-en.png) | ![SignForge Arabic RTL](docs/screenshots/shield-ar.png) |
 
 ---
 
-## What Makes SignForge v1.5 Different?
+## What Makes SignForge v2.0 Different?
 
-Most iOS sideloading tools force you to choose between closed-source desktop utilities or juggling multiple fragile apps on your iPhone. **SignForge** unifies **four tightly integrated stacks** — **Cross-Platform Desktop (`Windows`, `macOS`, `Linux` — `Tauri v2` + `React 19` + `FastAPI`)**, **Native iOS (`SwiftUI`)**, **Pure-Rust On-Device Core (`mobile-core` FFI)**, and the **`SignForge-AllInOne` Unlimited Container (`LiveContainer` + `LiveProcess.appex`)** — with first-class **Arabic (RTL)** and **English (LTR)** UX:
+Most iOS sideloading tools force you to choose between closed-source desktop utilities or juggling multiple fragile apps on your iPhone. **SignForge v2.0** unifies **five tightly integrated surfaces** — **Cross-Platform Desktop (`Windows`, `macOS`, `Linux` — `Tauri v2` + `React 19` + `FastAPI`)**, **Standalone Pure-Rust CLI (`signforge-cli`)**, **Native iOS (`SwiftUI`)**, **Pure-Rust On-Device Core (`mobile-core` FFI)**, and the **`SignForge-AllInOne` Unlimited Container (`LiveContainer` + `LiveProcess.appex`)** — with first-class **Arabic (RTL)** and **English (LTR)** UX:
 
-| Capability | SignForge v1.5 | Sideloadly | AltServer | SideStore + LC | iloader |
+| Capability | SignForge v2.0 | Sideloadly | AltServer | SideStore + LC | iloader |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **100% Open Source (GPL-3.0) + Windows / macOS / Linux** | Yes | No | Partial | Yes | Yes |
-| **Built-In `.dylib` / `.deb` Mach-O Tweak Injector (PC + On-Device iOS)** | Yes | PC Only | No | No | No |
-| **1-Tap Hardware JIT Enabler (PC + Zero-PC On-Device iOS 17–27)** | Yes | No | Partial | Separate App | No |
-| **All-in-One iPhone App + Unlimited Native Container (1 Slot)** | Yes | No | No | Manual 2-step | No |
+| **100% Open Source (GPL-3.0) + Windows / macOS / Linux + Pure-Rust CLI** | Yes | No | Partial | Yes | Yes |
+| **Built-In `.dylib` / `.deb` (`gz`/`xz`/`lzma`/`zst`) Mach-O Tweak Injector** | Yes (PC + iOS + CLI) | PC Only | No | No | No |
+| **1-Tap Hardware JIT + Auto-Mount DDI (PC + Zero-PC On-Device iOS 17–27)** | Yes | No | Partial | Separate App | No |
+| **PC Auto-Vault Sync (Day-1 Zero-PC Renewal Without Manual Import)** | Yes | No | No | No | No |
+| **Resilient 2-Phase Streaming Zero-PC Installer + Self-Healing Heartbeat** | Yes | N/A | N/A | Basic | N/A |
+| **All-in-One iPhone App + Unlimited Container + Standalone Zero-PC Install** | Yes | No | No | Manual 2-step | No |
 | **Simultaneous Multi-App (`LiveProcess.appex` + Shared Apps)** | Yes (Auto-Signed) | No | No | Manual | No |
 | **3-Tier Zero-Delay Container Notifications (Hooks + SSE + APNs Bridge)** | Yes | No | No | Tier 1 Only | No |
 | **Official Open-Source Repo Directory + Smart Update Tracker** | Yes (PC + iOS) | No | Partial | iOS Only | No |
@@ -160,18 +158,35 @@ signforge/
 
 ## Quick Start
 
-### Option 1: Ready-to-Use Releases (Windows + iPhone)
+### Option 1: Ready-to-Use Releases (Windows + macOS + Linux + CLI + iPhone)
 1. **Install Apple Drivers on Windows:** Install Apple's 64-bit iTunes drivers from [apple.com/itunes/download/win64](https://www.apple.com/itunes/download/win64) *(recommended for full Bonjour + Wi-Fi discovery; Microsoft Store **Apple Devices** also works)*.
-2. **Download Release v1.4.0** from [**GitHub Releases**](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest):
-   - **`SignForge-v1.4.0-Windows-x64-Portable.zip`** — extract and run `SignForge.exe` *(no Python or Rust needed)*.
+2. **Download Release v2.0.0** from [**GitHub Releases**](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest):
+   - **`SignForge-v2.0.0-Windows-x64-Portable.zip`** / **`macOS-arm64-Portable.tar.gz`** / **`Linux-x64-Portable.tar.gz`** — extract and run *(no Python or Rust needed)*.
+   - **`SignForge-CLI-v2.0.0-*`** — Standalone zero-dependency Pure-Rust CLI (`inspect`, `inject`, `patch`, `anisette-bench`, `jit`).
    - **`SignForge-AllInOne.ipa`** — *(Recommended)* SignForge Mobile + Unlimited Multi-App Container (`LiveProcess.appex`) in **1 Apple ID slot**.
    - **`SignForge-iOS.ipa`** — Standalone SignForge Mobile app (without Container).
-3. **Install on iPhone:** Drop `SignForge-AllInOne.ipa` into SignForge PC → click **Sign & Install**. SignForge automatically signs `PlugIns/LiveProcess.appex`, registers your App Group, arms JIT-less ZSign, and pushes your Zero-PC pairing file + Companion token over USB/Wi-Fi.
+3. **Install on iPhone:** Drop `SignForge-AllInOne.ipa` (or any standalone `.ipa`) into SignForge Desktop → click **Sign & Install**. SignForge signs `PlugIns/LiveProcess.appex`, registers your App Group, arms JIT-less ZSign, pushes your Zero-PC pairing file + Companion token, **and automatically syncs every installed `.ipa` into your iPhone's `IPA_Vault`** so Zero-PC `"Renew All"` works on Day 1!
 4. **Next Steps:** See [docs/MULTITASK_AND_NOTIFICATIONS.md](docs/MULTITASK_AND_NOTIFICATIONS.md) to enable **Simultaneous Multi-App (Spotify + WhatsApp)**, **Zero-Delay 3-Tier Notifications**, and **iOS 26.4+/27 `LocalDevVPN`**.
 
-### Option 2: Build & Run From Source (Developers)
+### Option 2: Standalone Pure-Rust CLI (`signforge-cli`)
 
-**Prerequisites (Windows 10/11):** Python 3.12+ (`uv`), Node.js 20+, Rust (`cargo`) with Visual Studio C++ Build Tools (MSVC), and Apple Mobile Device drivers.
+```bash
+# Inspect an IPA + CgBI icon + Mach-O architectures
+signforge-cli inspect ./MyApp.ipa
+
+# Inject .dylib / .deb (gz, xz, lzma, zst) directly into an IPA (zero macOS/Python needed)
+signforge-cli inject ./MyApp.ipa ./Output.ipa ./MyTweak.deb
+
+# Benchmark Anisette v3 mirrors concurrently
+signforge-cli anisette-bench
+
+# Arm Hardware JIT over LocalDevVPN (iOS 17–27)
+signforge-cli jit ./device.mobiledevicepairing 192.168.1.241 com.utmapp.UTM
+```
+
+### Option 3: Build & Run From Source (Developers)
+
+**Prerequisites (Windows / macOS / Linux):** Python 3.12+ (`uv`), Node.js 22+, Rust (`cargo`), and Apple Mobile Device drivers (on Windows).
 
 ```powershell
 # One-command developer setup (backend deps, frontend build, rcodesign.exe)
@@ -184,7 +199,7 @@ signforge/
 Build the self-contained portable Windows x64 release ZIP locally:
 
 ```powershell
-.\scripts\build-release.ps1 -Version 1.4.0
+.\scripts\build-release.ps1 -Version 2.0.0
 ```
 
 ---
@@ -194,13 +209,14 @@ Build the self-contained portable Windows x64 release ZIP locally:
 SignForge ships automated test suites across all stacks:
 
 ```powershell
-# 1. PC Backend unit, security, LiveProcess & cryptographic rcodesign tests (28 tests)
+# 1. PC Backend unit, security, LiveProcess, tweak injector, JIT & crypto tests (34 tests)
 cd backend
-uv run pytest tests/test_engine.py -v
+uv run pytest tests/ -v
 
-# 2. Pure-Rust iOS mobile-core FFI, CgBI, entitlements & 2FA cancellation tests (5 tests)
+# 2. Pure-Rust iOS mobile-core + signforge-cli tests (8 tests)
 cd ..\mobile-core
 cargo test -- --nocapture
+cargo run --bin signforge-cli -- version
 
 # 3. Frontend TypeScript strict check + Vite production bundle
 cd ..\frontend

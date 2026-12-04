@@ -180,33 +180,42 @@ struct InstallTabView: View {
                             .sfCard()
                         }
 
-                        // Step 2B: Standalone Sideload (Outside Container)
-                        VStack(alignment: .leading, spacing: 16) {
-                            HStack(spacing: 10) {
-                                SFKeycap(text: inContainer ? "03" : "02")
+                        // Step 2B: First-Class Standalone Zero-PC Sideload (Outside Container, Directly on Home Screen!)
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 8) {
+                                SFKeycap(text: inContainer ? "02B" : "02")
                                 Text(
                                     inContainer
-                                        ? l10n.t("أو تثبيت كتطبيق مستقل (خارج الحاوية)", "Or install standalone (outside Container)")
+                                        ? l10n.t("تثبيت خارج الحاوية (بدون كمبيوتر)", "Standalone Install (Outside Container)")
                                         : l10n.t("توقيع وتثبيت التطبيق", "Sign and install")
                                 )
                                 .font(.system(size: 15.5, weight: .semibold))
                                 .foregroundColor(SFTheme.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                Spacer(minLength: 4)
+                                SFKeycap(text: "Zero-PC", color: SFTheme.cobalt)
                             }
 
+                            Text(
+                                l10n.t(
+                                    "يثبّت التطبيق مباشرةً على الشاشة الرئيسية للآيفون بدون كمبيوتر عبر LocalDevVPN (يستخدم خانة من الـ 3 تطبيقات ويُحفظ تلقائياً في الخزنة للتجديد كل 7 أيام)",
+                                    "Installs directly onto your iPhone Home Screen with zero PC via LocalDevVPN (uses 1 of 3 free slots & auto-saves to Vault for 7-day Zero-PC renewal)"
+                                )
+                            )
+                            .font(.system(size: 13.5, weight: .regular))
+                            .foregroundColor(SFTheme.textSecondary)
+                            .lineSpacing(4)
+                            .fixedSize(horizontal: false, vertical: true)
+
                             Picker("", selection: $chosenEngine) {
+                                Text("Zero-PC").tag(HybridModePreference.zeroPcOnly)
                                 Text(l10n.t("تلقائي", "Auto")).tag(HybridModePreference.hybridAuto)
                                 Text(l10n.t("الكمبيوتر", "PC")).tag(HybridModePreference.pcOnly)
-                                Text("Zero-PC").tag(HybridModePreference.zeroPcOnly)
                             }
                             .pickerStyle(.segmented)
 
                             VStack(spacing: 10) {
-                                readinessRow(
-                                    ok: isPcOnline,
-                                    label: l10n.t("كمبيوتر SignForge (بدون VPN)", "SignForge PC Bridge"),
-                                    detail: isPcOnline ? l10n.t("متصل", "Online") : l10n.t("غير متصل", "Offline")
-                                )
-                                SFDivider()
                                 readinessRow(
                                     ok: store.pairingValidation?.ok == true,
                                     label: l10n.t("ملف الاقتران (.mobiledevicepairing)", "Pairing file"),
@@ -220,6 +229,12 @@ struct InstallTabView: View {
                                         ? l10n.t("محفوظ", "Saved")
                                         : l10n.t("غير مدخل", "Not set")
                                 )
+                                SFDivider()
+                                readinessRow(
+                                    ok: isPcOnline,
+                                    label: l10n.t("كمبيوتر SignForge (اختياري)", "SignForge PC Bridge (optional)"),
+                                    detail: isPcOnline ? l10n.t("متصل", "Online") : l10n.t("غير متصل (Zero-PC جاهز)", "Offline (Zero-PC ready)")
+                                )
                             }
                             .padding(14)
                             .background(SFTheme.deepest)
@@ -229,26 +244,24 @@ struct InstallTabView: View {
                                     .stroke(SFTheme.border, lineWidth: 1)
                             )
 
-                            if inContainer {
-                                Button {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    Task { await store.installSelectedLocalIPA(overrideMode: chosenEngine) }
-                                } label: {
-                                    Text(l10n.t("توقيع وتثبيت مستقل", "Sign & install standalone"))
+                            Button {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                Task { await store.installSelectedLocalIPA(overrideMode: chosenEngine) }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "iphone.and.arrow.forward")
+                                        .font(.system(size: 15, weight: .semibold))
+                                    Text(
+                                        inContainer
+                                            ? l10n.t("تثبيت مستقل على الشاشة الرئيسية (بدون كمبيوتر)", "Install Standalone on Home Screen (Zero-PC)")
+                                            : l10n.signAndInstall
+                                    )
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
                                 }
-                                .buttonStyle(SFSecondaryButtonStyle(height: 46))
-                                .disabled(!hasIpa)
-                                .opacity(hasIpa ? 1.0 : 0.45)
-                            } else {
-                                Button {
-                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                    Task { await store.installSelectedLocalIPA(overrideMode: chosenEngine) }
-                                } label: {
-                                    Text(l10n.signAndInstall)
-                                }
-                                .buttonStyle(SFPrimaryButtonStyle(isDisabled: !hasIpa))
-                                .disabled(!hasIpa)
                             }
+                            .buttonStyle(SFPrimaryButtonStyle(isDisabled: !hasIpa))
+                            .disabled(!hasIpa)
                         }
                         .sfCard()
 

@@ -2,12 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::device_ops::{
-    DEFAULT_LOOPBACK_VPN_IP, build_tcp_provider, check_local_vpn, start_heartbeat_guard,
+    DEFAULT_LOOPBACK_VPN_IP, build_tcp_provider, check_local_vpn, format_idevice_error,
+    start_heartbeat_guard,
 };
 use apple_codesign_quick::{
     BundleSigningSettings, ProvisioningProfile, RustCryptoCmsSigner, sign_bundle,
 };
 use chrono::Utc;
+use idevice::{
+    IdeviceError, IdeviceService,
+    afc::{AfcClient, opcode::AfcFopenMode},
+    installation_proxy::InstallationProxyClient,
+    provider::TcpProvider,
+};
 use isideload::{
     anisette::remote_v3::RemoteV3AnisetteProvider,
     auth::apple_account::{
@@ -25,7 +32,6 @@ use isideload::{
         application::{Application, SpecialApp},
         builder::MaxCertsBehavior,
         cert_identity::CertificateIdentity,
-        install as sideload_install,
     },
     util::{
         callbacks::MaxCertsCallbackBox,
@@ -35,9 +41,11 @@ use isideload::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Notify, oneshot};
@@ -1130,9 +1138,9 @@ async fn run_sideload_inner(
         )),
     );
 
-    // Keep an active Heartbeat keep-alive open for the entire signing + AFC upload + install flow
+    // Keep a self-healing Heartbeat keep-alive open for the entire signing + AFC upload + install flow
     // so iOS 17–27 does not tear down Lockdown child services mid-transfer.
-    let _heartbeat = start_heartbeat_guard(&provider).await?;
+    let mut heartbeat_guard = Some(start_heartbeat_guard(&provider).await?);
 
     let device_info = tokio::time::timeout(
         Duration::from_secs(20),
@@ -1658,29 +1666,21 @@ async fn run_sideload_inner(
         Some(format!("Uploading & installing {main_app_id_str} over LocalDevVPN ({device_ip})...")),
     );
 
-    let store_inst = store.clone();
-    let job_id_inst = job_id.to_string();
-    let last_pct = Arc::new(Mutex::new(0u64));
-    let install_res = sideload_install::install_app(&provider, &app.bundle.bundle_dir, move |pct| {
-        let mapped = (74 + (pct.min(100) * 24 / 100)) as u8;
-        let should_log = if let Ok(mut guard) = last_pct.lock() {
-            if pct >= *guard + 20 || pct == 100 {
-                *guard = pct;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        let log_line = if should_log {
-            Some(format!("iOS install progress: {pct}%"))
-        } else {
-            None
-        };
-        store_inst.update(&job_id_inst, Some("install"), Some(mapped), log_line);
-    })
+    // Refresh Heartbeat cleanly right before AFC upload so long signing never leaves a stale socket
+    drop(heartbeat_guard.take());
+    heartbeat_guard = Some(start_heartbeat_guard(&provider).await?);
+
+    let install_res = upload_and_install_resilient(
+        &provider,
+        &mut heartbeat_guard,
+        &app.bundle.bundle_dir,
+        &main_app_id_str,
+        &store,
+        job_id,
+    )
     .await;
+
+    drop(heartbeat_guard);
 
     // Clean up extracted workspace on a blocking thread (work_guard Drop is our backup safety net)
     let cleanup_path = work_guard.path().to_path_buf();
@@ -1689,7 +1689,7 @@ async fn run_sideload_inner(
     })
     .await;
 
-    install_res.map_err(|e| format!("On-device install failed: {e:?}"))?;
+    install_res?;
 
     Ok(format!(
         "Successfully signed and installed {} ({main_app_id_str}) on-device (Zero-PC mode)",
@@ -1698,4 +1698,312 @@ async fn run_sideload_inner(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "IPA".to_string())
     ))
+}
+
+const STREAM_AFC_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB streaming chunks (low RAM footprint on 4 GB iPhones)
+
+fn compute_dir_size_sync(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if meta.is_dir() {
+                    total = total.saturating_add(compute_dir_size_sync(&p));
+                } else if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+fn is_transient_tls_or_socket_error(err: &IdeviceError) -> bool {
+    match err {
+        IdeviceError::Socket(io_err) => {
+            let msg = io_err.to_string().to_ascii_lowercase();
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+            ) || msg.contains("close_notify")
+                || msg.contains("unexpectedeof")
+        }
+        IdeviceError::Rustls(_) => true,
+        other => {
+            let s = other.to_string().to_ascii_lowercase();
+            s.contains("close_notify") || s.contains("unexpectedeof") || s.contains("broken pipe")
+        }
+    }
+}
+
+fn afc_stream_upload_dir<'a>(
+    afc: &'a mut AfcClient,
+    local_dir: &'a Path,
+    remote_dir: &'a str,
+    uploaded: &'a mut u64,
+    total_bytes: f64,
+    store: &'a Arc<JobStore>,
+    job_id: &'a str,
+    last_pct: &'a Arc<AtomicU64>,
+) -> Pin<Box<dyn Future<Output = Result<(), IdeviceError>> + Send + 'a>> {
+    Box::pin(async move {
+        let _ = afc.mk_dir(remote_dir).await;
+        let entries = std::fs::read_dir(local_dir).map_err(IdeviceError::Socket)?;
+        let mut buf = vec![0u8; STREAM_AFC_CHUNK_SIZE];
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(IdeviceError::Socket)?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(IdeviceError::Socket)?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let remote_child = format!("{remote_dir}/{name}");
+
+            if meta.is_dir() {
+                afc_stream_upload_dir(
+                    afc,
+                    &path,
+                    &remote_child,
+                    uploaded,
+                    total_bytes,
+                    store,
+                    job_id,
+                    last_pct,
+                )
+                .await?;
+            } else if meta.is_file() {
+                let mut f = std::fs::File::open(&path).map_err(IdeviceError::Socket)?;
+                let mut handle = afc.open(&remote_child, AfcFopenMode::WrOnly).await?;
+                loop {
+                    let n = f.read(&mut buf).map_err(IdeviceError::Socket)?;
+                    if n == 0 {
+                        break;
+                    }
+                    handle.write_entire(&buf[..n]).await?;
+                    *uploaded = uploaded.saturating_add(n as u64);
+                    let pct = ((*uploaded as f64 / total_bytes) * 100.0).clamp(0.0, 100.0) as u64;
+                    let mapped = (74 + (pct * 16 / 100)) as u8; // 74% -> 90%
+                    let prev = last_pct.load(Ordering::Relaxed);
+                    if pct >= prev + 20 || pct == 100 {
+                        last_pct.store(pct, Ordering::Relaxed);
+                        store.update(
+                            job_id,
+                            Some("install"),
+                            Some(mapped),
+                            Some(format!("AFC upload progress: {pct}%")),
+                        );
+                    } else {
+                        store.update(job_id, Some("install"), Some(mapped), None);
+                    }
+                }
+                handle.close().await?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Resilient 2-phase on-device installer that eliminates `UnexpectedEof` (`close_notify`) failures
+/// at 90% on iOS 17–27 / LocalDevVPN by:
+/// 1. Streaming AFC uploads in 512 KiB chunks (preventing 4 GB iPhone Jetsam pressure),
+/// 2. Closing `AfcClient` completely BEFORE opening `InstallationProxyClient`,
+/// 3. Refreshing `HeartbeatGuard` right before `install_with_callback`, and
+/// 4. Auto-retrying `install_with_callback` directly against the already-uploaded `PublicStaging`
+///    directory (or verifying completion when `installd` dropped TLS after >=90%).
+async fn upload_and_install_resilient(
+    provider: &TcpProvider,
+    heartbeat_guard: &mut Option<crate::device_ops::HeartbeatGuard>,
+    bundle_dir: &Path,
+    expected_bundle_id: &str,
+    store: &Arc<JobStore>,
+    job_id: &str,
+) -> Result<(), String> {
+    let dir_name = bundle_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| "Invalid signed app bundle directory name".to_string())?;
+    let remote_stage = format!("PublicStaging/{dir_name}");
+    let total_bytes = compute_dir_size_sync(bundle_dir).max(1) as f64;
+
+    // Phase 1: Streaming AFC upload (with 1 automatic self-healing retry on transient socket drop)
+    let mut upload_ok = false;
+    let mut last_upload_err = String::new();
+    for attempt in 1..=2u8 {
+        if attempt > 1 {
+            store.update(
+                job_id,
+                Some("install"),
+                Some(75),
+                Some("LocalDevVPN reset during AFC upload — refreshing Heartbeat & retrying...".to_string()),
+            );
+            drop(heartbeat_guard.take());
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            *heartbeat_guard = Some(start_heartbeat_guard(provider).await?);
+        }
+
+        let mut afc = match AfcClient::connect(provider).await {
+            Ok(c) => c,
+            Err(e) => {
+                last_upload_err = format!("AFC connect failed: {}", format_idevice_error(&e));
+                if attempt == 1 && is_transient_tls_or_socket_error(&e) {
+                    continue;
+                }
+                return Err(format!("On-device upload failed: {last_upload_err}"));
+            }
+        };
+
+        let _ = afc.mk_dir("PublicStaging").await;
+        let _ = afc.remove_all(&remote_stage).await;
+
+        let mut uploaded = 0u64;
+        let last_pct = Arc::new(AtomicU64::new(0));
+        match afc_stream_upload_dir(
+            &mut afc,
+            bundle_dir,
+            &remote_stage,
+            &mut uploaded,
+            total_bytes,
+            store,
+            job_id,
+            &last_pct,
+        )
+        .await
+        {
+            Ok(()) => {
+                // Explicitly drop AFC socket BEFORE connecting InstallationProxyClient!
+                drop(afc);
+                upload_ok = true;
+                break;
+            }
+            Err(e) => {
+                drop(afc);
+                last_upload_err = format_idevice_error(&e);
+                if attempt == 1 && is_transient_tls_or_socket_error(&e) {
+                    continue;
+                }
+                return Err(format!("On-device upload failed: {last_upload_err}"));
+            }
+        }
+    }
+    if !upload_ok {
+        return Err(format!("On-device upload failed: {last_upload_err}"));
+    }
+
+    // Phase 2: Fresh Heartbeat + InstallationProxyClient with automatic retry on UnexpectedEof
+    // without needing to re-upload the already-staged bundle!
+    let mut options = plist::Dictionary::new();
+    options.insert(
+        "PackageType".to_string(),
+        plist::Value::String("Developer".to_string()),
+    );
+
+    let mut last_install_err = String::new();
+    for attempt in 1..=2u8 {
+        if attempt == 1 {
+            // Brief breather after closing AFC so lockdownd settles cleanly on LocalDevVPN
+            drop(heartbeat_guard.take());
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            *heartbeat_guard = Some(start_heartbeat_guard(provider).await?);
+            store.update(
+                job_id,
+                Some("install"),
+                Some(90),
+                Some("Installing signed app via iOS installation_proxy...".to_string()),
+            );
+        } else {
+            store.update(
+                job_id,
+                Some("install"),
+                Some(91),
+                Some("iOS closed TLS socket during install — refreshing Heartbeat & retrying staged install...".to_string()),
+            );
+            drop(heartbeat_guard.take());
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            *heartbeat_guard = Some(start_heartbeat_guard(provider).await?);
+        }
+
+        let mut instproxy = match InstallationProxyClient::connect(provider).await {
+            Ok(c) => c,
+            Err(e) => {
+                last_install_err = format_idevice_error(&e);
+                if attempt == 1 && is_transient_tls_or_socket_error(&e) {
+                    continue;
+                }
+                return Err(format!("On-device install failed: {last_install_err}"));
+            }
+        };
+
+        let highest_pct = Arc::new(AtomicU64::new(0));
+        let highest_for_cb = highest_pct.clone();
+        let store_cb = store.clone();
+        let jid_cb = job_id.to_string();
+
+        let call_res = instproxy
+            .install_with_callback(
+                remote_stage.clone(),
+                Some(plist::Value::Dictionary(options.clone())),
+                move |(pct, _state): (u64, ())| {
+                    let st = store_cb.clone();
+                    let jid = jid_cb.clone();
+                    let hp = highest_for_cb.clone();
+                    async move {
+                        let clamped = pct.min(100);
+                        let prev = hp.fetch_max(clamped, Ordering::Relaxed);
+                        let mapped = (90 + (clamped * 8 / 100)) as u8;
+                        let log_msg = if clamped >= prev + 25 || clamped == 100 {
+                            Some(format!("iOS install progress: {clamped}%"))
+                        } else {
+                            None
+                        };
+                        st.update(&jid, Some("install"), Some(mapped), log_msg);
+                    }
+                },
+                (),
+            )
+            .await;
+
+        match call_res {
+            Ok(()) => {
+                // Best-effort staging cleanup
+                if let Ok(mut afc_clean) = AfcClient::connect(provider).await {
+                    let _ = afc_clean.remove_all(&remote_stage).await;
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                let reached = highest_pct.load(Ordering::Relaxed);
+                last_install_err = format_idevice_error(&e);
+                if is_transient_tls_or_socket_error(&e) {
+                    // On iOS 26/27, installd sometimes closes TLS cleanly without close_notify right at 90-100%.
+                    if reached >= 90 {
+                        if let Ok(mut check_proxy) = InstallationProxyClient::connect(provider).await {
+                            if let Ok(apps) = check_proxy
+                                .get_apps(Some("User"), Some(vec![expected_bundle_id.to_string()]))
+                                .await
+                            {
+                                if apps.contains_key(expected_bundle_id) {
+                                    store.update(
+                                        job_id,
+                                        Some("install"),
+                                        Some(98),
+                                        Some("Verified app installation succeeded after iOS TLS EOF".to_string()),
+                                    );
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    if attempt == 1 {
+                        continue;
+                    }
+                }
+                return Err(format!("On-device install failed: {last_install_err}"));
+            }
+        }
+    }
+
+    Err(format!("On-device install failed: {last_install_err}"))
 }

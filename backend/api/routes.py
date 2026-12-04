@@ -54,7 +54,7 @@ from core.device_manager import (
 )
 from core.doctor import run_diagnostics
 from core.ipa_studio import inspect_ipa
-from core.jit_enabler import enable_jit_for_app, list_jit_apps
+from core.jit_enabler import enable_jit_for_app, list_jit_apps, mount_ddi_for_device
 from core.live_container import download_ecosystem_ipa, generate_device_pairing, get_zeropc_status
 from core.pipeline import ensure_fresh_apple_session, event_bus, pick_preferred_team, pipeline
 from core.repo_directory import (
@@ -917,6 +917,14 @@ async def api_jit_list_apps(udid: str) -> dict[str, Any]:
 async def api_jit_enable(body: JitEnableRequest) -> dict[str, Any]:
     try:
         return await enable_jit_for_app(body.device_udid, body.bundle_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/jit/mount-ddi/{udid}")
+async def api_jit_mount_ddi(udid: str) -> dict[str, Any]:
+    try:
+        return await mount_ddi_for_device(udid)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

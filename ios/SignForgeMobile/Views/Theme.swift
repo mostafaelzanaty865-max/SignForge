@@ -111,9 +111,11 @@ struct SFKeycap: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 12, weight: .regular, design: .monospaced))
+            .font(.system(size: 11.5, weight: .regular, design: .monospaced))
             .foregroundColor(color)
-            .padding(.horizontal, 9)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(SFTheme.surfaceRaised)
             .clipShape(RoundedRectangle(cornerRadius: SFTheme.radiusKeycap, style: .continuous))

@@ -309,17 +309,53 @@ def extract_deb_tweak(deb_path: str | Path, staging_dir: str | Path) -> Extracte
     member_name, raw_tar = _read_deb_data_tar(src)
 
     mode = "r:*"
+    tar_stream: io.BytesIO = io.BytesIO(raw_tar)
     if member_name.endswith(".zst"):
-        raise ValueError(
-            f"{src.name} uses zstd compression ({member_name}). "
-            "Repack data.tar.zst as .tar.gz/.tar.xz or provide the extracted .dylib directly."
-        )
+        decompressed: bytes | None = None
+        # 1) Python 3.14+ stdlib compression.zstd
+        try:
+            from compression import zstd as _std_zstd  # type: ignore[import-not-found]
+
+            decompressed = _std_zstd.decompress(raw_tar)
+        except Exception:
+            pass
+        # 2) Optional zstandard wheel
+        if decompressed is None:
+            try:
+                import zstandard  # type: ignore[import-not-found]
+
+                dctx = zstandard.ZstdDecompressor()
+                with dctx.stream_reader(io.BytesIO(raw_tar)) as reader:
+                    decompressed = reader.read(_MAX_DEB_MEMBER_BYTES * 2)
+            except Exception:
+                pass
+        # 3) System zstd binary fallback (bundled on GitHub macOS/Linux & many dev setups)
+        if decompressed is None:
+            zstd_bin = shutil.which("zstd")
+            if zstd_bin:
+                import subprocess
+
+                proc = subprocess.run(
+                    [zstd_bin, "-d", "-c"],
+                    input=raw_tar,
+                    capture_output=True,
+                    timeout=30,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    decompressed = proc.stdout
+        if decompressed is None:
+            raise ValueError(
+                f"{src.name} uses zstd compression ({member_name}). "
+                "Install the `zstandard` Python package or `zstd` CLI, or use SignForge Mobile / `signforge-cli` (built-in pure-Rust Zstd)."
+            )
+        tar_stream = io.BytesIO(decompressed)
+        mode = "r:"
 
     extract_root = out_root / "_deb_tree"
     extract_root.mkdir(parents=True, exist_ok=True)
     resolved_root = extract_root.resolve()
 
-    with tarfile.open(fileobj=io.BytesIO(raw_tar), mode=mode) as tf:
+    with tarfile.open(fileobj=tar_stream, mode=mode) as tf:
         for member in tf.getmembers():
             # Reject symlinks/hardlinks/special devices & path traversal
             if not (member.isfile() or member.isdir()):

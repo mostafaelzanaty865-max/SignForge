@@ -1,7 +1,7 @@
 # Homebrew Cask template for SignForge Desktop (macOS Apple Silicon)
 cask "signforge" do
-  version "1.5.0"
-  sha256 :no_check # Replace with SHA-256 of SignForge-v1.5.0-macOS-arm64-Portable.tar.gz for homebrew-cask PR
+  version "2.0.0"
+  sha256 :no_check # Replace with SHA-256 of SignForge-v2.0.0-macOS-arm64-Portable.tar.gz for homebrew-cask PR
 
   url "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v#{version}/SignForge-v#{version}-macOS-arm64-Portable.tar.gz"
   name "SignForge"

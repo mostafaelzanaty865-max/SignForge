@@ -307,6 +307,12 @@ export const api = {
       },
     ),
 
+  mountDdi: (udid: string) =>
+    req<{ ok: boolean; udid: string; device_name?: string; ios_version?: string; detail?: string }>(
+      `/api/jit/mount-ddi/${encodeURIComponent(udid)}`,
+      { method: 'POST' },
+    ),
+
   // v1.5.0: Open-Source Repo Directory & Smart Updates
   repoCatalog: () =>
     req<{ catalogs: RepoCatalog[]; updates: RepoUpdateItem[]; curated: CuratedRepo[] }>(

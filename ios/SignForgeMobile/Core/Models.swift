@@ -5,11 +5,11 @@ import Foundation
 
 enum AppMetadata {
     static var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.5.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.0"
     }
 
     static var buildNumber: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "12"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "13"
     }
 }
 

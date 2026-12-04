@@ -38,9 +38,10 @@ fn is_subnet_reset_error(err: &IdeviceError) -> bool {
     }
 }
 
-/// RAII guard that keeps an iOS `com.apple.mobile.heartbeat` Marco/Polo session alive over TCP.
-/// Without an active Heartbeat client, iOS 17–27 drops `misagent`, `installation_proxy`, and `afc`
-/// sockets with `UnexpectedEof` (`peer closed connection without sending TLS close_notify`).
+/// Self-healing RAII guard that keeps an iOS `com.apple.mobile.heartbeat` Marco/Polo session alive
+/// over TCP. If iOS or `LocalDevVPN` resets the Heartbeat socket mid-signing or during a large
+/// AFC upload, this guard automatically reconnects so `installation_proxy` does not fail with
+/// `UnexpectedEof` (`peer closed connection without sending TLS close_notify`) at 90%.
 pub struct HeartbeatGuard {
     handle: tokio::task::JoinHandle<()>,
 }
@@ -52,23 +53,57 @@ impl Drop for HeartbeatGuard {
 }
 
 pub async fn start_heartbeat_guard(provider: &TcpProvider) -> Result<HeartbeatGuard, String> {
-    let mut hb = HeartbeatClient::connect(provider)
+    let initial_hb = HeartbeatClient::connect(provider)
         .await
         .map_err(|e| format!("Failed to start iOS Heartbeat keep-alive: {}", format_idevice_error(&e)))?;
 
+    let provider_clone = TcpProvider {
+        addr: provider.addr,
+        scope_id: provider.scope_id,
+        pairing_file: provider.pairing_file.clone(),
+        label: provider.label.clone(),
+    };
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let handle = tokio::spawn(async move {
         let mut ready_tx = Some(ready_tx);
+        let mut hb_opt = Some(initial_hb);
         let mut interval: u64 = 15;
+        let mut consecutive_reconnect_failures: u32 = 0;
+
         loop {
+            let hb = match hb_opt.as_mut() {
+                Some(client) => client,
+                None => {
+                    match HeartbeatClient::connect(&provider_clone).await {
+                        Ok(new_client) => {
+                            consecutive_reconnect_failures = 0;
+                            hb_opt = Some(new_client);
+                            hb_opt.as_mut().unwrap()
+                        }
+                        Err(_) => {
+                            consecutive_reconnect_failures += 1;
+                            if consecutive_reconnect_failures >= 15 {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(650)).await;
+                            continue;
+                        }
+                    }
+                }
+            };
+
             match hb.get_marco(interval + 5).await {
                 Ok(next_interval) => {
                     interval = next_interval.clamp(5, 60);
                     if let Err(e) = hb.send_polo().await {
                         if let Some(tx) = ready_tx.take() {
                             let _ = tx.send(Err(format!("Heartbeat polo failed: {}", format_idevice_error(&e))));
+                            break;
                         }
-                        break;
+                        // Drop dead socket and transparently reconnect on next iteration
+                        hb_opt = None;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
                     }
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(Ok(()));
@@ -77,8 +112,11 @@ pub async fn start_heartbeat_guard(provider: &TcpProvider) -> Result<HeartbeatGu
                 Err(e) => {
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(Err(format!("Heartbeat marco failed: {}", format_idevice_error(&e))));
+                        break;
                     }
-                    break;
+                    // Self-heal: iOS dropped idle heartbeat during heavy signing/upload — reconnect!
+                    hb_opt = None;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
         }

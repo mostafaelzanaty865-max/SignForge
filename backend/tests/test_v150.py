@@ -201,3 +201,35 @@ def test_jit_gdb_packet_framing():
     assert _gdb_checksum("QStartNoAckMode") == "b0"
     assert _gdb_packet("D") == b"$D#44"
     assert _gdb_packet("vAttach;1a4") == b"$vAttach;1a4#cc"
+
+
+def test_v200_version_and_deb_xz_extraction():
+    from core.config import APP_VERSION
+    from core.jit_enabler import ensure_ddi_mounted, mount_ddi_for_device
+    import inspect
+
+    assert APP_VERSION == "2.0.0"
+    assert inspect.iscoroutinefunction(ensure_ddi_mounted)
+    assert inspect.iscoroutinefunction(mount_ddi_for_device)
+
+    # Verify .deb with data.tar.xz unpacks cleanly
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        dylib_bytes = _build_synthetic_arm64_macho()
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:xz") as tf:
+            info = tarfile.TarInfo(name="./Library/MobileSubstrate/DynamicLibraries/XzTweak.dylib")
+            info.size = len(dylib_bytes)
+            tf.addfile(info, io.BytesIO(dylib_bytes))
+        tar_xz = tar_buf.getvalue()
+
+        ar = bytearray(b"!<arch>\n")
+        hdr = f"{'data.tar.xz':<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(tar_xz):<10}`\n"
+        ar.extend(hdr.encode("ascii"))
+        ar.extend(tar_xz)
+        deb_path = root / "XzTweak.deb"
+        deb_path.write_bytes(bytes(ar))
+
+        extracted = extract_deb_tweak(deb_path, root / "xz_stage")
+        assert len(extracted.dylibs) == 1
+        assert extracted.dylibs[0].name == "XzTweak.dylib"

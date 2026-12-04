@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [2.0.0] - 2026-12-04
+
+### Added
+- **Resilient 2-Phase Streaming Zero-PC Installer (`mobile-core` v2.0.0):**
+  - Replaced single-shot `isideload::install_app` with a custom 2-phase streaming installer (`upload_and_install_resilient`) that streams AFC uploads in 512 KiB chunks (zero 100+ MB RAM spikes on 4 GB iPhones such as iPhone 11 Pro), explicitly closes `AfcClient` before opening `InstallationProxyClient`, refreshes a **self-healing auto-reconnecting `HeartbeatGuard`** before both AFC upload and install, automatically retries transient `UnexpectedEof` / `close_notify` resets against already-uploaded `PublicStaging/` without re-uploading, and verifies install success via `InstallationProxyClient::get_apps` if `installd` drops TLS at `>= 90%`.
+  - Automatically keeps the iPhone screen awake (`UIApplication.shared.isIdleTimerDisabled = true`) while any signing/install job is active so iOS never suspends `LocalDevVPN` mid-transfer.
+- **PC Auto-Vault Sync (`backend/core/pipeline.py`):**
+  - Every `.ipa` signed and installed from SignForge Desktop (both `SignForge-AllInOne.ipa` and standalone apps) is now automatically copied into SignForge Mobile's on-device `IPA_Vault` over HouseArrest right after install, so Zero-PC `"Renew All"` works on Day 1 without manual IPA import.
+- **First-Class On-Device Standalone Zero-PC Install (`InstallTabView.swift`):**
+  - Promoted Standalone Home Screen Zero-PC installation (outside Container, zero PC required) side-by-side with Unlimited Container install, with automatic vault caching for 7-day renewals.
+- **Standalone Pure-Rust CLI (`signforge-cli`):**
+  - New zero-Python, zero-OpenSSL native CLI binary (`Windows x64`, `macOS arm64`, `Linux x64`) built directly from `mobile-core`: `version`, `inspect`, `inject`, `patch`, `anisette-bench`, and `jit`.
+- **Full `.deb` Compression Coverage (`gz` + `xz` + `lzma` + `zst`):**
+  - Added pure-Rust `lzma-rs` (`data.tar.xz` / `data.tar.lzma`) and `ruzstd` (`data.tar.zst`) decompression to `mobile-core`, plus Python `.zst` support in `backend/core/macho_injector.py`.
+- **Auto-Mount Developer Disk Image (DDI) for 1-Tap JIT:**
+  - Automatically mounts the matching iOS Developer Disk Image (`pymobiledevice3.services.mobile_image_mounter.auto_mount`) before enabling PC JIT, plus a dedicated `POST /api/jit/mount-ddi/{udid}` endpoint and 1-click **Auto-Mount DDI** button in Desktop **Repos & JIT**.
+- **Independent 5-Platform Release CI & Update Manifest (`latest.json`):**
+  - Decoupled per-OS verification & release jobs (`Windows x64 + CLI`, `macOS arm64 + CLI`, `Linux x64 + CLI`, `iOS`) so one runner never blocks another, added `workflow_dispatch`, and auto-published `latest.json` on every tagged release.
+
+### Fixed
+- **90% `UnexpectedEof: peer closed connection without sending TLS close_notify` on Zero-PC Renewals (iOS 27 / iPhone 11 Pro):** Resolved root cause across streaming AFC, `AfcClient` lifecycle, self-healing Heartbeat, keep-awake idle timer, and automatic `PublicStaging` retry/verification.
+- **375pt iPhone Compact Layout Polish (`Theme.swift` + `ShieldTabView.swift`):** Prevented `SFKeycap` version pills (`v2.0.0`) from wrapping onto 2 lines and redesigned `ShieldAppCard` with a spacious 2-row footer so app names, `Vault Ready` badges, `JIT`, and `Renew Now` buttons never truncate on iPhone 11 Pro / SE screens.
+
+---
+
 ## [1.5.0] - 2026-12-03
 
 ### Added

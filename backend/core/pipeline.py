@@ -779,10 +779,99 @@ class SideloadPipeline:
 
                         await push_bytes_map_to_app_documents(udid, target_bundle_id, push_map)
                         await self._log(job_id, log_ok, stage="install", progress=99)
+
+                        # v2.0.0: Auto-sync SignForge IPA itself into on-device IPA_Vault so Zero-PC
+                        # self-renewal works immediately on Day 1 without manual file import!
+                        sf_vault_rel = (
+                            "SideStore/Documents/IPA_Vault/SignForge-AllInOne.ipa"
+                            if special_app == "signforge_allinone"
+                            else "IPA_Vault/SignForge-iOS.ipa"
+                        )
+                        try:
+                            await push_files_to_app_documents(
+                                udid,
+                                target_bundle_id,
+                                str(vault_ipa_path),
+                                [sf_vault_rel],
+                            )
+                            await self._log(
+                                job_id,
+                                f"Auto-synced {vault_ipa_path.name} into iPhone IPA_Vault (Zero-PC self-renewal armed!)",
+                                stage="install",
+                                progress=99,
+                            )
+                        except Exception as v_exc:
+                            await self._log(
+                                job_id,
+                                f"Note: SignForge installed (IPA_Vault self-sync skipped: {v_exc})",
+                                stage="install",
+                                progress=99,
+                            )
                     except Exception as sf_exc:
                         await self._log(
                             job_id,
                             f"Note: {special_app} installed (auto-config push skipped: {sf_exc})",
+                            stage="install",
+                            progress=99,
+                        )
+
+                # v2.0.0: For ANY standalone sideloaded app (e.g. AyuGram, Delta, UTM), automatically copy its
+                # source .ipa into SignForge Mobile's on-device IPA_Vault so Zero-PC "Renew All" works immediately!
+                if special_app not in ("signforge_mobile", "signforge_allinone"):
+                    try:
+                        sf_host_bid: str | None = None
+                        sf_host_is_container = False
+                        for rec in db.list_tracked_apps():
+                            if norm_udid(rec.get("device_udid")) != norm_udid(udid):
+                                continue
+                            rbid = str(rec.get("bundle_id") or "")
+                            rlow = rbid.lower()
+                            if rlow.startswith(("com.signforge.allinone", "com.kdt.livecontainer")):
+                                sf_host_bid = rbid
+                                sf_host_is_container = True
+                                break
+                            if rlow.startswith("com.signforge.mobile") and sf_host_bid is None:
+                                sf_host_bid = rbid
+                                sf_host_is_container = False
+
+                        if not sf_host_bid:
+                            live_info = await get_installed_apps_and_profiles(udid)
+                            for inst_app in live_info.get("apps") or []:
+                                ibid = str(inst_app.get("bundle_id") or "")
+                                ilow = ibid.lower()
+                                if ilow.startswith(("com.signforge.allinone", "com.kdt.livecontainer")):
+                                    sf_host_bid = ibid
+                                    sf_host_is_container = True
+                                    break
+                                if ilow.startswith("com.signforge.mobile") and sf_host_bid is None:
+                                    sf_host_bid = ibid
+                                    sf_host_is_container = False
+
+                        if sf_host_bid:
+                            safe_app = _safe_filename_stem(target_display_name, "App", 32)
+                            safe_orig_bid = _safe_filename_stem(meta.get("bundle_id") or target_bundle_id, "app", 64)
+                            vault_fname = f"{safe_app}_{safe_orig_bid}.ipa"
+                            vault_rel = (
+                                f"SideStore/Documents/IPA_Vault/{vault_fname}"
+                                if sf_host_is_container
+                                else f"IPA_Vault/{vault_fname}"
+                            )
+                            await push_files_to_app_documents(
+                                udid,
+                                sf_host_bid,
+                                str(vault_ipa_path),
+                                [vault_rel],
+                            )
+                            await self._log(
+                                job_id,
+                                f"Auto-synced {vault_fname} into iPhone SignForge IPA_Vault (Zero-PC 'Renew All' ready!)",
+                                stage="install",
+                                progress=99,
+                            )
+                    except Exception as vsync_exc:
+                        await self._log(
+                            job_id,
+                            f"Note: app installed (iPhone IPA_Vault auto-sync skipped: {vsync_exc})",
                             stage="install",
                             progress=99,
                         )

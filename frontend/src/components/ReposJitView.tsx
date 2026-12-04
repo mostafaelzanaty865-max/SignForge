@@ -51,6 +51,7 @@ export function ReposJitView({
   const [jitApps, setJitApps] = useState<JitApp[]>([])
   const [loadingJit, setLoadingJit] = useState(false)
   const [jitBusyBid, setJitBusyBid] = useState<string | null>(null)
+  const [mountingDdi, setMountingDdi] = useState(false)
   const [jitBanner, setJitBanner] = useState<{ ok: boolean; text: string } | null>(null)
 
   async function loadCatalogs() {
@@ -157,6 +158,31 @@ export function ReposJitView({
     }
   }
 
+  async function handleMountDdi() {
+    if (!pairedDevice?.udid) return
+    setMountingDdi(true)
+    setJitBanner(null)
+    try {
+      const res = await api.mountDdi(pairedDevice.udid)
+      setJitBanner({
+        ok: true,
+        text:
+          res.detail ||
+          tr(
+            `تم تحميل وتفعيل Developer Disk Image بنجاح لـ iOS ${pairedDevice.ios_version}`,
+            `Developer Disk Image mounted for iOS ${pairedDevice.ios_version}`,
+          ),
+      })
+    } catch (err) {
+      setJitBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setMountingDdi(false)
+    }
+  }
+
   const query = search.trim().toLowerCase()
 
   return (
@@ -239,8 +265,8 @@ export function ReposJitView({
               <div className="text-[12px] text-[#85858b] mt-0.5">
                 {pairedDevice
                   ? tr(
-                      `الجهاز المتصل: ${pairedDevice.name} (iOS ${pairedDevice.ios_version}) — يفعّل CS_DEBUGGED عبر DVT و DebugProxy`,
-                      `Connected: ${pairedDevice.name} (iOS ${pairedDevice.ios_version}) — arms CS_DEBUGGED via DVT + DebugProxy`,
+                      `الجهاز المتصل: ${pairedDevice.name} (iOS ${pairedDevice.ios_version}) — يحمّل DDI تلقائياً ويفعّل CS_DEBUGGED عبر DVT`,
+                      `Connected: ${pairedDevice.name} (iOS ${pairedDevice.ios_version}) — auto-mounts DDI & arms CS_DEBUGGED via DVT`,
                     )
                   : tr(
                       'وصّل الآيفون بالكمبيوتر لتفعيل JIT أو استخدم زر JIT الذاتي داخل SignForge Mobile بدون كمبيوتر',
@@ -249,6 +275,21 @@ export function ReposJitView({
               </div>
             </div>
           </div>
+          {pairedDevice && (
+            <button
+              type="button"
+              disabled={mountingDdi || jitBusyBid !== null}
+              onClick={handleMountDdi}
+              className="sf-btn-secondary h-8 px-3 text-[12px] flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <Download size={13} className={mountingDdi ? 'animate-pulse' : ''} />
+              <span>
+                {mountingDdi
+                  ? tr('جاري تحميل DDI...', 'Mounting DDI...')
+                  : tr('تثبيت صورة المطور (DDI)', 'Auto-Mount DDI')}
+              </span>
+            </button>
+          )}
         </div>
 
         {jitBanner && (

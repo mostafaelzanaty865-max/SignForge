@@ -313,7 +313,7 @@ struct SettingsTabView: View {
                                     diagRow("LiveProcess Multitask", ContainerBridge.isLiveProcessInstalled ? "Armed" : "Unavailable")
                                 }
                                 SFDivider()
-                                diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "1.5.0")")
+                                diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "2.0.0")")
                                 SFDivider()
                                 diagRow("Vault IPAs", "\(store.vaultItems.count)")
                                 SFDivider()

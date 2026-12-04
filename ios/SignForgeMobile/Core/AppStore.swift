@@ -179,8 +179,12 @@ final class AppStore: ObservableObject {
     @Published var repoAppsBySource: [String: [AltStoreRepoApp]] = [:]
     @Published var loadingSources: Bool = false
 
-    // Active Job & Diagnostics
-    @Published var activeJob: ActiveJobState?
+    // Active Job & Diagnostics (keep iPhone screen awake during active Zero-PC/PC installs so LocalDevVPN never suspends mid-transfer!)
+    @Published var activeJob: ActiveJobState? {
+        didSet {
+            UIApplication.shared.isIdleTimerDisabled = hasRunningJob
+        }
+    }
     @Published var isJobSheetPresented: Bool = false
     @Published var rustVersion: RustVersionResponse?
 

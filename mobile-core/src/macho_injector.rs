@@ -347,9 +347,35 @@ pub fn extract_deb_tweak_files(deb_bytes: &[u8], source_name: &str) -> Result<Ve
             .read_to_end(&mut out)
             .map_err(|e| format!("Failed decompressing {tar_name}: {e}"))?;
         out
+    } else if tar_name.ends_with(".xz") {
+        let mut cursor = std::io::Cursor::new(tar_raw);
+        let mut out = Vec::new();
+        lzma_rs::xz_decompress(&mut cursor, &mut out)
+            .map_err(|e| format!("Failed decompressing XZ {tar_name}: {e}"))?;
+        if out.len() > MAX_DEB_ENTRY_BYTES * 2 {
+            return Err(format!("Decompressed {tar_name} exceeds safety limit"));
+        }
+        out
+    } else if tar_name.ends_with(".lzma") {
+        let mut cursor = std::io::Cursor::new(tar_raw);
+        let mut out = Vec::new();
+        lzma_rs::lzma_decompress(&mut cursor, &mut out)
+            .map_err(|e| format!("Failed decompressing LZMA {tar_name}: {e}"))?;
+        if out.len() > MAX_DEB_ENTRY_BYTES * 2 {
+            return Err(format!("Decompressed {tar_name} exceeds safety limit"));
+        }
+        out
+    } else if tar_name.ends_with(".zst") {
+        let dec = ruzstd::decoding::StreamingDecoder::new(std::io::Cursor::new(tar_raw))
+            .map_err(|e| format!("Failed initializing Zstd decoder for {tar_name}: {e}"))?;
+        let mut out = Vec::new();
+        dec.take((MAX_DEB_ENTRY_BYTES * 2) as u64)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("Failed decompressing Zstd {tar_name}: {e}"))?;
+        out
     } else {
         return Err(format!(
-            "{source_name} uses {tar_name}; on-device injector supports data.tar.gz / data.tar or direct .dylib files"
+            "{source_name} uses unsupported compression '{tar_name}' (supported: .gz, .xz, .lzma, .zst, .tar)"
         ));
     };
 
@@ -559,5 +585,42 @@ mod tests {
         // Verify CydiaSubstrate ref was remapped to @rpath
         let (_, _, _, refs) = parse_slice_64(&files[0].bytes, 0, files[0].bytes.len()).unwrap();
         assert!(refs.iter().any(|r| r == "@rpath/CydiaSubstrate.framework/CydiaSubstrate"));
+    }
+
+    #[test]
+    fn unpacks_deb_with_lzma_tar() {
+        let dylib = make_synthetic_macho64();
+
+        let mut tar = vec![0u8; 512];
+        let path = b"./Library/MobileSubstrate/DynamicLibraries/LzmaTweak.dylib";
+        tar[..path.len()].copy_from_slice(path);
+        tar[100..107].copy_from_slice(b"0000644");
+        let size_oct = format!("{:011o}", dylib.len());
+        tar[124..135].copy_from_slice(size_oct.as_bytes());
+        tar[156] = b'0';
+        tar[257..263].copy_from_slice(b"ustar\0");
+        tar.extend_from_slice(&dylib);
+        let pad = (512 - (dylib.len() % 512)) % 512;
+        tar.extend(std::iter::repeat_n(0u8, pad + 1024));
+
+        let mut tar_lzma = Vec::new();
+        lzma_rs::lzma_compress(&mut std::io::Cursor::new(&tar), &mut tar_lzma).unwrap();
+
+        let mut deb = Vec::from(AR_MAGIC);
+        let ar_hdr = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "data.tar.lzma",
+            "0",
+            "0",
+            "0",
+            "100644",
+            tar_lzma.len()
+        );
+        deb.extend_from_slice(ar_hdr.as_bytes());
+        deb.extend_from_slice(&tar_lzma);
+
+        let files = extract_deb_tweak_files(&deb, "lzma_demo.deb").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].app_rel_path, "Frameworks/LzmaTweak.dylib");
     }
 }

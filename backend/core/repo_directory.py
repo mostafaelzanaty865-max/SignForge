@@ -136,7 +136,7 @@ def fetch_repo_catalog(url: str, timeout: float = 12.0) -> dict[str, Any]:
     """Fetch and normalize an AltStore / SideStore JSON repository."""
     safe_url = validate_public_https_url(url)
     with httpx.Client(timeout=timeout, follow_redirects=True, max_redirects=5) as client:
-        resp = client.get(safe_url, headers={"User-Agent": "SignForge/1.5.0"})
+        resp = client.get(safe_url, headers={"User-Agent": "SignForge/2.0.0"})
         resp.raise_for_status()
         # Re-check final redirected URL host against SSRF
         validate_public_https_url(str(resp.url))
