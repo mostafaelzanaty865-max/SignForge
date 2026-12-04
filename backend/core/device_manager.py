@@ -1459,11 +1459,18 @@ async def push_files_to_app_documents(
     local_file_path: str | Path,
     remote_filenames: list[str],
 ) -> list[str]:
-    """Push a local file to one or more paths inside an iOS app's Documents/ folder in ONE session."""
+    """Push a local file to one or more paths inside an iOS app's Documents/ folder in ONE session.
+
+    Streams files > 512 KB in 256 KB AFC chunks with dynamic timeouts so large 100+ MB IPAs
+    transfer reliably into iPhone IPA_Vault over Wi-Fi without timeouts or RAM spikes.
+    """
     src = Path(local_file_path)
-    data = await asyncio.to_thread(src.read_bytes)
+    total_size = src.stat().st_size
     targets = [_sanitize_remote_documents_path(r or src.name) for r in remote_filenames]
     delivered: list[str] = []
+    size_mb = total_size / (1024 * 1024)
+    deadline = time.monotonic() + max(120.0, 60.0 + size_mb * 4.0)
+
     async with _wifi_op_guard(udid):
         async with await _connect_lockdown(udid) as client:
             async with await HouseArrestService.create(client, bundle_id, documents_only=True) as ha:
@@ -1471,7 +1478,34 @@ async def push_files_to_app_documents(
                     parent_dir = posixpath.dirname(remote_path)
                     if parent_dir and parent_dir != "/Documents":
                         await asyncio.wait_for(ha.makedirs(parent_dir), timeout=20.0)
-                    await asyncio.wait_for(ha.set_file_contents(remote_path, data), timeout=30.0)
+                    if total_size <= 512 * 1024:
+                        data = await asyncio.to_thread(src.read_bytes)
+                        await asyncio.wait_for(ha.set_file_contents(remote_path, data), timeout=30.0)
+                    else:
+                        handle = await asyncio.wait_for(ha.fopen(remote_path, "w"), timeout=20.0)
+                        try:
+                            with src.open("rb") as f:
+                                while True:
+                                    chunk = f.read(_AFC_WIFI_CHUNK_SIZE)
+                                    if not chunk:
+                                        break
+                                    if time.monotonic() > deadline:
+                                        raise TimeoutError(f"HouseArrest upload timed out for {src.name}")
+                                    await asyncio.wait_for(
+                                        ha.fwrite(handle, chunk, chunk_size=_AFC_WIFI_CHUNK_SIZE),
+                                        timeout=30.0,
+                                    )
+                        finally:
+                            try:
+                                await asyncio.wait_for(ha.fclose(handle), timeout=10.0)
+                            except Exception:
+                                pass
+                        st = await asyncio.wait_for(ha.stat(remote_path), timeout=10.0)
+                        written = int(st.get("st_size") or 0)
+                        if written != total_size:
+                            raise OSError(
+                                f"HouseArrest upload size mismatch ({written} vs {total_size} bytes)"
+                            )
                     delivered.append(remote_path)
     return delivered
 
