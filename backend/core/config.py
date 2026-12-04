@@ -5,7 +5,7 @@ import shutil
 import sys
 from pathlib import Path
 
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.3"
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))

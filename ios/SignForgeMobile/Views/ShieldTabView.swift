@@ -769,8 +769,8 @@ private struct ShieldAppCard: View {
 
     @ViewBuilder
     private var appIcon: some View {
-        if let b64 = app.iconB64,
-           let data = Data(base64Encoded: b64),
+        if let raw = app.iconB64,
+           let data = Self.decodeBase64Image(raw),
            let uiImg = UIImage(data: data) {
             Image(uiImage: uiImg)
                 .resizable()
@@ -787,6 +787,19 @@ private struct ShieldAppCard: View {
                     .foregroundColor(SFTheme.textSecondary)
             }
         }
+    }
+
+    /// Decodes both raw Base64 PNG strings and `data:image/png;base64,...` Data URIs from SignForge PC & Rust core.
+    private static func decodeBase64Image(_ raw: String) -> Data? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let payload: String
+        if let comma = trimmed.firstIndex(of: ","), trimmed.prefix(24).lowercased().contains("base64") {
+            payload = String(trimmed[trimmed.index(after: comma)...])
+        } else {
+            payload = trimmed
+        }
+        return Data(base64Encoded: payload, options: .ignoreUnknownCharacters)
     }
 
     private var badgeLabel: String {

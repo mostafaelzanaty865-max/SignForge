@@ -1295,13 +1295,14 @@ final class AppStore: ObservableObject {
                             let hrs = a.remainingHours
                             let pct = (a.percentRemaining ?? computePercent(hours: hrs, isFree: a.isFree7Day ?? true))
                             let statusStr = mapPcHealth(a.health, hours: hrs)
+                            let resolvedIcon = resolveAndCacheAppIcon(bundleId: a.bundleId, incomingB64: a.iconB64)
                             return UnifiedShieldApp(
                                 id: a.id,
                                 pcAppId: a.source == "signforge" ? a.id : nil,
                                 bundleId: a.bundleId,
                                 displayName: a.displayName,
                                 version: a.version ?? "1.0",
-                                iconB64: a.iconB64,
+                                iconB64: resolvedIcon,
                                 expiresAt: a.expiresAt,
                                 hoursRemaining: hrs,
                                 percentRemaining: min(max(pct, 0), 100),
@@ -1313,6 +1314,7 @@ final class AppStore: ObservableObject {
                                 lastError: a.lastError
                             )
                         }
+                        Task { await hydrateMissingShieldIconsFromVault() }
                         NotificationManager.scheduleExpiryAlerts(for: apps, enabled: notificationsEnabled, lang: language)
                         return
                     }
@@ -1365,24 +1367,27 @@ final class AppStore: ObservableObject {
                 }
                 let list = snap.sideloadedApps ?? []
                 apps = list.map { a in
-                    UnifiedShieldApp(
+                    let cachedPath = findCachedIpa(forBundleId: a.bundleId, displayName: a.displayName)
+                    let resolvedIcon = resolveAndCacheAppIcon(bundleId: a.bundleId, incomingB64: nil)
+                    return UnifiedShieldApp(
                         id: a.bundleId,
                         pcAppId: nil,
                         bundleId: a.bundleId,
                         displayName: a.displayName,
                         version: a.version,
-                        iconB64: nil,
+                        iconB64: resolvedIcon,
                         expiresAt: a.expiresAt,
                         hoursRemaining: a.hoursRemaining,
                         percentRemaining: computePercent(hours: a.hoursRemaining, isFree: a.isFree7Day),
                         status: a.status,
                         isFree7Day: a.isFree7Day,
                         canRenewViaPc: false,
-                        cachedLocalIpaPath: findCachedIpa(forBundleId: a.bundleId, displayName: a.displayName),
+                        cachedLocalIpaPath: cachedPath,
                         sourceLabel: "Zero-PC (\(connectedIp))",
                         lastError: nil
                     )
                 }
+                Task { await hydrateMissingShieldIconsFromVault() }
                 NotificationManager.scheduleExpiryAlerts(for: apps, enabled: notificationsEnabled, lang: language)
                 return
             }
@@ -1390,6 +1395,88 @@ final class AppStore: ObservableObject {
 
         activeMode = .offline
         localVpnStatus = nil
+    }
+
+    // MARK: - Standalone Shield App Icon Cache & Pure-Rust IPA Vault Hydrator (v2.0.3)
+
+    private var appIconCacheDirectory: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("sf_app_icons", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func normalizedIconKey(for bundleId: String) -> String {
+        let stripped = ContainerBridge.stripTeamIdSuffix(from: bundleId).lowercased()
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        return stripped.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }.map(String.init).joined()
+    }
+
+    private func stripBase64DataUri(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if let comma = raw.firstIndex(of: ","), raw.prefix(24).lowercased().contains("base64") {
+            return String(raw[raw.index(after: comma)...])
+        }
+        return raw
+    }
+
+    private func resolveAndCacheAppIcon(bundleId: String, incomingB64: String?) -> String? {
+        let cacheFile = appIconCacheDirectory.appendingPathComponent("\(normalizedIconKey(for: bundleId)).png")
+
+        // 1. Fresh incoming Base64 icon from SignForge PC Companion -> strip data: URI & cache on disk
+        if let clean = stripBase64DataUri(incomingB64),
+           let data = Data(base64Encoded: clean, options: .ignoreUnknownCharacters),
+           !data.isEmpty {
+            try? data.write(to: cacheFile, options: .atomic)
+            return clean
+        }
+
+        // 2. Local disk cache (instant, persists across PC -> Zero-PC switches!)
+        if let cached = try? Data(contentsOf: cacheFile), !cached.isEmpty {
+            return cached.base64EncodedString()
+        }
+
+        // 3. Built-in SignForge / LiveContainer self-icon
+        let low = bundleId.lowercased()
+        if low.contains("signforge") || low.contains("livecontainer") {
+            if let selfPng = WebClipProfileServer.fallbackAppIconPNG(), !selfPng.isEmpty {
+                try? selfPng.write(to: cacheFile, options: .atomic)
+                return selfPng.base64EncodedString()
+            }
+        }
+        return nil
+    }
+
+    private func hydrateMissingShieldIconsFromVault() async {
+        let snapshot = apps
+        for item in snapshot where item.iconB64 == nil {
+            guard let ipaPath = item.cachedLocalIpaPath, !ipaPath.isEmpty else { continue }
+            let meta = await RustCoreBridge.shared.inspectIpa(path: ipaPath)
+            guard meta.ok, let clean = resolveAndCacheAppIcon(bundleId: item.bundleId, incomingB64: meta.iconB64) else {
+                continue
+            }
+            if let idx = apps.firstIndex(where: { $0.id == item.id }) {
+                let cur = apps[idx]
+                apps[idx] = UnifiedShieldApp(
+                    id: cur.id,
+                    pcAppId: cur.pcAppId,
+                    bundleId: cur.bundleId,
+                    displayName: cur.displayName,
+                    version: cur.version,
+                    iconB64: clean,
+                    expiresAt: cur.expiresAt,
+                    hoursRemaining: cur.hoursRemaining,
+                    percentRemaining: cur.percentRemaining,
+                    status: cur.status,
+                    isFree7Day: cur.isFree7Day,
+                    canRenewViaPc: cur.canRenewViaPc,
+                    cachedLocalIpaPath: cur.cachedLocalIpaPath,
+                    sourceLabel: cur.sourceLabel,
+                    lastError: cur.lastError
+                )
+            }
+        }
     }
 
     private func computePercent(hours: Double?, isFree: Bool) -> Double {

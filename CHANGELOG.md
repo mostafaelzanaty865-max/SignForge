@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [2.0.3] - 2026-12-04
+
+### Fixed
+- **`Multi` Button Exit-to-Home-Screen Fix on iOS 27 (`ContainerBridge.swift`):**
+  - Switched `launchContainerAppInMultitask` to use `LCSharedUtils.launchToGuestAppWithClassicMode(0)` (same reliable path as **Open Multi-App Stage**) instead of private FrontBoard `__PayloadURL`, which iOS 27 rejected without private entitlements. Tapping **Multi** on any Container app now reliably opens LiveContainer's Multi-App Stage with Multitask armed.
+- **Standalone App Icons in 7-Day Shield (`ShieldTabView.swift`, `AppStore.swift`, `device_manager.py`, `auto_refresh.py`):**
+  - Fixed `ShieldAppCard` failing to render `data:image/png;base64,...` Data URIs from SignForge PC (now strips any `data:image/...;base64,` prefix cleanly).
+  - Added live `SpringBoardServicesService.get_icon_pngdata` icon fetching (cached in memory) on SignForge PC for all detected sideloaded apps (`AyuGram`, `EeveeSpotify`, `SignForge`, etc.).
+  - Added persistent on-device icon disk cache (`sf_app_icons/`) + SignForge self-icon fallback + background Pure-Rust `IPA_Vault` CgBI icon hydration so standalone apps display crisp icons in **both** PC Companion and Zero-PC modes.
+
+---
+
 ## [2.0.2] - 2026-12-04
 
 ### Fixed

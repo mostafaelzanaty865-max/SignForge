@@ -28,6 +28,7 @@ from pymobiledevice3.services.diagnostics import DiagnosticsService
 from pymobiledevice3.services.house_arrest import HouseArrestService
 from pymobiledevice3.services.installation_proxy import InstallationProxyService
 from pymobiledevice3.services.misagent import MisagentService
+from pymobiledevice3.services.springboard import SpringBoardServicesService
 
 from .cert_manager import parse_mobileprovision
 from .config import APP_DATA_DIR, PAIRINGS_DIR, ensure_app_dirs
@@ -43,6 +44,7 @@ _DEVICE_IO_LOCKS: dict[str, asyncio.Lock] = {}
 _ACTIVE_USB_NORMS: set[str] = set()
 _LAST_DEVICE_INFO: dict[str, dict[str, Any]] = {}
 _LAST_APPS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_SPRINGBOARD_ICON_CACHE: dict[str, str] = {}
 _LAST_WIFI_SCAN: tuple[float, list[dict[str, Any]]] = (0.0, [])
 _WIFI_SCAN_TTL_SECONDS = 10.0
 _WIFI_APPS_TTL_SECONDS = 45.0
@@ -972,6 +974,33 @@ async def get_installed_apps_and_profiles(udid: str, *, force: bool = False) -> 
             except Exception:
                 pass
 
+            # Fetch live SpringBoard PNG icons for sideloaded apps once per session (cached in memory)
+            sideload_candidates: list[str] = []
+            for bid, meta in apps_raw.items():
+                signer = meta.get("SignerIdentity") or ""
+                if "Apple iPhone OS Application Signing" not in signer and (
+                    "Apple Development" in signer
+                    or "iPhone Developer" in signer
+                    or "Apple Distribution" in signer
+                    or "iPhone Distribution" in signer
+                ):
+                    if bid not in _SPRINGBOARD_ICON_CACHE:
+                        sideload_candidates.append(bid)
+            if sideload_candidates:
+                try:
+                    async with SpringBoardServicesService(client) as sb:
+                        for bid in sideload_candidates[:12]:
+                            try:
+                                png_bytes = await asyncio.wait_for(sb.get_icon_pngdata(bid), timeout=5.0)
+                                if png_bytes and len(png_bytes) > 64:
+                                    _SPRINGBOARD_ICON_CACHE[bid] = (
+                                        "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+                                    )
+                            except Exception:
+                                continue
+                except Exception:
+                    pass
+
     # Index profiles by exact bundle id and wildcard pattern (preferring most specific + longest remaining)
     exact_profiles: dict[str, dict[str, Any]] = {}
     wildcard_profiles: list[dict[str, Any]] = []
@@ -1029,6 +1058,7 @@ async def get_installed_apps_and_profiles(udid: str, *, force: bool = False) -> 
                     or bundle_id.split(".")[-1]
                 ),
                 "version": str(meta.get("CFBundleShortVersionString") or meta.get("CFBundleVersion") or ""),
+                "icon_b64": _SPRINGBOARD_ICON_CACHE.get(bundle_id) if is_sideloaded else None,
                 "signer_identity": signer,
                 "is_sideloaded": is_sideloaded,
                 "application_groups": app_groups_list,

@@ -378,6 +378,8 @@ class AutoRefreshDaemon:
                     if key in seen_keys:
                         for item in merged:
                             if norm_udid(item["device_udid"]) == dev_norm and item["bundle_id"] == dapp["bundle_id"]:
+                                if not item.get("icon_b64") and dapp.get("icon_b64"):
+                                    item["icon_b64"] = dapp["icon_b64"]
                                 live_exp = dapp.get("expiration_date")
                                 if live_exp:
                                     # Persist fresher Zero-PC mobile renewal expiry back into SQLite
@@ -426,7 +428,7 @@ class AutoRefreshDaemon:
                             "bundle_id": dapp["bundle_id"],
                             "display_name": dapp["display_name"],
                             "version": dapp["version"],
-                            "icon_b64": None,
+                            "icon_b64": dapp.get("icon_b64"),
                             "signing_mode": "external",
                             "auto_refresh": False,
                             "refresh_threshold_hours": 48,

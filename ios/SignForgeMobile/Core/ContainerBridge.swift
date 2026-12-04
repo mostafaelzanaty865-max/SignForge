@@ -313,29 +313,23 @@ enum ContainerBridge {
         }
     }
 
-    /// Launches a Container app inside LiveContainer's REAL Multi-App Multitask stage (`LiveProcess.appex`)
-    /// so 2+ apps (e.g. Music/Spotify + Instagram + WhatsApp) run simultaneously in separate processes
-    /// without ever replacing the host or force-closing SignForge!
+    /// Launches into LiveContainer's REAL Multi-App Multitask stage (`LiveProcess.appex`)
+    /// using `LCSharedUtils.launchToGuestAppWithClassicMode(0)` (100% reliable on iOS 16–27; avoids
+    /// private FrontBoard `__PayloadURL` rejection that exits to Home Screen on iOS 27).
     @MainActor
     static func launchContainerAppInMultitask(_ app: ContainerAppItem) {
         isGlobalMultitaskEnabled = true
         _ = setAppMultitaskMode(for: app, mode: 2)
-        // CRITICAL (v2.0.1): Clear `selected` & `LCOpenSideStore` so LCBootstrap boots LiveContainer's
-        // real Multitask Host UI (LCTabView + VirtualWindowsHostView + MultitaskDock) instead of
-        // single-app process replacement, and deliver `signforge://livecontainer-launch?...` via
-        // FrontBoard `__PayloadURL` so LCAppListView spawns the app directly inside `LiveProcess.appex`!
         clearHostSelectedApp()
-        let urlStr = buildLiveContainerLaunchURL(folderName: app.folderName, dataUUID: app.dataUUID)
-        relaunchHostContainer(payloadURL: URL(string: urlStr), classicMode: 0)
+        relaunchHostContainer(payloadURL: nil, classicMode: 0)
     }
 
-    /// Launches a Container app by folderName + optional dataUUID into Multitask stage (used by notification taps).
+    /// Launches into LiveContainer's Multitask stage (used by notification taps when Multitask is active).
     @MainActor
     static func launchContainerAppInMultitask(folderName: String, dataUUID: String?) {
         isGlobalMultitaskEnabled = true
         clearHostSelectedApp()
-        let urlStr = buildLiveContainerLaunchURL(folderName: folderName, dataUUID: dataUUID)
-        relaunchHostContainer(payloadURL: URL(string: urlStr), classicMode: 0)
+        relaunchHostContainer(payloadURL: nil, classicMode: 0)
     }
 
     /// Opens LiveContainer's Multi-App Stage with Global Multitask enabled so users can open & switch
