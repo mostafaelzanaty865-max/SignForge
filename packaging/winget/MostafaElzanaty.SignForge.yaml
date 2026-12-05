@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.9.0.schema.json
 # SignForge Windows Package Manager (winget) Manifest — submit to microsoft/winget-pkgs
 PackageIdentifier: MostafaElzanaty.SignForge
 PackageVersion: 2.1.0
