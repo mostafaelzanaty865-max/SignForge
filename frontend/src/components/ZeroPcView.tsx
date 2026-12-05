@@ -12,6 +12,7 @@ import {
   Smartphone,
 } from 'lucide-react'
 import { api } from '../api'
+import { copyText } from '../clipboard'
 import { formatBytes, getCopy } from '../i18n'
 import type { CompanionStatus, DeviceInfo, IpaMetadata, Lang, ZeroPcStatus } from '../types'
 
@@ -24,6 +25,7 @@ interface ZeroPcViewProps {
 
 export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench }: ZeroPcViewProps) {
   const t = getCopy(lang)
+  const isAr = lang === 'ar'
   const [status, setStatus] = useState<ZeroPcStatus | null>(null)
   const [companion, setCompanion] = useState<CompanionStatus | null>(null)
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
@@ -31,10 +33,11 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
   const [companionError, setCompanionError] = useState<string | null>(null)
   const [copiedUri, setCopiedUri] = useState(false)
   const [copiedFw, setCopiedFw] = useState(false)
-  const [loadingStatus, setLoadingStatus] = useState(true)
+  const [loadingStatus, setLoadingStatus] = useState(false)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
+  const [pairingUsbWarn, setPairingUsbWarn] = useState(false)
   const [pairingError, setPairingError] = useState<string | null>(null)
   const [downloadError, setDownloadError] = useState<string | null>(null)
   const [copiedPath, setCopiedPath] = useState<string | null>(null)
@@ -120,12 +123,9 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
 
   async function handleCopyPairingUri() {
     if (!companion?.pairing_uri) return
-    try {
-      await navigator.clipboard.writeText(companion.pairing_uri)
+    if (await copyText(companion.pairing_uri)) {
       setCopiedUri(true)
       window.setTimeout(() => setCopiedUri(false), 1800)
-    } catch {
-      // Fallback ignored
     }
   }
 
@@ -134,9 +134,11 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
     setBusyId('pairing')
     setPairingError(null)
     setMessage(null)
+    setPairingUsbWarn(false)
     try {
       const res = await api.exportPairing(pairedDevice.udid)
       setMessage(res.file_path)
+      setPairingUsbWarn(Boolean(res.requires_usb_for_rppairing))
       await loadStatus()
     } catch (err) {
       setPairingError(err instanceof Error ? err.message : String(err))
@@ -215,9 +217,9 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
           </div>
         </div>
 
-        {companionError && (
+        {(companionError || companion?.last_error) && (
           <div className="p-3 rounded-[8px] bg-[#e5484d]/10 border border-[#e5484d]/25 text-[12px] text-[#e5484d]" dir="ltr">
-            {companionError}
+            {companionError || companion?.last_error}
           </div>
         )}
 
@@ -267,12 +269,9 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
                   <button
                     type="button"
                     onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(companion.firewall_command!)
+                      if (await copyText(companion.firewall_command!)) {
                         setCopiedFw(true)
                         window.setTimeout(() => setCopiedFw(false), 1800)
-                      } catch {
-                        // ignore clipboard failure
                       }
                     }}
                     className="sf-btn-secondary h-8 px-3 text-[12px] flex items-center gap-1.5 cursor-pointer"
@@ -283,7 +282,13 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
                 )}
               </div>
               <div className="text-[11px] text-[#85858b]">
-                {companion.firewall_rule_present ? t.companionFirewallReady : t.companionFirewallTip}
+                {companion.firewall_rule_present === true
+                  ? t.companionFirewallReady
+                  : companion.firewall_rule_present === false
+                    ? t.companionFirewallTip
+                    : isAr
+                      ? `تأكد أن منفذ TCP ${companion.port} مسموح في جدار حماية الشبكة المحلية على هذا الجهاز.`
+                      : `Ensure TCP port ${companion.port} is allowed on your local network firewall if your iPhone cannot connect.`}
               </div>
             </div>
           </div>
@@ -321,6 +326,13 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
             {message}
           </div>
         )}
+        {pairingUsbWarn && (
+          <div className="p-3 rounded-[8px] bg-[#e0a243]/10 border border-[#e0a243]/30 text-[12px] text-[#e0a243]">
+            {isAr
+              ? 'ملاحظة iOS 17.4–27: تم التصدير عبر Wi-Fi بدون مفاتيح RemotePairing. وصّل الآيفون بكابل USB مرة واحدة وأعد التصدير لدعم LocalDevVPN وJIT بالكامل.'
+              : 'iOS 17.4–27 note: exported over Wi-Fi without RemotePairing keys. Connect via USB once and re-export for full LocalDevVPN & JIT support.'}
+          </div>
+        )}
         {pairingError && (
           <div className="p-3 rounded-[8px] bg-[#e5484d]/10 border border-[#e5484d]/25 text-[12px] text-[#e5484d]" dir="ltr">
             {pairingError}
@@ -348,30 +360,7 @@ export function ZeroPcView({ lang, engineOnline, devices, onLoadIpaIntoWorkbench
                     <button
                       type="button"
                       onClick={async () => {
-                        let ok = false
-                        try {
-                          if (navigator.clipboard?.writeText) {
-                            await navigator.clipboard.writeText(p.file_path)
-                            ok = true
-                          }
-                        } catch {
-                          ok = false
-                        }
-                        if (!ok) {
-                          try {
-                            const ta = document.createElement('textarea')
-                            ta.value = p.file_path
-                            ta.style.position = 'fixed'
-                            ta.style.opacity = '0'
-                            document.body.appendChild(ta)
-                            ta.select()
-                            ok = document.execCommand('copy')
-                            document.body.removeChild(ta)
-                          } catch {
-                            ok = false
-                          }
-                        }
-                        if (ok) {
+                        if (await copyText(p.file_path)) {
                           setCopiedPath(p.file_path)
                           window.setTimeout(() => setCopiedPath(null), 1600)
                         }

@@ -12,6 +12,16 @@ from pathlib import Path
 from typing import Any
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_MAX_PLIST_BYTES = 8 * 1024 * 1024
+_MAX_ICON_PNG_BYTES = 16 * 1024 * 1024
+
+
+def _read_zip_limited(zf: zipfile.ZipFile, member: str, max_bytes: int) -> bytes:
+    with zf.open(member, "r") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"ZIP entry '{member}' exceeds safety limit ({max_bytes} bytes)")
+    return data
 
 _MACHO_CPU_TYPES = {
     0x0100000C: "arm64",
@@ -265,7 +275,7 @@ def inspect_ipa(ipa_path: str | Path) -> dict[str, Any]:
         if info_plist_member not in names_set:
             raise ValueError(f"Missing Info.plist inside {app_prefix}")
 
-        plist = plistlib.loads(zf.read(info_plist_member))
+        plist = plistlib.loads(_read_zip_limited(zf, info_plist_member, _MAX_PLIST_BYTES))
         if not isinstance(plist, dict):
             raise ValueError(f"Invalid Info.plist inside {app_prefix}: root element is not a dictionary")
         executable_name = str(plist.get("CFBundleExecutable") or "")
@@ -351,7 +361,7 @@ def inspect_ipa(ipa_path: str | Path) -> dict[str, Any]:
         )
         if icon_candidates:
             try:
-                raw_icon = zf.read(icon_candidates[0])
+                raw_icon = _read_zip_limited(zf, icon_candidates[0], _MAX_ICON_PNG_BYTES)
                 clean_png = uncrush_ios_png(raw_icon)
                 icon_b64 = "data:image/png;base64," + base64.b64encode(clean_png).decode("ascii")
             except Exception:
@@ -558,7 +568,7 @@ def detect_special_app_in_ipa(ipa_path: str | Path) -> str | None:
             info_member = app_prefix + "Info.plist"
             if info_member not in names_set:
                 return None
-            plist = plistlib.loads(zf.read(info_member))
+            plist = plistlib.loads(_read_zip_limited(zf, info_member, _MAX_PLIST_BYTES))
             bid = str(plist.get("CFBundleIdentifier") or "")
             if bid.startswith("com.signforge.mobile"):
                 return "signforge_mobile"
@@ -568,7 +578,7 @@ def detect_special_app_in_ipa(ipa_path: str | Path) -> str | None:
             for member in names:
                 if member.startswith(app_prefix + "Frameworks/") and member.endswith(".framework/Info.plist"):
                     try:
-                        fw_pl = plistlib.loads(zf.read(member))
+                        fw_pl = plistlib.loads(_read_zip_limited(zf, member, _MAX_PLIST_BYTES))
                         if fw_pl.get("SFSignForgeEmbedded") is True:
                             return "signforge_allinone"
                         if str(fw_pl.get("CFBundleIdentifier") or "").startswith("com.SideStore.SideStore"):

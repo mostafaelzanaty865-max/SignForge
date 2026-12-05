@@ -419,7 +419,7 @@ def sign_ipa_sync(
         # Remove stale embedded.mobileprovision inside nested .appex / Watch bundles before embedding ours
         for nested_mp in app_dir.rglob("embedded.mobileprovision"):
             if nested_mp != app_dir / "embedded.mobileprovision":
-                nested_mp.unlink(missing_ok=True)
+                _win_long_path(nested_mp).unlink(missing_ok=True)
 
         # Embed target mobileprovision & extract concrete entitlements XML (expanding any wildcard .*)
         embedded_mp = app_dir / "embedded.mobileprovision"
@@ -448,12 +448,13 @@ def sign_ipa_sync(
         )
 
         # Embed dedicated provisioning profiles & extract scoped entitlements for any kept PlugIns/*.appex
-        # (specifically PlugIns/LiveProcess.appex for Simultaneous Multi-App Multitask!).
-        ext_profiles_ci: dict[str, Path] = {
-            k.strip().lower(): Path(v)
+        # (specifically PlugIns/LiveProcess.appex for Simultaneous Multi-App Multitask, or wildcard cert extensions).
+        ext_profiles_ci: dict[str, tuple[str, Path]] = {
+            k.strip().lower(): (k.strip(), Path(v))
             for k, v in (extension_profiles or {}).items()
             if isinstance(k, str) and v
         }
+        is_wildcard_profile = "*" in str(profile_meta.get("bundle_id_pattern") or "")
         scoped_ext_entitlements: list[tuple[str, Path, Path, str]] = []
         plugins_dir = app_dir / "PlugIns"
         if plugins_dir.is_dir():
@@ -462,7 +463,8 @@ def sign_ipa_sync(
                 if not ext_info_p.is_file():
                     continue
                 try:
-                    ext_pl = plistlib.loads(ext_info_p.read_bytes())
+                    ext_raw_bytes = ext_info_p.read_bytes()
+                    ext_pl = plistlib.loads(ext_raw_bytes)
                 except Exception:
                     continue
                 if not isinstance(ext_pl, dict):
@@ -471,14 +473,24 @@ def sign_ipa_sync(
                 ext_exec = str(ext_pl.get("CFBundleExecutable") or "").strip()
                 if not ext_bid:
                     continue
-                matched_ext_mp = ext_profiles_ci.get(ext_bid.lower())
-                if not matched_ext_mp or not matched_ext_mp.is_file():
+                matched_entry = ext_profiles_ci.get(ext_bid.lower())
+                if not matched_entry or not matched_entry[1].is_file():
                     # Match by extension suffix (e.g. "liveprocess") if exact casing differed
                     ext_suffix = ext_bid.rsplit(".", 1)[-1].lower()
-                    for k_low, p_val in ext_profiles_ci.items():
+                    for k_low, (orig_k, p_val) in ext_profiles_ci.items():
                         if k_low.endswith("." + ext_suffix) and p_val.is_file():
-                            matched_ext_mp = p_val
+                            matched_entry = (orig_k, p_val)
                             break
+                matched_ext_mp: Path | None = None
+                if matched_entry and matched_entry[1].is_file():
+                    orig_ext_bid, matched_ext_mp = matched_entry
+                    if orig_ext_bid and orig_ext_bid != ext_bid:
+                        ext_pl["CFBundleIdentifier"] = orig_ext_bid
+                        ext_info_p.write_bytes(dump_plist_preserving_format(ext_raw_bytes, ext_pl))
+                        ext_bid = orig_ext_bid
+                elif is_wildcard_profile:
+                    # Wildcard .mobileprovision covers nested .appex bundles too
+                    matched_ext_mp = Path(profile_path)
                 if matched_ext_mp and matched_ext_mp.is_file():
                     ext_embedded = ext_dir / "embedded.mobileprovision"
                     shutil.copy2(matched_ext_mp, ext_embedded)
@@ -488,12 +500,17 @@ def sign_ipa_sync(
                         pass
                     ext_ent_path = work_dir / f"ext_{idx}_entitlements.plist"
                     is_liveprocess = ext_bid.lower().endswith("liveprocess") or ext_dir.name.lower() == "liveprocess.appex"
-                    extract_entitlements_xml(
-                        matched_ext_mp,
-                        ext_ent_path,
-                        bundle_id=ext_bid,
-                        livecontainer_keychain_groups=bool(use_lc_keychain and is_liveprocess),
-                    )
+                    try:
+                        extract_entitlements_xml(
+                            matched_ext_mp,
+                            ext_ent_path,
+                            bundle_id=ext_bid,
+                            livecontainer_keychain_groups=bool(use_lc_keychain and is_liveprocess),
+                        )
+                    except Exception as exc:
+                        raise SigningError(
+                            f"Extension entitlements extraction failed for {ext_dir.name}: {exc}"
+                        ) from exc
                     rel_ext_in_app = ext_dir.relative_to(app_dir).as_posix()
                     scoped_ext_entitlements.append((rel_ext_in_app, ext_ent_path, ext_dir, ext_exec))
                     _log(

@@ -53,9 +53,13 @@ impl Drop for HeartbeatGuard {
 }
 
 pub async fn start_heartbeat_guard(provider: &TcpProvider) -> Result<HeartbeatGuard, String> {
-    let initial_hb = HeartbeatClient::connect(provider)
-        .await
-        .map_err(|e| format!("Failed to start iOS Heartbeat keep-alive: {}", format_idevice_error(&e)))?;
+    let initial_hb = tokio::time::timeout(
+        Duration::from_secs(8),
+        HeartbeatClient::connect(provider),
+    )
+    .await
+    .map_err(|_| "Timed out starting iOS Heartbeat keep-alive (8s)".to_string())?
+    .map_err(|e| format!("Failed to start iOS Heartbeat keep-alive: {}", format_idevice_error(&e)))?;
 
     let provider_clone = TcpProvider {
         addr: provider.addr,
@@ -74,13 +78,17 @@ pub async fn start_heartbeat_guard(provider: &TcpProvider) -> Result<HeartbeatGu
             let hb = match hb_opt.as_mut() {
                 Some(client) => client,
                 None => {
-                    match HeartbeatClient::connect(&provider_clone).await {
-                        Ok(new_client) => {
-                            consecutive_reconnect_failures = 0;
+                    match tokio::time::timeout(
+                        Duration::from_secs(8),
+                        HeartbeatClient::connect(&provider_clone),
+                    )
+                    .await
+                    {
+                        Ok(Ok(new_client)) => {
                             hb_opt = Some(new_client);
                             hb_opt.as_mut().unwrap()
                         }
-                        Err(_) => {
+                        Ok(Err(_)) | Err(_) => {
                             consecutive_reconnect_failures += 1;
                             if consecutive_reconnect_failures >= 15 {
                                 break;
@@ -97,24 +105,47 @@ pub async fn start_heartbeat_guard(provider: &TcpProvider) -> Result<HeartbeatGu
                     interval = next_interval.clamp(5, 60);
                     if let Err(e) = hb.send_polo().await {
                         if let Some(tx) = ready_tx.take() {
-                            let _ = tx.send(Err(format!("Heartbeat polo failed: {}", format_idevice_error(&e))));
-                            break;
+                            if tx
+                                .send(Err(format!(
+                                    "Heartbeat polo failed: {}",
+                                    format_idevice_error(&e)
+                                )))
+                                .is_ok()
+                            {
+                                break;
+                            }
                         }
                         // Drop dead socket and transparently reconnect on next iteration
+                        consecutive_reconnect_failures += 1;
+                        if consecutive_reconnect_failures >= 15 {
+                            break;
+                        }
                         hb_opt = None;
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         continue;
                     }
+                    consecutive_reconnect_failures = 0;
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(Ok(()));
                     }
                 }
                 Err(e) => {
                     if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Err(format!("Heartbeat marco failed: {}", format_idevice_error(&e))));
-                        break;
+                        if tx
+                            .send(Err(format!(
+                                "Heartbeat marco failed: {}",
+                                format_idevice_error(&e)
+                            )))
+                            .is_ok()
+                        {
+                            break;
+                        }
                     }
                     // Self-heal: iOS dropped idle heartbeat during heavy signing/upload — reconnect!
+                    consecutive_reconnect_failures += 1;
+                    if consecutive_reconnect_failures >= 15 {
+                        break;
+                    }
                     hb_opt = None;
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
@@ -122,20 +153,23 @@ pub async fn start_heartbeat_guard(provider: &TcpProvider) -> Result<HeartbeatGu
         }
     });
 
+    // Wrap immediately in HeartbeatGuard so cancelling this future while awaiting `ready_rx`
+    // still aborts the spawned Heartbeat task via `Drop`.
+    let guard = HeartbeatGuard { handle };
+
     // Give iOS up to 450ms to exchange the initial Marco/Polo ping before spawning child services;
     // fail fast if the Heartbeat session immediately terminated.
     match tokio::time::timeout(Duration::from_millis(450), ready_rx).await {
         Ok(Ok(Err(err))) => {
-            handle.abort();
             return Err(err);
         }
-        Ok(Err(_)) if handle.is_finished() => {
+        Ok(Err(_)) => {
             return Err("iOS Heartbeat keep-alive terminated unexpectedly".to_string());
         }
         _ => {}
     }
 
-    Ok(HeartbeatGuard { handle })
+    Ok(guard)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

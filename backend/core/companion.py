@@ -117,11 +117,13 @@ def _validate_public_https_url(raw_url: str) -> str:
     except ValueError as exc:
         if "not permitted" in str(exc):
             raise
-    # Resolve hostname and verify every returned IP is globally routable (blocks DNS rebinding + Tailscale/CGNAT)
+    # Resolve hostname and verify every returned IP is globally routable (fail CLOSED on DNS errors!)
     try:
         infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
-    except OSError:
-        infos = []
+    except OSError as exc:
+        raise ValueError(f"Could not resolve repository host '{host}': {exc}") from exc
+    if not infos:
+        raise ValueError(f"Repository host '{host}' returned no DNS records")
     for info in infos:
         addr = info[4][0]
         try:
@@ -322,7 +324,17 @@ def create_companion_app() -> FastAPI:
     @c_app.get("/companion/shield", dependencies=[Depends(require_bearer)])
     async def companion_shield() -> dict[str, Any]:
         try:
-            return await shield_daemon.get_unified_shield_view()
+            raw_view = await shield_daemon.get_unified_shield_view()
+            sanitized_apps = []
+            for a in raw_view.get("apps") or []:
+                cleaned = dict(a)
+                for hidden_key in ("ipa_vault_path", "account_id", "cert_id", "patch_options"):
+                    cleaned.pop(hidden_key, None)
+                sanitized_apps.append(cleaned)
+            return {
+                **raw_view,
+                "apps": sanitized_apps,
+            }
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to load Shield view: {exc}")
 
@@ -451,7 +463,7 @@ def create_companion_app() -> FastAPI:
     async def companion_sideload_url(body: CompanionSideloadUrlRequest) -> dict[str, Any]:
         ensure_app_dirs()
         try:
-            clean_url = _validate_public_https_url(body.url)
+            clean_url = await asyncio.to_thread(_validate_public_https_url, body.url)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -460,24 +472,25 @@ def create_companion_app() -> FastAPI:
         )
 
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(body.filename or "repo_app.ipa").stem).strip("._") or "repo_app"
-        tmp_dest = IPA_VAULT_DIR / f".companion_{stem[:40]}_{uuid.uuid4().hex[:8]}.part"
+        tmp_dest = TEMP_DIR / f".companion_{stem[:40]}_{uuid.uuid4().hex[:8]}.part"
         final_dest = TEMP_DIR / f"upload_repo_{uuid.uuid4().hex[:8]}_{stem[:64]}.ipa"
 
         async def _check_redirect(response: httpx.Response) -> None:
             if response.is_redirect and "location" in response.headers:
                 next_url = urljoin(str(response.url), response.headers["location"])
-                _validate_public_https_url(next_url)
+                await asyncio.to_thread(_validate_public_https_url, next_url)
 
         total = 0
         try:
             async with httpx.AsyncClient(
                 timeout=120.0,
                 follow_redirects=True,
+                max_redirects=5,
                 event_hooks={"response": [_check_redirect]},
             ) as client:
                 async with client.stream("GET", clean_url, headers={"User-Agent": f"SignForge/{APP_VERSION}"}) as resp:
                     resp.raise_for_status()
-                    _validate_public_https_url(str(resp.url))
+                    await asyncio.to_thread(_validate_public_https_url, str(resp.url))
                     with tmp_dest.open("wb") as fp:
                         async for chunk in resp.aiter_bytes(chunk_size=131072):
                             total += len(chunk)
@@ -526,6 +539,7 @@ def create_companion_app() -> FastAPI:
                 filename="ALTPairingFile.mobiledevicepairing",
                 headers={
                     "X-SignForge-Has-RPPairing": "1" if exported.get("has_rppairing") else "0",
+                    "Cache-Control": "no-store",
                 },
             )
         except HTTPException:
@@ -677,14 +691,23 @@ class CompanionBridgeManager:
         self._task = None
 
     async def rotate_token(self) -> dict[str, Any]:
-        _get_or_create_companion_token(rotate=True)
-        return self.get_status()
+        async with self._lock:
+            _get_or_create_companion_token(rotate=True)
+            return await self.get_status_async()
+
+    async def get_status_async(self) -> dict[str, Any]:
+        port = self._port if self.is_running else get_companion_port()
+        fw_present = await asyncio.to_thread(_check_windows_firewall_rule, port)
+        return self._build_status(port=port, firewall_rule_present=fw_present)
 
     def get_status(self) -> dict[str, Any]:
+        port = self._port if self.is_running else get_companion_port()
+        return self._build_status(port=port, firewall_rule_present=_check_windows_firewall_rule(port))
+
+    def _build_status(self, *, port: int, firewall_rule_present: bool | None) -> dict[str, Any]:
         settings = db.get_settings()
         enabled = bool(settings.get("companion_enabled", False))
         net = _detect_local_addresses()
-        port = self._port if self.is_running else get_companion_port()
         cfg = build_companion_config_payload(ensure_token=enabled)
         cfg["port"] = port
         uri = build_pairing_uri(cfg) if cfg.get("token") else ""
@@ -702,7 +725,7 @@ class CompanionBridgeManager:
             "all_ips": net["all_ips"],
             "token": cfg.get("token") or "",
             "pairing_uri": uri,
-            "firewall_rule_present": _check_windows_firewall_rule(port),
+            "firewall_rule_present": firewall_rule_present,
             "firewall_command": fw_cmd,
             "last_error": self._last_error,
         }

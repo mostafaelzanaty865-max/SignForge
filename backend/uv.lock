@@ -1978,7 +1978,7 @@ wheels = [
 
 [[package]]
 name = "signforge-backend"
-version = "2.0.3"
+version = "2.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
@@ -2004,7 +2004,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=43.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", specifier = ">=0.27.2" },
-    { name = "pymobiledevice3", specifier = ">=4.14.0" },
+    { name = "pymobiledevice3", specifier = ">=11.0.0" },
     { name = "python-multipart", specifier = ">=0.0.12" },
     { name = "srp", specifier = ">=1.0.21" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },

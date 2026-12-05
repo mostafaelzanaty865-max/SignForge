@@ -7,6 +7,7 @@ struct SourcesTabView: View {
     @EnvironmentObject private var store: AppStore
     @State private var newRepoURL: String = ""
     @State private var searchQuery: String = ""
+    @State private var expandedSources: Set<String> = []
 
     var body: some View {
         let l10n = store.l10n
@@ -55,7 +56,7 @@ struct SourcesTabView: View {
                                             Spacer(minLength: 8)
                                             Button {
                                                 if upd.isContainerApp && inContainer, let dl = upd.repoApp.effectiveDownloadURL {
-                                                    _ = ContainerBridge.installUrlIntoContainer(dl)
+                                                    Task { await store.installUrlIntoContainer(dl, title: upd.displayName) }
                                                 } else {
                                                     Task { await store.installRepoApp(upd.repoApp) }
                                                 }
@@ -95,13 +96,12 @@ struct SourcesTabView: View {
                                             .caseInsensitiveCompare(item.url.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) == .orderedSame
                                     }
                                     HStack(spacing: 12) {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            HStack(spacing: 6) {
-                                                Text(item.name)
-                                                    .font(.system(size: 14, weight: .semibold))
-                                                    .foregroundColor(SFTheme.textPrimary)
-                                                SFKeycap(text: item.category)
-                                            }
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(item.name)
+                                                .font(.system(size: 14, weight: .semibold))
+                                                .foregroundColor(SFTheme.textPrimary)
+                                                .lineLimit(1)
+                                            SFKeycap(text: item.category)
                                             Text(l10n.t(item.summaryAr, item.summaryEn))
                                                 .font(.system(size: 12, weight: .regular))
                                                 .foregroundColor(SFTheme.textSecondary)
@@ -231,8 +231,10 @@ struct SourcesTabView: View {
                                     .foregroundColor(SFTheme.textMuted)
                                     .padding(.vertical, 6)
                                 } else {
+                                    let isExpanded = expandedSources.contains(source.id)
+                                    let visibleApps = isExpanded ? apps : Array(apps.prefix(25))
                                     VStack(spacing: 14) {
-                                        ForEach(apps.prefix(25)) { app in
+                                        ForEach(visibleApps) { app in
                                             VStack(alignment: .leading, spacing: 14) {
                                                 HStack(spacing: 14) {
                                                     if let iconStr = app.iconURL, let iconUrl = URL(string: iconStr) {
@@ -275,7 +277,7 @@ struct SourcesTabView: View {
                                                 HStack(spacing: 10) {
                                                     if inContainer, let dlUrl = app.effectiveDownloadURL {
                                                         Button {
-                                                            _ = ContainerBridge.installUrlIntoContainer(dlUrl)
+                                                            Task { await store.installUrlIntoContainer(dlUrl, title: app.name) }
                                                         } label: {
                                                             Text(l10n.t("تثبيت في الحاوية", "Install in Container"))
                                                         }
@@ -297,6 +299,23 @@ struct SourcesTabView: View {
                                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                                                     .stroke(SFTheme.border, lineWidth: 1)
                                             )
+                                        }
+
+                                        if apps.count > 25 {
+                                            Button {
+                                                if isExpanded {
+                                                    expandedSources.remove(source.id)
+                                                } else {
+                                                    expandedSources.insert(source.id)
+                                                }
+                                            } label: {
+                                                Text(
+                                                    isExpanded
+                                                        ? l10n.t("عرض أقل (أول 25 تطبيق)", "Show fewer (first 25)")
+                                                        : l10n.t("عرض كل التطبيقات (\(apps.count))", "Show all \(apps.count) apps")
+                                                )
+                                            }
+                                            .buttonStyle(SFSecondaryButtonStyle(height: 40))
                                         }
                                     }
                                 }

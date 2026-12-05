@@ -119,7 +119,7 @@
 
   .sf-btn-primary:disabled {
     opacity: 0.42;
-    cursor: not-allowed;
+    cursor: not-allowed !important;
   }
 
   .sf-btn-secondary {
@@ -143,7 +143,7 @@
 
   .sf-btn-secondary:disabled {
     opacity: 0.45;
-    cursor: not-allowed;
+    cursor: not-allowed !important;
   }
 
   .sf-input {
@@ -205,6 +205,10 @@
 
 .sf-enter {
   animation: sf-enter 280ms var(--sf-ease) both;
+}
+
+button:disabled {
+  cursor: not-allowed !important;
 }
 
 /* Quiet custom scrollbars */

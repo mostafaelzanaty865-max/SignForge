@@ -66,7 +66,9 @@ struct SettingsTabView: View {
                                 doctorRow(
                                     ok: inContainer,
                                     label: l10n.t("حاوية التطبيقات (100% Native)", "Container runtime"),
-                                    value: inContainer ? "\(store.containerApps.count) app(s)" : "Standalone"
+                                    value: inContainer
+                                        ? l10n.t("\(store.containerApps.count) تطبيق", "\(store.containerApps.count) app(s)")
+                                        : l10n.t("مستقل", "Standalone")
                                 )
                                 if inContainer {
                                     SFDivider()
@@ -173,7 +175,7 @@ struct SettingsTabView: View {
                                                     .foregroundColor(probe.online ? SFTheme.positive : SFTheme.negative)
                                             }
                                             .padding(.horizontal, 14)
-                                            .frame(height: 44)
+                                            .frame(height: 46)
                                             .background(active ? SFTheme.surfaceRaised : SFTheme.deepest)
                                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                             .overlay(
@@ -303,21 +305,61 @@ struct SettingsTabView: View {
                                 .foregroundColor(SFTheme.textPrimary)
 
                             VStack(spacing: 10) {
-                                diagRow("Version", "SignForge Mobile v\(AppMetadata.appVersion) (\(AppMetadata.buildNumber))")
+                                diagRow(l10n.t("الإصدار", "Version"), "SignForge Mobile v\(AppMetadata.appVersion) (\(AppMetadata.buildNumber))")
                                 SFDivider()
-                                diagRow("Mode", inContainer ? "All-in-One Container" : "Standalone")
+                                diagRow(
+                                    l10n.t("الوضع", "Mode"),
+                                    inContainer ? l10n.t("حاوية شاملة (All-in-One)", "All-in-One Container") : l10n.t("مستقل", "Standalone")
+                                )
                                 if inContainer {
                                     SFDivider()
-                                    diagRow("JIT-less ZSign", ContainerBridge.hasJitlessCertificate ? "Armed" : "Pending")
+                                    diagRow(
+                                        l10n.t("شهادة JIT-less", "JIT-less ZSign"),
+                                        ContainerBridge.hasJitlessCertificate ? l10n.t("مفعّلة", "Armed") : l10n.t("بانتظار التفعيل", "Pending")
+                                    )
                                     SFDivider()
-                                    diagRow("LiveProcess Multitask", ContainerBridge.isLiveProcessInstalled ? "Armed" : "Unavailable")
+                                    diagRow(
+                                        l10n.t("تعدد التطبيقات", "LiveProcess Multitask"),
+                                        ContainerBridge.isLiveProcessInstalled ? l10n.t("مفعّل", "Armed") : l10n.t("غير متاح", "Unavailable")
+                                    )
                                 }
                                 SFDivider()
-                                diagRow("Rust Core", "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? "2.0.3")")
+                                diagRow(l10n.t("محرك Rust", "Rust Core"), "\(store.rustVersion?.name ?? "signforge-core") v\(store.rustVersion?.version ?? AppMetadata.appVersion)")
                                 SFDivider()
-                                diagRow("Vault IPAs", "\(store.vaultItems.count)")
+                                diagRow(l10n.t("ملفات الخزنة", "Vault IPAs"), "\(store.vaultItems.count)")
                                 SFDivider()
-                                diagRow("Author", "Mostafa Elzanaty (GPL-3.0)")
+                                diagRow(l10n.t("المطوّر", "Author"), "Mostafa Elzanaty (GPL-3.0)")
+                            }
+
+                            if store.hasNewerReleaseAvailable, let tag = store.latestReleaseTag {
+                                HStack(spacing: 10) {
+                                    SFStatusDot(color: SFTheme.positive)
+                                    Text(l10n.t("يتوفر إصدار جديد: v\(tag)", "New release available: v\(tag)"))
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundColor(SFTheme.positive)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 6)
+                                    if let urlStr = store.latestReleaseUrl, let url = URL(string: urlStr) {
+                                        Button {
+                                            UIApplication.shared.open(url)
+                                        } label: {
+                                            Text(l10n.t("عرض", "View"))
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundColor(SFTheme.deepest)
+                                                .padding(.horizontal, 12)
+                                                .frame(height: 30)
+                                                .background(SFTheme.positive)
+                                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                        }
+                                    }
+                                }
+                                .padding(12)
+                                .background(SFTheme.positive.opacity(0.10))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(SFTheme.positive.opacity(0.35), lineWidth: 1)
+                                )
                             }
 
                             Button {

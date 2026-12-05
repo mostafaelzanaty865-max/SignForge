@@ -8,7 +8,8 @@ body:
     attributes:
       label: Target Area
       options:
-        - Windows Desktop Studio
+        - Cross-Platform Desktop Studio (Windows / macOS / Linux)
+        - Standalone CLI (signforge-cli)
         - SignForge Mobile / All-in-One Container
         - Multi-App Multitask (LiveProcess)
         - Notifications & Automation

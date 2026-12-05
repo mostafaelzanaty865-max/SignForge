@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import type { Dispatch, SetStateAction } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -35,7 +36,15 @@ interface WorkbenchViewProps {
   signingMode: 'apple_id' | 'certificate'
   onSetSigningMode: (mode: 'apple_id' | 'certificate') => void
   patch: PatchOptions
-  onSetPatch: (patch: PatchOptions) => void
+  onSetPatch: Dispatch<SetStateAction<PatchOptions>>
+  selectedDevice: string
+  onSelectDevice: (udid: string) => void
+  selectedAccount: string
+  onSelectAccount: (id: string) => void
+  selectedCert: string
+  onSelectCert: (id: string) => void
+  autoRefresh: boolean
+  onSetAutoRefresh: (v: boolean) => void
   activeJob: SideloadJob | null
   onJobStarted: (job: SideloadJob) => void
   onClearJob: () => void
@@ -53,6 +62,14 @@ export function WorkbenchView({
   onSetSigningMode,
   patch,
   onSetPatch,
+  selectedDevice,
+  onSelectDevice,
+  selectedAccount,
+  onSelectAccount,
+  selectedCert,
+  onSelectCert,
+  autoRefresh,
+  onSetAutoRefresh,
   activeJob,
   onJobStarted,
   onClearJob,
@@ -64,6 +81,8 @@ export function WorkbenchView({
   const tweakInputRef = useRef<HTMLInputElement | null>(null)
   const logsEndRef = useRef<HTMLDivElement | null>(null)
   const dragDepthRef = useRef(0)
+  const activeIpaPathRef = useRef<string | null>(activeIpa?.file_path ?? null)
+  activeIpaPathRef.current = activeIpa?.file_path ?? null
 
   const [dragging, setDragging] = useState(false)
   const [localPath, setLocalPath] = useState('')
@@ -71,13 +90,10 @@ export function WorkbenchView({
   const [inspectError, setInspectError] = useState<string | null>(null)
   const [uploadingTweak, setUploadingTweak] = useState(false)
   const [tweakError, setTweakError] = useState<string | null>(null)
+  const [localTweakPath, setLocalTweakPath] = useState('')
 
   const [showPatch, setShowPatch] = useState(false)
 
-  const [selectedDevice, setSelectedDevice] = useState<string>('')
-  const [selectedAccount, setSelectedAccount] = useState<string>('')
-  const [selectedCert, setSelectedCert] = useState<string>('')
-  const [autoRefresh, setAutoRefresh] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [showLogs, setShowLogs] = useState(true)
@@ -89,28 +105,33 @@ export function WorkbenchView({
   const resolvedAccount = accounts.some((a) => a.id === selectedAccount)
     ? selectedAccount
     : accounts[0]?.id || ''
-  const resolvedCert = certificates.some((c) => c.id === selectedCert)
-    ? selectedCert
-    : certificates[0]?.id || ''
+  const resolvedCertObj = certificates.find((c) => c.id === selectedCert) || certificates[0] || null
+  const resolvedCert = resolvedCertObj?.id || ''
+  const isStaticLongTermCert = signingMode === 'certificate' && Boolean(resolvedCertObj) && !resolvedCertObj?.is_free_7day
 
   // Reconcile stale selection state whenever devices/accounts/certificates change
   useEffect(() => {
     if (selectedDevice && !devices.some((d) => d.udid === selectedDevice)) {
-      setSelectedDevice(defaultDevice?.udid || '')
+      onSelectDevice(defaultDevice?.udid || '')
     }
-  }, [devices, selectedDevice, defaultDevice])
+  }, [devices, selectedDevice, defaultDevice, onSelectDevice])
 
   useEffect(() => {
     if (selectedAccount && !accounts.some((a) => a.id === selectedAccount)) {
-      setSelectedAccount(accounts[0]?.id || '')
+      onSelectAccount(accounts[0]?.id || '')
     }
-  }, [accounts, selectedAccount])
+  }, [accounts, selectedAccount, onSelectAccount])
 
   useEffect(() => {
     if (selectedCert && !certificates.some((c) => c.id === selectedCert)) {
-      setSelectedCert(certificates[0]?.id || '')
+      onSelectCert(certificates[0]?.id || '')
     }
-  }, [certificates, selectedCert])
+  }, [certificates, selectedCert, onSelectCert])
+
+  useEffect(() => {
+    setTweakError(null)
+    setLocalTweakPath('')
+  }, [activeIpa?.file_path])
 
   useEffect(() => {
     if (showLogs && logsEndRef.current) {
@@ -118,7 +139,7 @@ export function WorkbenchView({
     }
   }, [activeJob?.logs.length, showLogs])
 
-  function setPatch(next: PatchOptions) {
+  function setPatch(next: PatchOptions | ((prev: PatchOptions) => PatchOptions)) {
     onSetPatch(next)
   }
 
@@ -170,7 +191,7 @@ export function WorkbenchView({
         signing_mode: signingMode,
         account_id: signingMode === 'apple_id' ? resolvedAccount : null,
         cert_id: signingMode === 'certificate' ? resolvedCert : null,
-        auto_refresh: autoRefresh,
+        auto_refresh: isStaticLongTermCert ? false : autoRefresh,
         patch_options: patch as unknown as Record<string, unknown>,
       })
       onJobStarted(res.job)
@@ -190,6 +211,7 @@ export function WorkbenchView({
     resolvedDevicePaired &&
     ((signingMode === 'apple_id' && Boolean(resolvedAccount)) ||
       (signingMode === 'certificate' && Boolean(resolvedCert))) &&
+    !uploadingTweak &&
     !submitting &&
     !isJobActive
 
@@ -375,6 +397,8 @@ export function WorkbenchView({
                     onClick={() => {
                       setSubmitError(null)
                       setInspectError(null)
+                      setTweakError(null)
+                      setLocalTweakPath('')
                       onSetActiveIpa(null)
                     }}
                     className="sf-btn-secondary h-8 px-2.5 text-[12px] flex items-center gap-1.5 shrink-0 cursor-pointer"
@@ -389,7 +413,12 @@ export function WorkbenchView({
                   <div className="bg-[#141415] border border-[rgba(237,237,237,0.06)] rounded-[8px] p-3">
                     <div className="text-[12px] text-[#85858b]">{t.appIdsNeeded}</div>
                     <div className="text-[18px] font-medium text-[#ededed] font-mono-tabular mt-1">
-                      {patch.strip_plugins ? 1 : activeIpa.estimated_app_ids_needed}
+                      {Math.max(
+                        1,
+                        activeIpa.estimated_app_ids_needed -
+                          (patch.strip_plugins ? activeIpa.app_extensions_count : 0) -
+                          (patch.strip_watch && activeIpa.has_watch_app ? 1 : 0),
+                      )}
                     </div>
                   </div>
                   <div className="bg-[#141415] border border-[rgba(237,237,237,0.06)] rounded-[8px] p-3">
@@ -531,23 +560,36 @@ export function WorkbenchView({
                         <input
                           ref={tweakInputRef}
                           type="file"
+                          multiple
                           accept=".dylib,.deb"
                           className="sr-only"
                           onChange={async (e) => {
-                            const f = e.target.files?.[0]
+                            const files = Array.from(e.target.files || [])
                             e.target.value = ''
-                            if (!f) return
+                            if (files.length === 0) return
+                            const ipaPathAtStart = activeIpaPathRef.current
                             setUploadingTweak(true)
                             setTweakError(null)
                             try {
-                              const res = await api.uploadTweak(f)
-                              const existing = patch.inject_dylibs || []
-                              setPatch({
-                                ...patch,
-                                inject_dylibs: [...existing, res.file_path],
+                              const uploaded: string[] = []
+                              for (const f of files) {
+                                const res = await api.uploadTweak(f)
+                                if (activeIpaPathRef.current !== ipaPathAtStart) return
+                                uploaded.push(res.file_path)
+                              }
+                              if (activeIpaPathRef.current !== ipaPathAtStart) return
+                              setPatch((prev) => {
+                                const cur = prev.inject_dylibs || []
+                                const merged = [...cur]
+                                for (const p of uploaded) {
+                                  if (!merged.includes(p)) merged.push(p)
+                                }
+                                return { ...prev, inject_dylibs: merged }
                               })
                             } catch (err) {
-                              setTweakError(err instanceof Error ? err.message : String(err))
+                              if (activeIpaPathRef.current === ipaPathAtStart) {
+                                setTweakError(err instanceof Error ? err.message : String(err))
+                              }
                             } finally {
                               setUploadingTweak(false)
                             }
@@ -571,24 +613,88 @@ export function WorkbenchView({
                           </span>
                         </button>
                       </div>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          dir="ltr"
+                          value={localTweakPath}
+                          onChange={(e) => setLocalTweakPath(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              const clean = localTweakPath.trim().replace(/^"|"$/g, '')
+                              if (!clean) return
+                              if (!/\.(dylib|deb|framework|bundle)$/i.test(clean)) {
+                                setTweakError(
+                                  isAr
+                                    ? 'يدعم المسار المحلي .dylib أو .deb أو .framework أو .bundle فقط'
+                                    : 'Local path must end with .dylib, .deb, .framework, or .bundle',
+                                )
+                                return
+                              }
+                              setTweakError(null)
+                              setPatch((prev) => {
+                                const cur = prev.inject_dylibs || []
+                                if (cur.includes(clean)) return prev
+                                return { ...prev, inject_dylibs: [...cur, clean] }
+                              })
+                              setLocalTweakPath('')
+                            }
+                          }}
+                          placeholder={
+                            isAr
+                              ? 'أو مسار محلي لـ .framework / .bundle / .dylib'
+                              : 'Or local .framework / .bundle / .dylib path'
+                          }
+                          className="sf-input flex-1 h-8 px-2.5 text-[12px] font-mono-tabular"
+                        />
+                        <button
+                          type="button"
+                          disabled={!localTweakPath.trim()}
+                          onClick={() => {
+                            const clean = localTweakPath.trim().replace(/^"|"$/g, '')
+                            if (!clean) return
+                            if (!/\.(dylib|deb|framework|bundle)$/i.test(clean)) {
+                              setTweakError(
+                                isAr
+                                  ? 'يدعم المسار المحلي .dylib أو .deb أو .framework أو .bundle فقط'
+                                  : 'Local path must end with .dylib, .deb, .framework, or .bundle',
+                              )
+                              return
+                            }
+                            setTweakError(null)
+                            setPatch((prev) => {
+                              const cur = prev.inject_dylibs || []
+                              if (cur.includes(clean)) return prev
+                              return { ...prev, inject_dylibs: [...cur, clean] }
+                            })
+                            setLocalTweakPath('')
+                          }}
+                          className="sf-btn-secondary h-8 px-3 text-[12px] shrink-0 cursor-pointer"
+                        >
+                          {isAr ? 'إدراج' : 'Add path'}
+                        </button>
+                      </div>
                       {tweakError && <div className="text-[12px] text-[#e5484d]">{tweakError}</div>}
                       {(patch.inject_dylibs || []).length > 0 && (
                         <div className="flex flex-wrap gap-2">
                           {(patch.inject_dylibs || []).map((tp) => {
-                            const fname = tp.split(/[\\/]/).pop() || tp
+                            const rawName = tp.split(/[\\/]/).pop() || tp
+                            const fname = rawName.replace(/^[0-9a-f]{8}_/i, '')
                             return (
                               <span
                                 key={tp}
+                                title={tp}
                                 className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[7px] bg-[#141415] border border-[#3b82f6]/40 text-[12px] font-mono-tabular text-[#ededed]"
                               >
                                 <span dir="ltr">{fname}</span>
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    setPatch({
-                                      ...patch,
-                                      inject_dylibs: (patch.inject_dylibs || []).filter((x) => x !== tp),
-                                    })
+                                    setPatch((prev) => ({
+                                      ...prev,
+                                      inject_dylibs: (prev.inject_dylibs || []).filter((x) => x !== tp),
+                                    }))
                                   }
                                   className="text-[#85858b] hover:text-[#e5484d] cursor-pointer"
                                 >
@@ -727,7 +833,7 @@ export function WorkbenchView({
             <label className="block text-[12px] text-[#a1a1a6] mb-1.5">{t.targetDevice}</label>
             <select
               value={resolvedDevice}
-              onChange={(e) => setSelectedDevice(e.target.value)}
+              onChange={(e) => onSelectDevice(e.target.value)}
               className="sf-input w-full h-10 px-3 text-[13px]"
               dir={devices.length > 0 ? 'ltr' : undefined}
             >
@@ -791,7 +897,7 @@ export function WorkbenchView({
               {accounts.length > 0 ? (
                 <select
                   value={resolvedAccount}
-                  onChange={(e) => setSelectedAccount(e.target.value)}
+                  onChange={(e) => onSelectAccount(e.target.value)}
                   className="sf-input w-full h-10 px-3 text-[13px]"
                   dir="ltr"
                 >
@@ -817,7 +923,7 @@ export function WorkbenchView({
               {certificates.length > 0 ? (
                 <select
                   value={resolvedCert}
-                  onChange={(e) => setSelectedCert(e.target.value)}
+                  onChange={(e) => onSelectCert(e.target.value)}
                   className="sf-input w-full h-10 px-3 text-[13px]"
                 >
                   {certificates.map((c) => (
@@ -839,16 +945,27 @@ export function WorkbenchView({
           )}
 
           {/* 7-Day Shield Enrollment Toggle */}
-          <label className="flex items-start gap-3 p-3.5 rounded-[10px] bg-[#141415] border border-[rgba(237,237,237,0.08)] cursor-pointer">
+          <label
+            className={`flex items-start gap-3 p-3.5 rounded-[10px] bg-[#141415] border border-[rgba(237,237,237,0.08)] ${
+              isStaticLongTermCert ? 'opacity-55 cursor-not-allowed' : 'cursor-pointer'
+            }`}
+          >
             <input
               type="checkbox"
-              checked={autoRefresh}
-              onChange={(e) => setAutoRefresh(e.target.checked)}
+              disabled={isStaticLongTermCert}
+              checked={isStaticLongTermCert ? false : autoRefresh}
+              onChange={(e) => onSetAutoRefresh(e.target.checked)}
               className="accent-[#3b82f6] w-4 h-4 mt-0.5 shrink-0"
             />
             <div>
               <div className="text-[13px] font-medium text-[#ededed]">{t.enableAutoRefresh}</div>
-              <div className="text-[12px] text-[#85858b] mt-0.5">{t.enableAutoRefreshDesc}</div>
+              <div className="text-[12px] text-[#85858b] mt-0.5">
+                {isStaticLongTermCert
+                  ? isAr
+                    ? 'شهادات P12 السنوية لا تحتاج للتجديد الأسبوعي (صالحة حتى تاريخ انتهاء الشهادة)'
+                    : 'Long-term .p12 certificates do not need 7-day auto-refresh'
+                  : t.enableAutoRefreshDesc}
+              </div>
             </div>
           </label>
 

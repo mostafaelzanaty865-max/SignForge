@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 import importlib.metadata
+import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
 
@@ -52,6 +53,11 @@ hiddenimports = (
         "h11",
         "multipart",
         "python_multipart",
+        "lzma",
+        "_lzma",
+        "backports.zstd",
+        "pymobiledevice3.services.springboard",
+        "pymobiledevice3.services.mobile_image_mounter",
     ]
 )
 
@@ -97,7 +103,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=False,
+    console=(sys.platform != "win32"),
 )
 coll = COLLECT(
     exe,

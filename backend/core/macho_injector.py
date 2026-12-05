@@ -23,6 +23,8 @@ from pathlib import Path
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
 FAT_CIGAM = 0xBEBAFECA
+FAT_MAGIC_64 = 0xCAFEBABF
+FAT_CIGAM_64 = 0xBFBAFECA
 
 LC_SEGMENT_64 = 0x19
 LC_LOAD_DYLIB = 0x0000000C
@@ -31,14 +33,17 @@ LC_ID_DYLIB = 0x0000000D
 
 _AR_MAGIC = b"!<arch>\n"
 _MAX_DEB_MEMBER_BYTES = 128 * 1024 * 1024  # 128 MB safety cap per tar entry
+_MAX_DEB_TAR_BYTES = 256 * 1024 * 1024     # 256 MB cap for decompressed data.tar
+_MAX_DEB_TOTAL_BYTES = 512 * 1024 * 1024   # 512 MB cumulative cap across all extracted entries
+_MAX_DEB_FILES = 4096
 
-# Common legacy jailbreak paths that can be safely remapped in-place if shorter/equal
-_LEGACY_SUBSTRATE_PREFIXES = (
-    b"/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
-    b"/var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
-    b"/usr/lib/libsubstrate.dylib",
-    b"/var/jb/usr/lib/libsubstrate.dylib",
-)
+# Common legacy jailbreak paths that can be safely remapped in-place (each target <= legacy length)
+_LEGACY_SUBSTRATE_MAP: dict[bytes, bytes] = {
+    b"/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate": b"@rpath/CydiaSubstrate.framework/CydiaSubstrate",
+    b"/var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate": b"@rpath/CydiaSubstrate.framework/CydiaSubstrate",
+    b"/usr/lib/libsubstrate.dylib": b"@rpath/libsubstrate.dylib",
+    b"/var/jb/usr/lib/libsubstrate.dylib": b"@rpath/libsubstrate.dylib",
+}
 
 
 @dataclass
@@ -55,7 +60,7 @@ def _align8(size: int) -> int:
 
 def _parse_load_commands_64(buf: bytearray, slice_offset: int, slice_size: int) -> tuple[int, int, int, list[str]]:
     """Return (ncmds, sizeofcmds, min_section_offset, existing_dylib_paths) for a 64-bit Mach-O slice."""
-    if slice_offset + 32 > len(buf) or slice_size < 32:
+    if slice_offset < 0 or slice_size < 32 or slice_offset + slice_size > len(buf):
         raise ValueError("Mach-O 64-bit slice truncated")
     magic, _cputype, _cpusubtype, _filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack_from(
         "<IIIIIIII", buf, slice_offset
@@ -144,12 +149,45 @@ def _inject_slice_64(
     return True
 
 
+def _iter_fat_slices(buf: bytearray) -> list[tuple[int, int]] | None:
+    """Return [(offset, size), ...] for valid FAT32/FAT64 universal Mach-O binaries, or None if not Fat."""
+    if len(buf) < 8:
+        return None
+    magic_be = struct.unpack_from(">I", buf, 0)[0]
+    if magic_be in (FAT_MAGIC, FAT_CIGAM):
+        endian = ">" if magic_be == FAT_MAGIC else "<"
+        is_64 = False
+        stride = 20
+    elif magic_be in (FAT_MAGIC_64, FAT_CIGAM_64):
+        endian = ">" if magic_be == FAT_MAGIC_64 else "<"
+        is_64 = True
+        stride = 32
+    else:
+        return None
+
+    nfat = struct.unpack_from(f"{endian}I", buf, 4)[0]
+    if nfat == 0 or nfat > 16:
+        raise ValueError(f"Invalid Fat Mach-O architecture count: {nfat}")
+    slices: list[tuple[int, int]] = []
+    for i in range(nfat):
+        entry_off = 8 + i * stride
+        if entry_off + stride > len(buf):
+            raise ValueError("Truncated Fat Mach-O header")
+        if is_64:
+            _cpu, _sub, offset, size, _align, _res = struct.unpack_from(f"{endian}IIQQII", buf, entry_off)
+        else:
+            _cpu, _sub, offset, size, _align = struct.unpack_from(f"{endian}IIIII", buf, entry_off)
+        if offset + size > len(buf):
+            raise ValueError("Fat Mach-O slice exceeds file bounds")
+        slices.append((offset, size))
+    return slices
+
+
 def list_macho_load_dylibs(binary_path: str | Path) -> list[str]:
     """Return all LC_LOAD_DYLIB / LC_LOAD_WEAK_DYLIB paths recorded in a 64-bit or Fat Mach-O."""
     raw = bytearray(Path(binary_path).read_bytes())
     if len(raw) < 32:
         return []
-    magic_be = struct.unpack_from(">I", raw, 0)[0]
     magic_le = struct.unpack_from("<I", raw, 0)[0]
     found: list[str] = []
 
@@ -157,14 +195,10 @@ def list_macho_load_dylibs(binary_path: str | Path) -> list[str]:
         _, _, _, dylibs = _parse_load_commands_64(raw, 0, len(raw))
         return dylibs
 
-    if magic_be in (FAT_MAGIC, FAT_CIGAM):
-        nfat = struct.unpack_from(">I", raw, 4)[0]
-        for i in range(min(nfat, 16)):
-            entry_off = 8 + i * 20
-            if entry_off + 20 > len(raw):
-                break
-            _cpu, _sub, offset, size, _align = struct.unpack_from(">IIIII", raw, entry_off)
-            if offset + 32 <= len(raw) and struct.unpack_from("<I", raw, offset)[0] == MH_MAGIC_64:
+    slices = _iter_fat_slices(raw)
+    if slices is not None:
+        for offset, size in slices:
+            if size >= 32 and struct.unpack_from("<I", raw, offset)[0] == MH_MAGIC_64:
                 _, _, _, dylibs = _parse_load_commands_64(raw, offset, size)
                 for d in dylibs:
                     if d not in found:
@@ -182,30 +216,23 @@ def inject_load_dylib(binary_path: str | Path, install_name: str, *, weak: bool 
     if len(buf) < 32:
         raise ValueError(f"File is too small to be a Mach-O binary: {target.name}")
 
-    magic_be = struct.unpack_from(">I", buf, 0)[0]
     magic_le = struct.unpack_from("<I", buf, 0)[0]
 
     patched_any = False
     if magic_le == MH_MAGIC_64:
         patched_any = _inject_slice_64(buf, 0, len(buf), install_name, weak=weak)
-    elif magic_be in (FAT_MAGIC, FAT_CIGAM):
-        nfat = struct.unpack_from(">I", buf, 4)[0]
-        if nfat == 0 or nfat > 16:
-            raise ValueError(f"Invalid Fat Mach-O architecture count: {nfat}")
+    else:
+        slices = _iter_fat_slices(buf)
+        if slices is None:
+            raise ValueError(f"Unrecognized Mach-O binary format in {target.name}")
         slices_64 = 0
-        for i in range(nfat):
-            entry_off = 8 + i * 20
-            if entry_off + 20 > len(buf):
-                raise ValueError("Truncated Fat Mach-O header")
-            _cpu, _sub, offset, size, _align = struct.unpack_from(">IIIII", buf, entry_off)
-            if offset + 32 <= len(buf) and struct.unpack_from("<I", buf, offset)[0] == MH_MAGIC_64:
+        for offset, size in slices:
+            if size >= 32 and struct.unpack_from("<I", buf, offset)[0] == MH_MAGIC_64:
                 slices_64 += 1
                 if _inject_slice_64(buf, offset, size, install_name, weak=weak):
                     patched_any = True
         if slices_64 == 0:
             raise ValueError("Fat Mach-O contains no 64-bit ARM64/x86_64 slice")
-    else:
-        raise ValueError(f"Unrecognized Mach-O binary format in {target.name}")
 
     if patched_any:
         target.write_bytes(bytes(buf))
@@ -213,22 +240,23 @@ def inject_load_dylib(binary_path: str | Path, install_name: str, *, weak: bool 
 
 
 def remap_legacy_substrate_refs(dylib_path: str | Path) -> int:
-    """Safely rewrite legacy jailbreak substrate load-command paths inside an injected .dylib in-place.
+    """Safely rewrite legacy jailbreak substrate load-command paths inside an injected Mach-O in-place.
 
-    Replaces `/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate` (and `/var/jb/...`)
-    with `@rpath/CydiaSubstrate.framework/CydiaSubstrate` using NUL padding so command sizes
-    remain untouched and binary offsets stay 100% intact.
+    Replaces `/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate` with
+    `@rpath/CydiaSubstrate.framework/CydiaSubstrate` and `/usr/lib/libsubstrate.dylib` with
+    `@rpath/libsubstrate.dylib` using NUL padding so command sizes and binary offsets stay intact.
     """
     target = Path(dylib_path)
     raw = bytearray(target.read_bytes())
     if len(raw) < 32:
         return 0
 
-    replacement = b"@rpath/CydiaSubstrate.framework/CydiaSubstrate"
     rewrites = 0
 
     def _patch_slice(slice_offset: int, slice_size: int) -> None:
         nonlocal rewrites
+        if slice_offset < 0 or slice_size < 32 or slice_offset + slice_size > len(raw):
+            return
         magic, _cpu, _sub, _ft, ncmds, sizeofcmds, _fl, _res = struct.unpack_from("<IIIIIIII", raw, slice_offset)
         if magic != MH_MAGIC_64:
             return
@@ -247,25 +275,25 @@ def remap_legacy_substrate_refs(dylib_path: str | Path) -> int:
                 if 24 <= name_off < cmdsize:
                     slot_len = cmdsize - name_off
                     cur_bytes = bytes(raw[cursor + name_off : cursor + cmdsize]).split(b"\x00", 1)[0]
-                    if cur_bytes in _LEGACY_SUBSTRATE_PREFIXES and len(replacement) + 1 <= slot_len:
+                    replacement = _LEGACY_SUBSTRATE_MAP.get(cur_bytes)
+                    if replacement and len(replacement) + 1 <= slot_len:
                         padded = replacement + b"\x00" * (slot_len - len(replacement))
                         raw[cursor + name_off : cursor + cmdsize] = padded
                         rewrites += 1
             cursor += cmdsize
 
-    magic_be = struct.unpack_from(">I", raw, 0)[0]
     magic_le = struct.unpack_from("<I", raw, 0)[0]
     if magic_le == MH_MAGIC_64:
         _patch_slice(0, len(raw))
-    elif magic_be in (FAT_MAGIC, FAT_CIGAM):
-        nfat = struct.unpack_from(">I", raw, 4)[0]
-        for i in range(min(nfat, 16)):
-            entry_off = 8 + i * 20
-            if entry_off + 20 > len(raw):
-                break
-            _c, _s, off, sz, _a = struct.unpack_from(">IIIII", raw, entry_off)
-            if off + 32 <= len(raw) and struct.unpack_from("<I", raw, off)[0] == MH_MAGIC_64:
-                _patch_slice(off, sz)
+    else:
+        try:
+            slices = _iter_fat_slices(raw)
+        except ValueError:
+            slices = None
+        if slices is not None:
+            for off, sz in slices:
+                if sz >= 32 and struct.unpack_from("<I", raw, off)[0] == MH_MAGIC_64:
+                    _patch_slice(off, sz)
 
     if rewrites:
         target.write_bytes(bytes(raw))
@@ -316,20 +344,30 @@ def extract_deb_tweak(deb_path: str | Path, staging_dir: str | Path) -> Extracte
         try:
             from compression import zstd as _std_zstd  # type: ignore[import-not-found]
 
-            decompressed = _std_zstd.decompress(raw_tar)
+            with _std_zstd.ZstdFile(io.BytesIO(raw_tar), "rb") as zf:
+                decompressed = zf.read(_MAX_DEB_TAR_BYTES + 1)
         except Exception:
             pass
-        # 2) Optional zstandard wheel
+        # 2) backports.zstd (bundled with pymobiledevice3 11+ on Windows/macOS/Linux!)
+        if decompressed is None:
+            try:
+                from backports import zstd as _bp_zstd  # type: ignore[import-not-found]
+
+                with _bp_zstd.ZstdFile(io.BytesIO(raw_tar), "rb") as zf:
+                    decompressed = zf.read(_MAX_DEB_TAR_BYTES + 1)
+            except Exception:
+                pass
+        # 3) Optional zstandard wheel
         if decompressed is None:
             try:
                 import zstandard  # type: ignore[import-not-found]
 
                 dctx = zstandard.ZstdDecompressor()
                 with dctx.stream_reader(io.BytesIO(raw_tar)) as reader:
-                    decompressed = reader.read(_MAX_DEB_MEMBER_BYTES * 2)
+                    decompressed = reader.read(_MAX_DEB_TAR_BYTES + 1)
             except Exception:
                 pass
-        # 3) System zstd binary fallback (bundled on GitHub macOS/Linux & many dev setups)
+        # 4) System zstd binary fallback (bundled on GitHub macOS/Linux & many dev setups)
         if decompressed is None:
             zstd_bin = shutil.which("zstd")
             if zstd_bin:
@@ -340,14 +378,17 @@ def extract_deb_tweak(deb_path: str | Path, staging_dir: str | Path) -> Extracte
                     input=raw_tar,
                     capture_output=True,
                     timeout=30,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if proc.returncode == 0 and proc.stdout:
                     decompressed = proc.stdout
         if decompressed is None:
             raise ValueError(
                 f"{src.name} uses zstd compression ({member_name}). "
-                "Install the `zstandard` Python package or `zstd` CLI, or use SignForge Mobile / `signforge-cli` (built-in pure-Rust Zstd)."
+                "Install the `backports.zstd` / `zstandard` package or `zstd` CLI, or use SignForge Mobile / `signforge-cli` (built-in pure-Rust Zstd)."
             )
+        if len(decompressed) > _MAX_DEB_TAR_BYTES:
+            raise ValueError(f"Decompressed {member_name} exceeds safety cap ({_MAX_DEB_TAR_BYTES // (1024 * 1024)} MB)")
         tar_stream = io.BytesIO(decompressed)
         mode = "r:"
 
@@ -355,20 +396,26 @@ def extract_deb_tweak(deb_path: str | Path, staging_dir: str | Path) -> Extracte
     extract_root.mkdir(parents=True, exist_ok=True)
     resolved_root = extract_root.resolve()
 
+    total_extracted_bytes = 0
+    extracted_count = 0
     with tarfile.open(fileobj=tar_stream, mode=mode) as tf:
         for member in tf.getmembers():
             # Reject symlinks/hardlinks/special devices & path traversal
             if not (member.isfile() or member.isdir()):
                 continue
-            if member.size > _MAX_DEB_MEMBER_BYTES:
+            extracted_count += 1
+            if extracted_count > _MAX_DEB_FILES:
+                raise ValueError(f"Deb archive exceeds maximum entry count ({_MAX_DEB_FILES})")
+            if member.size < 0 or member.size > _MAX_DEB_MEMBER_BYTES:
                 raise ValueError(f"Deb entry exceeds safety cap ({member.name})")
-            norm_parts = [p for p in Path(member.name).parts if p not in ("", ".", "/", "\\")]
-            if any(p == ".." for p in norm_parts):
+            raw_norm = member.name.replace("\\", "/")
+            norm_parts = [p for p in raw_norm.split("/") if p not in ("", ".")]
+            if any(p == ".." or ":" in p for p in norm_parts):
                 raise ValueError(f"Path traversal rejected in .deb archive: {member.name}")
             if not norm_parts:
                 continue
             dest = (resolved_root / Path(*norm_parts)).resolve()
-            if not str(dest).startswith(str(resolved_root)):
+            if not dest.is_relative_to(resolved_root):
                 raise ValueError(f"Path escape rejected in .deb archive: {member.name}")
             if member.isdir():
                 dest.mkdir(parents=True, exist_ok=True)
@@ -376,7 +423,13 @@ def extract_deb_tweak(deb_path: str | Path, staging_dir: str | Path) -> Extracte
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 fobj = tf.extractfile(member)
                 if fobj is not None:
-                    dest.write_bytes(fobj.read())
+                    data = fobj.read(_MAX_DEB_MEMBER_BYTES + 1)
+                    if len(data) > _MAX_DEB_MEMBER_BYTES:
+                        raise ValueError(f"Deb entry exceeds safety cap ({member.name})")
+                    total_extracted_bytes += len(data)
+                    if total_extracted_bytes > _MAX_DEB_TOTAL_BYTES:
+                        raise ValueError(f"Deb archive exceeds total extraction limit ({_MAX_DEB_TOTAL_BYTES // (1024 * 1024)} MB)")
+                    dest.write_bytes(data)
 
     result = ExtractedTweak(source_name=src.name)
     seen_fw_roots: set[Path] = set()
@@ -422,9 +475,22 @@ def install_tweak_payloads_into_app(
 
     def _copy_tree_writable(src_dir: Path, dst_dir: Path) -> None:
         if dst_dir.exists() or dst_dir.is_symlink():
-            shutil.rmtree(dst_dir, ignore_errors=True)
-        shutil.copytree(src_dir, dst_dir)
+            if dst_dir.is_symlink() or dst_dir.is_file():
+                dst_dir.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(dst_dir, ignore_errors=True)
+        shutil.copytree(src_dir, dst_dir, symlinks=True)
+        resolved_dst = dst_dir.resolve()
         for item in dst_dir.rglob("*"):
+            if item.is_symlink():
+                # Reject external symlinks escaping the copied framework/bundle tree
+                try:
+                    resolved_target = item.resolve()
+                    if not resolved_target.is_relative_to(resolved_dst):
+                        item.unlink(missing_ok=True)
+                except OSError:
+                    item.unlink(missing_ok=True)
+                continue
             try:
                 os.chmod(item, 0o755 if item.is_dir() else 0o644)
             except OSError:
@@ -460,6 +526,8 @@ def install_tweak_payloads_into_app(
         _copy_tree_writable(fw_src, dst)
         fw_stem = fw_src.stem
         inner_bin = dst / fw_stem
+        if inner_bin.is_file():
+            remap_legacy_substrate_refs(inner_bin)
         if has_macho_exec and executable_path is not None and inner_bin.is_file():
             install_name = f"@executable_path/Frameworks/{fw_src.name}/{fw_stem}"
             patched = inject_load_dylib(executable_path, install_name)

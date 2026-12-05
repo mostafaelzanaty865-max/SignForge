@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import uuid
@@ -10,7 +11,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from .config import IPA_VAULT_DIR, PAIRINGS_DIR, ensure_app_dirs
+from .config import APP_VERSION, IPA_VAULT_DIR, PAIRINGS_DIR, ensure_app_dirs
 from .device_manager import export_pairing_file
 
 _ALLOWED_DOWNLOAD_HOSTS = {
@@ -81,38 +82,51 @@ async def get_zeropc_status() -> dict[str, Any]:
     ]
 
     latest_releases: list[dict[str, Any]] = []
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-        for item in RECOMMENDED_ECOSYSTEM:
-            entry = dict(item)
-            entry["ipa_name"] = item.get("default_ipa_name")
-            entry["ipa_download_url"] = item.get("default_ipa_url")
+    unique_repos = list(dict.fromkeys(item["repo"] for item in RECOMMENDED_ECOSYSTEM))
+    repo_releases: dict[str, dict[str, Any] | None] = {}
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, max_redirects=5) as client:
+        async def _fetch_repo(repo_slug: str) -> tuple[str, dict[str, Any] | None]:
             try:
                 r = await client.get(
-                    f"https://api.github.com/repos/{item['repo']}/releases/latest",
-                    headers={"Accept": "application/vnd.github+json", "User-Agent": "SignForge/1.0"},
+                    f"https://api.github.com/repos/{repo_slug}/releases/latest",
+                    headers={"Accept": "application/vnd.github+json", "User-Agent": f"SignForge/{APP_VERSION}"},
                 )
                 if r.status_code == 200:
                     data = r.json()
-                    entry["latest_tag"] = data.get("tag_name")
-                    assets = [
-                        a for a in (data.get("assets") or []) if str(a.get("name", "")).lower().endswith(".ipa")
-                    ]
-                    ipa_asset = None
-                    desired_name = str(item.get("default_ipa_name") or "").lower()
-                    if desired_name:
-                        ipa_asset = next((a for a in assets if str(a.get("name", "")).lower() == desired_name), None)
-                    if not ipa_asset and item["id"] == "livecontainer":
-                        # Prefer combined LiveContainer+SideStore IPA when published (1 slot for both!)
-                        ipa_asset = next((a for a in assets if "sidestore" in str(a.get("name", "")).lower()), None)
-                    if not ipa_asset and assets and item["id"] not in ("signforge_allinone", "signforge_mobile"):
-                        ipa_asset = assets[0]
-                    if ipa_asset:
-                        entry["ipa_name"] = ipa_asset.get("name")
-                        entry["ipa_download_url"] = ipa_asset.get("browser_download_url")
-                        entry["ipa_size_bytes"] = ipa_asset.get("size")
+                    if isinstance(data, dict):
+                        return repo_slug, data
             except Exception:
                 pass
-            latest_releases.append(entry)
+            return repo_slug, None
+
+        fetched = await asyncio.gather(*(_fetch_repo(slug) for slug in unique_repos))
+        repo_releases = dict(fetched)
+
+    for item in RECOMMENDED_ECOSYSTEM:
+        entry = dict(item)
+        entry["ipa_name"] = item.get("default_ipa_name")
+        entry["ipa_download_url"] = item.get("default_ipa_url")
+        data = repo_releases.get(item["repo"])
+        if data:
+            entry["latest_tag"] = data.get("tag_name")
+            assets = [
+                a for a in (data.get("assets") or []) if str(a.get("name", "")).lower().endswith(".ipa")
+            ]
+            ipa_asset = None
+            desired_name = str(item.get("default_ipa_name") or "").lower()
+            if desired_name:
+                ipa_asset = next((a for a in assets if str(a.get("name", "")).lower() == desired_name), None)
+            if not ipa_asset and item["id"] == "livecontainer":
+                # Prefer combined LiveContainer+SideStore IPA when published (1 slot for both!)
+                ipa_asset = next((a for a in assets if "sidestore" in str(a.get("name", "")).lower()), None)
+            if not ipa_asset and assets and item["id"] not in ("signforge_allinone", "signforge_mobile"):
+                ipa_asset = assets[0]
+            if ipa_asset:
+                entry["ipa_name"] = ipa_asset.get("name")
+                entry["ipa_download_url"] = ipa_asset.get("browser_download_url")
+                entry["ipa_size_bytes"] = ipa_asset.get("size")
+        latest_releases.append(entry)
 
     return {
         "exported_pairings": exported_files,
@@ -151,7 +165,7 @@ async def download_ecosystem_ipa(url: str, filename: str) -> dict[str, Any]:
             follow_redirects=True,
             event_hooks={"response": [_check_redirect]},
         ) as client:
-            async with client.stream("GET", url, headers={"User-Agent": "SignForge/1.0"}) as resp:
+            async with client.stream("GET", url, headers={"User-Agent": f"SignForge/{APP_VERSION}"}) as resp:
                 resp.raise_for_status()
                 _validate_download_url(str(resp.url))
                 with tmp_dest.open("wb") as fp:

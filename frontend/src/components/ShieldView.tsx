@@ -126,15 +126,20 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
     const parsedNum = Number(thresholdInput)
     const clampedHours = Math.max(6, Math.min(144, Number.isFinite(parsedNum) && thresholdInput.trim() !== '' ? Math.round(parsedNum) : 48))
     try {
-      await api.updateSettings({
+      const res = await api.updateSettings({
         auto_refresh_enabled: Boolean(policy.auto_refresh_enabled),
         refresh_threshold_hours: clampedHours,
         wifi_silent_refresh: Boolean(policy.wifi_silent_refresh),
         notify_on_refresh: Boolean(policy.notify_on_refresh),
       })
-      setThresholdInput(String(clampedHours))
-      await onReload()
+      if (res.settings) {
+        setPolicy(res.settings)
+        setThresholdInput(String(res.settings.refresh_threshold_hours ?? clampedHours))
+      } else {
+        setThresholdInput(String(clampedHours))
+      }
       setPolicyDirty(false)
+      await onReload()
       setPolicySaved(true)
       window.setTimeout(() => setPolicySaved(false), 2000)
     } catch (err) {
@@ -432,6 +437,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
             <span className="text-[13px] text-[#a1a1a6]">{t.policyAutoEnabled}</span>
             <input
               type="checkbox"
+              disabled={!shield || savingPolicy}
               checked={Boolean(policy.auto_refresh_enabled)}
               onChange={(e) => {
                 setPolicyDirty(true)
@@ -445,6 +451,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
             <span className="text-[13px] text-[#a1a1a6]">{t.policyWifi}</span>
             <input
               type="checkbox"
+              disabled={!shield || savingPolicy}
               checked={Boolean(policy.wifi_silent_refresh)}
               onChange={(e) => {
                 setPolicyDirty(true)
@@ -458,6 +465,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
             <span className="text-[13px] text-[#a1a1a6]">{t.policyNotify}</span>
             <input
               type="checkbox"
+              disabled={!shield || savingPolicy}
               checked={Boolean(policy.notify_on_refresh)}
               onChange={(e) => {
                 setPolicyDirty(true)
@@ -471,6 +479,7 @@ export function ShieldView({ lang, shield, onReload }: ShieldViewProps) {
             <label className="block text-[12px] text-[#a1a1a6] mb-1.5">{t.policyThreshold}</label>
             <input
               type="number"
+              disabled={!shield || savingPolicy}
               min={6}
               max={144}
               dir="ltr"

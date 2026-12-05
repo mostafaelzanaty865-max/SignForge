@@ -101,21 +101,23 @@ struct JobProgressSheet: View {
 
                                     HStack(spacing: 8) {
                                         Button {
+                                            otpFocused = false
                                             let code = otpCode.trimmingCharacters(in: .whitespacesAndNewlines)
                                             otpCode = ""
                                             Task { await store.submitRustTwoFactor(action: "code", code: code) }
                                         } label: {
                                             Text(l10n.t("تأكيد الرمز", "Verify code"))
                                         }
-                                        .buttonStyle(SFPrimaryButtonStyle(isDisabled: otpCode.trimmingCharacters(in: .whitespacesAndNewlines).count < 4))
+                                        .buttonStyle(SFPrimaryButtonStyle(isDisabled: otpCode.trimmingCharacters(in: .whitespacesAndNewlines).count < 4, height: 48))
                                         .disabled(otpCode.trimmingCharacters(in: .whitespacesAndNewlines).count < 4)
 
                                         Button {
+                                            otpFocused = false
                                             Task { await store.submitRustTwoFactor(action: "resend") }
                                         } label: {
                                             Text(l10n.t("إعادة إرسال", "Resend"))
                                         }
-                                        .buttonStyle(SFSecondaryButtonStyle(height: 44))
+                                        .buttonStyle(SFSecondaryButtonStyle(height: 48))
                                         .frame(width: 112)
                                     }
 
@@ -182,12 +184,21 @@ struct JobProgressSheet: View {
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundColor(SFTheme.textSecondary)
 
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ForEach(Array(job.logs.enumerated()), id: \.offset) { _, line in
-                                        Text(line)
-                                            .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                                            .foregroundColor(SFTheme.textSecondary)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                ScrollViewReader { proxy in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        ForEach(Array(job.logs.enumerated()), id: \.offset) { idx, line in
+                                            Text(line)
+                                                .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                                                .foregroundColor(SFTheme.textSecondary)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .id(idx)
+                                        }
+                                    }
+                                    .onChange(of: job.logs.count) { count in
+                                        guard count > 0 else { return }
+                                        withAnimation(.easeOut(duration: 0.18)) {
+                                            proxy.scrollTo(count - 1, anchor: .bottom)
+                                        }
                                     }
                                 }
                                 .padding(12)
@@ -267,6 +278,8 @@ struct JobProgressSheet: View {
 
     private func stageTitle(_ stage: String, l10n: L10n) -> String {
         switch stage {
+        case "queued": return l10n.t("في قائمة الانتظار", "Queued")
+        case "init": return l10n.t("جاري التجهيز", "Initializing")
         case "upload": return l10n.t("رفع ملف IPA إلى الكمبيوتر", "Streaming IPA to PC")
         case "download": return l10n.t("تحميل ملف IPA", "Downloading IPA")
         case "inspect": return l10n.t("فحص حزمة التطبيق", "Inspecting bundle")

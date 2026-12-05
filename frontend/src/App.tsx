@@ -40,7 +40,7 @@ export default function App() {
   })
   const [activeTab, setActiveTab] = useState<NavTab>('workbench')
   const [engineOnline, setEngineOnline] = useState(false)
-  const [engineVersion, setEngineVersion] = useState('2.0.3')
+  const [engineVersion, setEngineVersion] = useState('2.1.0')
   const [bootChecked, setBootChecked] = useState(false)
   const [devices, setDevices] = useState<DeviceInfo[]>([])
   const [accounts, setAccounts] = useState<AppleAccount[]>([])
@@ -49,12 +49,17 @@ export default function App() {
   const [activeIpa, setActiveIpa] = useState<IpaMetadata | null>(null)
   const [signingMode, setSigningMode] = useState<'apple_id' | 'certificate'>('apple_id')
   const [patch, setPatch] = useState<PatchOptions>(DEFAULT_PATCH)
+  const [selectedDevice, setSelectedDevice] = useState<string>('')
+  const [selectedAccount, setSelectedAccount] = useState<string>('')
+  const [selectedCert, setSelectedCert] = useState<string>('')
+  const [autoRefresh, setAutoRefresh] = useState<boolean>(true)
   const [activeJob, setActiveJob] = useState<SideloadJob | null>(null)
   const [refreshingDevices, setRefreshingDevices] = useState(false)
 
   const activeJobRef = useRef<SideloadJob | null>(null)
   const wsOpenRef = useRef(false)
   const lastCoreLoadAtRef = useRef(0)
+  const shieldInFlightRef = useRef<Promise<void> | null>(null)
 
   useEffect(() => {
     activeJobRef.current = activeJob
@@ -106,13 +111,36 @@ export default function App() {
     [activeIpa],
   )
 
-  const reloadShield = useCallback(async () => {
-    try {
-      const res = await api.shieldStatus()
-      setShield(res)
-    } catch {
-      // ignore transient shield polling errors
+  // Prevent accidental file drops outside Workbench dropzone from navigating the WebView to file:///
+  useEffect(() => {
+    const preventNav = (e: DragEvent) => {
+      e.preventDefault()
     }
+    window.addEventListener('dragover', preventNav)
+    window.addEventListener('drop', preventNav)
+    return () => {
+      window.removeEventListener('dragover', preventNav)
+      window.removeEventListener('drop', preventNav)
+    }
+  }, [])
+
+  const reloadShield = useCallback(async () => {
+    if (shieldInFlightRef.current) {
+      return shieldInFlightRef.current
+    }
+    const p = api
+      .shieldStatus()
+      .then((res) => {
+        setShield(res)
+      })
+      .catch(() => {
+        // ignore transient shield polling errors
+      })
+      .finally(() => {
+        shieldInFlightRef.current = null
+      })
+    shieldInFlightRef.current = p
+    return p
   }, [])
 
   const loadDevices = useCallback(async () => {
@@ -129,9 +157,9 @@ export default function App() {
   }, [])
 
   const loadCoreState = useCallback(async () => {
-    lastCoreLoadAtRef.current = Date.now()
     try {
       const health = await api.health()
+      lastCoreLoadAtRef.current = Date.now()
       setEngineOnline(true)
       if (health.version) setEngineVersion(health.version)
     } catch {
@@ -163,11 +191,13 @@ export default function App() {
       }
     }
 
-    api
-      .shieldStatus()
-      .then(setShield)
-      .catch(() => {})
-  }, [])
+    const busy =
+      activeJobRef.current?.status === 'running' ||
+      activeJobRef.current?.status === 'queued'
+    if (!busy) {
+      reloadShield()
+    }
+  }, [reloadShield])
 
   useEffect(() => {
     loadDevices()
@@ -259,7 +289,12 @@ export default function App() {
                 loadCoreState()
               }
             } else if (msg.type === 'shield_updated' || msg.type === 'shield_scan') {
-              api.shieldStatus().then(setShield).catch(() => {})
+              const busy =
+                activeJobRef.current?.status === 'running' ||
+                activeJobRef.current?.status === 'queued'
+              if (!busy) {
+                reloadShield()
+              }
             }
           } catch {
             // ignore malformed event
@@ -285,7 +320,7 @@ export default function App() {
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
       ws?.close()
     }
-  }, [loadCoreState, loadDevices])
+  }, [loadCoreState, loadDevices, reloadShield])
 
   function handleToggleLang() {
     const next: Lang = lang === 'ar' ? 'en' : 'ar'
@@ -385,6 +420,14 @@ export default function App() {
                 onSetSigningMode={handleSetSigningMode}
                 patch={patch}
                 onSetPatch={setPatch}
+                selectedDevice={selectedDevice}
+                onSelectDevice={setSelectedDevice}
+                selectedAccount={selectedAccount}
+                onSelectAccount={setSelectedAccount}
+                selectedCert={selectedCert}
+                onSelectCert={setSelectedCert}
+                autoRefresh={autoRefresh}
+                onSetAutoRefresh={setAutoRefresh}
                 activeJob={activeJob}
                 onJobStarted={(job) => setActiveJob(job)}
                 onClearJob={() => setActiveJob(null)}
@@ -409,7 +452,12 @@ export default function App() {
             )}
 
             {activeTab === 'devices' && (
-              <DevicesView lang={lang} devices={devices} onRefreshDevices={loadDevices} />
+              <DevicesView
+                lang={lang}
+                devices={devices}
+                onRefreshDevices={loadDevices}
+                onAppUninstalled={reloadShield}
+              />
             )}
 
             {activeTab === 'accounts' && (
@@ -438,8 +486,11 @@ export default function App() {
               <DoctorView
                 lang={lang}
                 engineOnline={engineOnline}
+                engineVersion={engineVersion}
+                shield={shield}
                 currentAnisetteUrl={shield?.settings.anisette_url || 'https://ani.jkcoxson.com'}
                 onAnisetteChanged={reloadShield}
+                onLangChange={setLang}
               />
             )}
           </div>

@@ -8,7 +8,8 @@ body:
     attributes:
       label: Affected Component
       options:
-        - SignForge Desktop (Windows PC)
+        - SignForge Desktop (Windows / macOS / Linux)
+        - SignForge CLI (signforge-cli)
         - SignForge-AllInOne.ipa (Container + Multitask)
         - SignForge-iOS.ipa (Standalone Mobile)
         - Zero-PC Rust Engine (LocalDevVPN)
@@ -18,8 +19,8 @@ body:
   - type: input
     id: versions
     attributes:
-      label: SignForge, Windows & iOS Versions
-      placeholder: "e.g., SignForge v1.4.0, Windows 11 24H2, iPhone 17 on iOS 27.2.1"
+      label: SignForge, OS & iOS Versions
+      placeholder: "e.g., SignForge v2.1.0, Windows 11 / macOS 15 / Ubuntu 24.04, iPhone on iOS 27.2"
     validations:
       required: true
   - type: textarea

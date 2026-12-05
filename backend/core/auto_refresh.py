@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -90,6 +91,8 @@ def _sanitize_ps_toast(text: str) -> str:
 
 def send_windows_toast(title: str, body: str) -> None:
     """Fire a lightweight native Windows notification passing text strictly via environment variables (zero injection)."""
+    if sys.platform != "win32":
+        return
     safe_title = _sanitize_ps_toast(title)
     safe_body = _sanitize_ps_toast(body)
     ps = (
@@ -306,10 +309,9 @@ class AutoRefreshDaemon:
         }
 
     async def refresh_single_app(self, app_id: str) -> dict[str, Any] | None:
-        app = db.get_tracked_app(app_id)
+        # Atomically claim the app so concurrent background & manual refresh triggers never launch duplicate jobs
+        app = db.claim_app_for_refresh(app_id)
         if not app:
-            return None
-        if app.get("last_refresh_status") == "refreshing":
             return None
         ipa_path = app.get("ipa_vault_path")
         if not ipa_path or not Path(ipa_path).is_file():
@@ -320,7 +322,6 @@ class AutoRefreshDaemon:
             return None
 
         self._failure_backoff.pop(app_id, None)
-        db.update_tracked_app_fields(app_id, {"last_refresh_status": "refreshing", "last_error": None})
         try:
             return await pipeline.start_sideload_job(
                 {
@@ -354,7 +355,7 @@ class AutoRefreshDaemon:
         for app in tracked:
             stats = compute_expiry_stats(app.get("expires_at"), signed_at_iso=app.get("signed_at"))
             app_norm = norm_udid(app["device_udid"])
-            seen_keys.add((app_norm, app["bundle_id"]))
+            seen_keys.add((app_norm, str(app["bundle_id"]).lower()))
             merged.append(
                 {
                     **app,
@@ -374,10 +375,11 @@ class AutoRefreshDaemon:
                 for dapp in dev_info["apps"]:
                     if not dapp.get("is_sideloaded"):
                         continue
-                    key = (dev_norm, dapp["bundle_id"])
+                    dapp_bid_low = str(dapp["bundle_id"]).lower()
+                    key = (dev_norm, dapp_bid_low)
                     if key in seen_keys:
                         for item in merged:
-                            if norm_udid(item["device_udid"]) == dev_norm and item["bundle_id"] == dapp["bundle_id"]:
+                            if norm_udid(item["device_udid"]) == dev_norm and str(item["bundle_id"]).lower() == dapp_bid_low:
                                 if not item.get("icon_b64") and dapp.get("icon_b64"):
                                     item["icon_b64"] = dapp["icon_b64"]
                                 live_exp = dapp.get("expiration_date")
@@ -386,23 +388,29 @@ class AutoRefreshDaemon:
                                     # so PC auto-refresh won't unnecessarily re-sign an already-renewed app!
                                     try:
                                         live_dt = datetime.fromisoformat(live_exp.replace("Z", "+00:00"))
+                                        if live_dt.tzinfo is None:
+                                            live_dt = live_dt.replace(tzinfo=timezone.utc)
                                         old_iso = item.get("expires_at")
                                         old_dt = (
                                             datetime.fromisoformat(old_iso.replace("Z", "+00:00"))
                                             if old_iso
                                             else None
                                         )
+                                        if old_dt is not None and old_dt.tzinfo is None:
+                                            old_dt = old_dt.replace(tzinfo=timezone.utc)
                                         if old_dt is None or live_dt > old_dt:
                                             patch_fields: dict[str, Any] = {
                                                 "expires_at": live_exp,
-                                                "last_refresh_status": "active",
-                                                "last_error": None,
                                             }
+                                            # Never overwrite an active PC refresh in progress
+                                            if item.get("last_refresh_status") != "refreshing":
+                                                patch_fields["last_refresh_status"] = "active"
+                                                patch_fields["last_error"] = None
+                                                item["last_refresh_status"] = "active"
+                                                item["last_error"] = None
                                             if dapp.get("creation_date"):
                                                 patch_fields["signed_at"] = dapp["creation_date"]
                                             db.update_tracked_app_fields(item["id"], patch_fields)
-                                            item["last_refresh_status"] = "active"
-                                            item["last_error"] = None
                                     except (ValueError, TypeError):
                                         pass
                                     item["expires_at"] = live_exp
@@ -449,8 +457,8 @@ class AutoRefreshDaemon:
         merged.sort(key=lambda x: (x["remaining_seconds"] if x["remaining_seconds"] is not None else 10**9))
 
         accounts = db.list_accounts()
-        total_app_ids_used = sum(a.get("app_ids_used", 0) for a in accounts)
-        total_app_ids_max = sum(a.get("app_ids_max", 10) for a in accounts) if accounts else 10
+        total_app_ids_used = sum(int(a.get("app_ids_used") or 0) for a in accounts)
+        total_app_ids_max = sum(int(a.get("app_ids_max") or 10) for a in accounts) if accounts else 10
 
         return {
             "daemon_running": self.is_running,

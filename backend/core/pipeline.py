@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import re
+import secrets
 import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -39,7 +40,7 @@ from .device_manager import (
 )
 from .ipa_studio import detect_special_app_in_ipa, inspect_ipa
 from .signer import sign_ipa_sync
-from .vault import unprotect_secret
+from .vault import protect_secret, unprotect_secret
 
 _ACCOUNT_LOCKS: dict[str, asyncio.Lock] = {}
 _DEVICE_LOCKS: dict[str, asyncio.Lock] = {}
@@ -66,6 +67,29 @@ def _get_device_lock(udid: str) -> asyncio.Lock:
 def _safe_filename_stem(raw: str, fallback: str = "app", max_len: int = 80) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (raw or "").strip()).strip("._")
     return (cleaned or fallback)[:max_len]
+
+
+def _get_or_create_team_p12_password(safe_team: str, p12_path: Path) -> str:
+    """Return a per-team vaulted random password for local Apple dev .p12 files (with legacy fallback)."""
+    key = f"team_p12_pw_{safe_team}"
+    raw_enc = db.get_raw_setting(key)
+    if isinstance(raw_enc, str) and raw_enc.strip():
+        try:
+            pw = unprotect_secret(raw_enc)
+            if pw:
+                return pw
+        except Exception:
+            pass
+    # Preserve compatibility with pre-v2.1.0 local .p12 files if already present on disk
+    if p12_path.is_file():
+        try:
+            parse_p12(p12_path.read_bytes(), "signforge_local_cert")
+            return "signforge_local_cert"
+        except Exception:
+            pass
+    new_pw = secrets.token_urlsafe(24)
+    db.update_settings({key: protect_secret(new_pw)})
+    return new_pw
 
 
 def pick_preferred_team(teams: list[dict[str, Any]]) -> tuple[dict[str, Any], str, int]:
@@ -250,11 +274,12 @@ class SideloadPipeline:
             device_query_ok = False
             try:
                 dev_snap = await get_installed_apps_and_profiles(udid)
-                device_query_ok = True
-                for dapp in dev_snap.get("apps") or []:
-                    if str(dapp.get("bundle_id") or "").lower() == effective_bundle_id.lower():
-                        installed_groups = list(dapp.get("application_groups") or [])
-                        break
+                device_query_ok = not bool(dev_snap.get("busy"))
+                if device_query_ok:
+                    for dapp in dev_snap.get("apps") or []:
+                        if str(dapp.get("bundle_id") or "").lower() == effective_bundle_id.lower():
+                            installed_groups = list(dapp.get("application_groups") or [])
+                            break
             except Exception:
                 device_query_ok = False
 
@@ -340,10 +365,10 @@ class SideloadPipeline:
 
             safe_team = _safe_filename_stem(str(team_id), "team", 32)
             safe_bid = _safe_filename_stem(effective_bundle_id, "app", 80)
-            p12_password = "signforge_local_cert"
             p12_path = (CERTS_DIR / f"apple_{safe_team}.p12").resolve()
             if not p12_path.is_relative_to(CERTS_DIR.resolve()):
                 raise RuntimeError("Invalid team certificate path")
+            p12_password = _get_or_create_team_p12_password(safe_team, p12_path)
             need_new_cert = not p12_path.is_file()
             if not need_new_cert:
                 try:
@@ -453,7 +478,20 @@ class SideloadPipeline:
                 }
 
             await self._log(job_id, "Downloaded verified provisioning profile from Apple", stage="provision", progress=48)
-            return p12_path, p12_password, profile_path, effective_bundle_id, special_cfg, extension_profiles
+            # Snapshot team p12 & profile(s) into a per-job isolated directory BEFORE releasing _get_account_lock
+            # so concurrent jobs on the same Apple ID never overwrite each other's shared cert/profile mid-sign!
+            job_creds_dir = TEMP_DIR / f"job_creds_{job_id}"
+            job_creds_dir.mkdir(parents=True, exist_ok=True)
+            job_p12 = job_creds_dir / p12_path.name
+            job_profile = job_creds_dir / profile_path.name
+            shutil.copy2(p12_path, job_p12)
+            shutil.copy2(profile_path, job_profile)
+            job_ext_profiles: dict[str, Path] = {}
+            for ext_bid_k, ext_mp_path in extension_profiles.items():
+                dst_ext = job_creds_dir / ext_mp_path.name
+                shutil.copy2(ext_mp_path, dst_ext)
+                job_ext_profiles[ext_bid_k] = dst_ext
+            return job_p12, p12_password, job_profile, effective_bundle_id, special_cfg, job_ext_profiles
 
         # Serialize Apple GSA + Portal provisioning per account to prevent concurrent cert revocations or login races
         async with _get_account_lock(acc["email"]):
@@ -749,13 +787,14 @@ class SideloadPipeline:
                         cfg_bytes = json.dumps(comp_cfg, indent=2).encode("utf-8")
 
                         if special_app == "signforge_allinone":
+                            jitless_pw = p12_password or secrets.token_urlsafe(16)
                             p12_bytes = await asyncio.to_thread(
-                                repack_p12_with_password, p12_path, p12_password, p12_password
+                                repack_p12_with_password, p12_path, p12_password, jitless_pw
                             )
                             jitless_payload = json.dumps(
                                 {
                                     "p12_b64": base64.b64encode(p12_bytes).decode("ascii"),
-                                    "password": p12_password,
+                                    "password": jitless_pw,
                                 }
                             ).encode("utf-8")
                             push_map = {
@@ -815,59 +854,80 @@ class SideloadPipeline:
                             progress=99,
                         )
 
-                # v2.0.0: For ANY standalone sideloaded app (e.g. AyuGram, Delta, UTM), automatically copy its
-                # source .ipa into SignForge Mobile's on-device IPA_Vault so Zero-PC "Renew All" works immediately!
+                # v2.1.0: For ANY standalone sideloaded app (e.g. AyuGram, EeveeSpotify, Delta, UTM),
+                # automatically copy its source .ipa into SignForge Mobile's on-device IPA_Vault so
+                # Zero-PC "Renew All" works immediately! Prefer SignForge All-in-One, then SignForge Mobile,
+                # falling back cleanly if the first target is unavailable.
                 if special_app not in ("signforge_mobile", "signforge_allinone"):
                     try:
-                        sf_host_bid: str | None = None
-                        sf_host_is_container = False
+                        host_candidates: list[tuple[int, str, bool]] = []
+                        seen_hosts: set[str] = set()
+
+                        def _add_host_candidate(bid_val: str, is_container_hint: bool | None = None) -> None:
+                            low = bid_val.lower()
+                            if low in seen_hosts:
+                                return
+                            if low.startswith("com.signforge.allinone"):
+                                seen_hosts.add(low)
+                                host_candidates.append((0, bid_val, True))
+                            elif low.startswith("com.signforge.mobile"):
+                                seen_hosts.add(low)
+                                host_candidates.append((1, bid_val, False))
+                            elif low.startswith("com.kdt.livecontainer") and is_container_hint is True:
+                                seen_hosts.add(low)
+                                host_candidates.append((2, bid_val, True))
+
                         for rec in db.list_tracked_apps():
                             if norm_udid(rec.get("device_udid")) != norm_udid(udid):
                                 continue
                             rbid = str(rec.get("bundle_id") or "")
-                            rlow = rbid.lower()
-                            if rlow.startswith(("com.signforge.allinone", "com.kdt.livecontainer")):
-                                sf_host_bid = rbid
-                                sf_host_is_container = True
-                                break
-                            if rlow.startswith("com.signforge.mobile") and sf_host_bid is None:
-                                sf_host_bid = rbid
-                                sf_host_is_container = False
+                            rname = str(rec.get("display_name") or "").lower()
+                            _add_host_candidate(rbid, is_container_hint=("signforge" in rname))
 
-                        if not sf_host_bid:
+                        if not host_candidates:
                             live_info = await get_installed_apps_and_profiles(udid)
                             for inst_app in live_info.get("apps") or []:
                                 ibid = str(inst_app.get("bundle_id") or "")
-                                ilow = ibid.lower()
-                                if ilow.startswith(("com.signforge.allinone", "com.kdt.livecontainer")):
-                                    sf_host_bid = ibid
-                                    sf_host_is_container = True
-                                    break
-                                if ilow.startswith("com.signforge.mobile") and sf_host_bid is None:
-                                    sf_host_bid = ibid
-                                    sf_host_is_container = False
+                                iname = str(inst_app.get("display_name") or "").lower()
+                                _add_host_candidate(ibid, is_container_hint=("signforge" in iname))
 
-                        if sf_host_bid:
+                        host_candidates.sort(key=lambda item: item[0])
+
+                        if host_candidates:
                             safe_app = _safe_filename_stem(target_display_name, "App", 32)
-                            safe_orig_bid = _safe_filename_stem(meta.get("bundle_id") or target_bundle_id, "app", 64)
-                            vault_fname = f"{safe_app}_{safe_orig_bid}.ipa"
-                            vault_rel = (
-                                f"SideStore/Documents/IPA_Vault/{vault_fname}"
-                                if sf_host_is_container
-                                else f"IPA_Vault/{vault_fname}"
-                            )
-                            await push_files_to_app_documents(
-                                udid,
-                                sf_host_bid,
-                                str(vault_ipa_path),
-                                [vault_rel],
-                            )
-                            await self._log(
-                                job_id,
-                                f"Auto-synced {vault_fname} into iPhone SignForge IPA_Vault (Zero-PC 'Renew All' ready!)",
-                                stage="install",
-                                progress=99,
-                            )
+                            # Key filename by target_bundle_id so cloned apps never overwrite each other in IPA_Vault!
+                            safe_target_bid = _safe_filename_stem(target_bundle_id, "app", 64)
+                            vault_fname = f"{safe_app}_{safe_target_bid}.ipa"
+                            synced_host: str | None = None
+                            last_vsync_err: Exception | None = None
+                            for _prio, sf_host_bid, sf_host_is_container in host_candidates:
+                                vault_rel = (
+                                    f"SideStore/Documents/IPA_Vault/{vault_fname}"
+                                    if sf_host_is_container
+                                    else f"IPA_Vault/{vault_fname}"
+                                )
+                                try:
+                                    await push_files_to_app_documents(
+                                        udid,
+                                        sf_host_bid,
+                                        str(vault_ipa_path),
+                                        [vault_rel],
+                                        skip_if_same_size=True,
+                                    )
+                                    synced_host = sf_host_bid
+                                    break
+                                except Exception as host_exc:
+                                    last_vsync_err = host_exc
+                                    continue
+                            if synced_host:
+                                await self._log(
+                                    job_id,
+                                    f"Auto-synced {vault_fname} into iPhone SignForge IPA_Vault ({synced_host})",
+                                    stage="install",
+                                    progress=99,
+                                )
+                            elif last_vsync_err is not None:
+                                raise last_vsync_err
                     except Exception as vsync_exc:
                         await self._log(
                             job_id,
@@ -920,12 +980,22 @@ class SideloadPipeline:
             ).isoformat()
 
             existing_tracked = db.get_tracked_app(tracked_app_id) if tracked_app_id else None
+            # Also look up any existing tracked row for (udid, target_bundle_id) so we can prune orphaned old vault IPAs
+            old_vault_path_str: str | None = None
+            for prev_rec in db.list_tracked_apps():
+                if (
+                    norm_udid(prev_rec.get("device_udid")) == norm_udid(udid)
+                    and str(prev_rec.get("bundle_id") or "").lower() == target_bundle_id.lower()
+                ):
+                    old_vault_path_str = prev_rec.get("ipa_vault_path")
+                    break
             preserved_threshold = (
                 int(existing_tracked["refresh_threshold_hours"])
                 if existing_tracked and existing_tracked.get("refresh_threshold_hours")
                 else int(db.get_settings().get("refresh_threshold_hours", 48))
             )
 
+            new_vault_resolved = str(vault_ipa_path.resolve())
             tracked = db.upsert_tracked_app(
                 {
                     "device_udid": udid,
@@ -934,7 +1004,7 @@ class SideloadPipeline:
                     "original_bundle_id": meta["bundle_id"],
                     "display_name": target_display_name,
                     "version": str(patch_options.get("version") or "").strip() or str(meta.get("version") or ""),
-                    "ipa_vault_path": str(vault_ipa_path.resolve()),
+                    "ipa_vault_path": new_vault_resolved,
                     "icon_b64": meta.get("icon_b64"),
                     "signing_mode": signing_mode,
                     "account_id": account_id,
@@ -949,6 +1019,17 @@ class SideloadPipeline:
                 }
             )
 
+            # Prune superseded PC ipa_vault_path if no tracked app references it anymore
+            if old_vault_path_str and old_vault_path_str != new_vault_resolved:
+                remaining_apps = db.list_tracked_apps()
+                if not any(r.get("ipa_vault_path") == old_vault_path_str for r in remaining_apps):
+                    try:
+                        old_vp = Path(old_vault_path_str).resolve()
+                        if old_vp.parent == IPA_VAULT_DIR.resolve() and old_vp.is_file():
+                            old_vp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
             if tracked_app_id and tracked_app_id != tracked["id"]:
                 db.update_tracked_app_fields(
                     tracked_app_id,
@@ -956,13 +1037,15 @@ class SideloadPipeline:
                 )
 
             created_vault_ipa = None  # Vault IPA is now owned by tracked_app
+            tracked_for_job = dict(tracked)
+            tracked_for_job.pop("icon_b64", None)
             final_job = db.update_job(
                 job_id,
                 status="completed",
                 stage="done",
                 progress=100,
                 log_line=f"Installed {target_display_name} and registered in 7-Day Renewal Shield (expires {expires_at})",
-                result={"tracked_app": tracked, "profile": prof_meta},
+                result={"tracked_app": tracked_for_job, "profile": prof_meta},
             )
             if final_job:
                 await event_bus.publish("job_update", final_job)
@@ -1007,6 +1090,9 @@ class SideloadPipeline:
                     signed_out.unlink()
                 except OSError:
                     pass
+            job_creds_dir = TEMP_DIR / f"job_creds_{job_id}"
+            if job_creds_dir.is_dir():
+                shutil.rmtree(job_creds_dir, ignore_errors=True)
 
 
 pipeline = SideloadPipeline()

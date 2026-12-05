@@ -32,7 +32,7 @@ workflows:
           export PATH="$HOME/.cargo/bin:$PATH"
           cd mobile-core
           cargo test -- --nocapture
-          cargo build --release --target aarch64-apple-ios
+          cargo build --release --lib --target aarch64-apple-ios
           ls -lh target/aarch64-apple-ios/release/libsignforge_core.a
           lipo -info target/aarch64-apple-ios/release/libsignforge_core.a
 
@@ -123,8 +123,8 @@ workflows:
 
           fw_info_p = sf_fw / "Info.plist"
           fw_pl = plistlib.loads(fw_info_p.read_bytes())
-          sf_version = str(fw_pl.get("CFBundleShortVersionString") or "1.4.0")
-          sf_build = str(fw_pl.get("CFBundleVersion") or "11")
+          sf_version = str(fw_pl.get("CFBundleShortVersionString") or "2.1.0")
+          sf_build = str(fw_pl.get("CFBundleVersion") or "17")
           fw_pl["CFBundleIdentifier"] = "com.SideStore.SideStore"
           fw_pl["CFBundleDisplayName"] = "SignForge Mobile"
           fw_pl["SFSignForgeEmbedded"] = True
@@ -192,14 +192,15 @@ workflows:
               if q not in queries:
                   queries.append(q)
           lc_pl["LSApplicationQueriesSchemes"] = queries
-          url_types = list(lc_pl.get("CFBundleURLTypes") or [])
-          has_sf = any("signforge" in (u.get("CFBundleURLSchemes") or []) for u in url_types if isinstance(u, dict))
-          if not has_sf:
-              url_types.append({
-                  "CFBundleTypeRole": "Editor",
-                  "CFBundleURLName": "com.signforge.allinone",
-                  "CFBundleURLSchemes": ["signforge"],
-              })
+          url_types = [
+              u for u in (lc_pl.get("CFBundleURLTypes") or [])
+              if not (isinstance(u, dict) and "signforge" in (u.get("CFBundleURLSchemes") or []))
+          ]
+          url_types.insert(0, {
+              "CFBundleTypeRole": "Editor",
+              "CFBundleURLName": "com.signforge.allinone",
+              "CFBundleURLSchemes": ["signforge"],
+          })
           lc_pl["CFBundleURLTypes"] = url_types
           lc_info_p.write_bytes(plistlib.dumps(lc_pl, fmt=plistlib.FMT_BINARY))
 

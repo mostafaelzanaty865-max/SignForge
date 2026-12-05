@@ -607,8 +607,8 @@ class AppleSession:
             return int(phone_id), parsed_phones
 
         # Handle HTTP 412 active challenge or -22979/-22981 (last SMS code still valid)
-        svc_errors = body.get("serviceErrors") or []
-        if svc_errors and isinstance(svc_errors, list):
+        svc_errors = body.get("serviceErrors") if isinstance(body, dict) else []
+        if svc_errors and isinstance(svc_errors, list) and isinstance(svc_errors[0], dict):
             first = svc_errors[0]
             code = str(first.get("code", ""))
             if code in ("-22979", "-22981"):

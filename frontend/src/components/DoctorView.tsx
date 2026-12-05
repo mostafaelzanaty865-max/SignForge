@@ -12,16 +12,27 @@ import {
 } from 'lucide-react'
 import { api } from '../api'
 import { getCopy } from '../i18n'
-import type { AppUpdateInfo, DoctorReport, Lang } from '../types'
+import type { AppUpdateInfo, DoctorReport, Lang, ShieldResponse } from '../types'
 
 interface DoctorViewProps {
   lang: Lang
   engineOnline: boolean
+  engineVersion: string
+  shield: ShieldResponse | null
   currentAnisetteUrl: string
   onAnisetteChanged: () => Promise<void>
+  onLangChange: (lang: Lang) => void
 }
 
-export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteChanged }: DoctorViewProps) {
+export function DoctorView({
+  lang,
+  engineOnline,
+  engineVersion,
+  shield,
+  currentAnisetteUrl,
+  onAnisetteChanged,
+  onLangChange,
+}: DoctorViewProps) {
   const t = getCopy(lang)
   const isAr = lang === 'ar'
   const tr = (ar: string, en: string) => (isAr ? ar : en)
@@ -92,7 +103,7 @@ export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteC
       document.body.appendChild(a)
       a.click()
       a.remove()
-      URL.revokeObjectURL(url)
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000)
       setBackupMsg({
         ok: true,
         text: tr(
@@ -121,6 +132,9 @@ export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteC
       const text = await file.text()
       const envelope = JSON.parse(text)
       const res = await api.importBackup(backupPass.trim(), envelope)
+      if (res.settings?.language === 'ar' || res.settings?.language === 'en') {
+        onLangChange(res.settings.language)
+      }
       await onAnisetteChanged()
       setBackupMsg({
         ok: true,
@@ -329,19 +343,29 @@ export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteC
           <div className="flex flex-col gap-2 text-[13px] text-[#a1a1a6]">
             {[
               {
-                ok: Boolean(report?.checks.some((c) => c.id === 'signer' && c.status === 'ok')),
+                ok:
+                  Boolean(report?.checks.some((c) => c.id === 'signer' && c.status === 'ok')) &&
+                  Boolean(report?.checks.some((c) => c.id === 'apple_certs' && c.status === 'ok')),
                 text: tr('1. محرك التوقيع الأصلي rcodesign + شهادات Apple WWDR G3', '1. Native rcodesign signer & Apple WWDR G3 certs'),
               },
               {
-                ok: Boolean(report?.checks.some((c) => c.id === 'anisette' && c.status === 'ok')),
+                ok: Boolean(report?.checks.some((c) => c.id === 'private_v3' && c.status === 'ok')),
                 text: tr('2. هوية Private Anisette v3 الخاصة بالجهاز', '2. Per-PC Private Anisette v3 identity'),
               },
               {
-                ok: Boolean(report?.checks.some((c) => (c.id === 'usbmuxd' || c.id === 'drivers') && c.status === 'ok')),
+                ok:
+                  Boolean(report?.checks.some((c) => c.id === 'usbmuxd' && c.status === 'ok')) &&
+                  Boolean(report?.checks.some((c) => c.id === 'itunes' && c.status === 'ok')),
                 text: tr('3. تعريفات Apple Mobile Device واقتران الآيفون', '3. Apple Mobile Device drivers & iPhone pairing'),
               },
               {
-                ok: true,
+                ok: Boolean(
+                  shield?.apps.some(
+                    (a) =>
+                      /signforge|livecontainer/i.test(a.bundle_id) ||
+                      /signforge/i.test(a.display_name),
+                  ),
+                ),
                 text: tr('4. تثبيت SignForge-AllInOne لتفعيل الحاوية + Multi-App + Zero-PC', '4. Install SignForge-AllInOne for Multi-App Container & Zero-PC'),
               },
             ].map((step, i) => (
@@ -358,25 +382,45 @@ export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteC
           <div className="sf-card p-5 flex items-center justify-between gap-4">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <ArrowUpCircle size={16} className={appUpdate?.update_available ? 'text-[#3b82f6]' : 'text-[#4cc38a]'} />
+                <ArrowUpCircle
+                  size={16}
+                  className={
+                    appUpdate?.ok && appUpdate.update_available
+                      ? 'text-[#3b82f6]'
+                      : appUpdate && !appUpdate.ok
+                        ? 'text-[#e0a243]'
+                        : appUpdate?.ok
+                          ? 'text-[#4cc38a]'
+                          : 'text-[#85858b]'
+                  }
+                />
                 <span className="text-[14.5px] font-medium text-[#ededed]">
                   {tr('تحديثات SignForge', 'SignForge Release Updates')}
                 </span>
               </div>
               <div className="text-[12.5px] text-[#a1a1a6] mt-1">
-                {appUpdate?.update_available
-                  ? tr(
-                      `يتوفر إصدار جديد v${appUpdate.latest_version} (الحالي v${appUpdate.current_version})`,
-                      `New release v${appUpdate.latest_version} available (current v${appUpdate.current_version})`,
-                    )
-                  : tr(
-                      `أنت على أحدث إصدار (v${appUpdate?.current_version || '2.0.3'})`,
-                      `You are up to date (v${appUpdate?.current_version || '2.0.3'})`,
-                    )}
+                {checkingUpdate && !appUpdate
+                  ? tr('جاري فحص التحديثات على GitHub...', 'Checking GitHub releases...')
+                  : !appUpdate
+                    ? tr(`الإصدار المثبّت v${engineVersion || '2.1.0'}`, `Installed v${engineVersion || '2.1.0'}`)
+                    : !appUpdate.ok
+                      ? tr(
+                          `تعذر فحص التحديثات: ${appUpdate.error || 'غير متصل'}`,
+                          `Update check unavailable: ${appUpdate.error || 'offline'}`,
+                        )
+                      : appUpdate.update_available
+                        ? tr(
+                            `يتوفر إصدار جديد v${appUpdate.latest_version} (الحالي v${appUpdate.current_version})`,
+                            `New release v${appUpdate.latest_version} available (current v${appUpdate.current_version})`,
+                          )
+                        : tr(
+                            `أنت على أحدث إصدار (v${appUpdate.current_version || engineVersion || '2.1.0'})`,
+                            `You are up to date (v${appUpdate.current_version || engineVersion || '2.1.0'})`,
+                          )}
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {appUpdate?.update_available && (
+              {appUpdate?.ok && appUpdate.update_available && (
                 <a
                   href={appUpdate.release_url}
                   target="_blank"
@@ -389,7 +433,7 @@ export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteC
               )}
               <button
                 type="button"
-                disabled={checkingUpdate}
+                disabled={!engineOnline || checkingUpdate}
                 onClick={() => checkReleaseUpdate(true)}
                 className="sf-btn-secondary h-8 px-3 text-[12px] cursor-pointer"
               >
@@ -421,7 +465,7 @@ export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteC
               />
               <button
                 type="button"
-                disabled={backupBusy}
+                disabled={!engineOnline || backupBusy}
                 onClick={handleExportBackup}
                 className="sf-btn-secondary h-9 px-3 text-[12.5px] flex items-center gap-1.5 cursor-pointer"
               >
@@ -441,8 +485,20 @@ export function DoctorView({ lang, engineOnline, currentAnisetteUrl, onAnisetteC
               />
               <button
                 type="button"
-                disabled={backupBusy}
-                onClick={() => restoreInputRef.current?.click()}
+                disabled={!engineOnline || backupBusy}
+                onClick={() => {
+                  if (!backupPass.trim()) {
+                    setBackupMsg({
+                      ok: false,
+                      text: tr(
+                        'أدخل كلمة مرور النسخة الاحتياطية أولاً قبل الاستيراد',
+                        'Enter the backup passphrase before importing',
+                      ),
+                    })
+                    return
+                  }
+                  restoreInputRef.current?.click()
+                }}
                 className="sf-btn-secondary h-9 px-3 text-[12.5px] flex items-center gap-1.5 cursor-pointer"
               >
                 <Upload size={13} />

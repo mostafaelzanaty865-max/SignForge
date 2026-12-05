@@ -316,18 +316,11 @@ enum ContainerBridge {
     /// Launches into LiveContainer's REAL Multi-App Multitask stage (`LiveProcess.appex`)
     /// using `LCSharedUtils.launchToGuestAppWithClassicMode(0)` (100% reliable on iOS 16–27; avoids
     /// private FrontBoard `__PayloadURL` rejection that exits to Home Screen on iOS 27).
+    /// Marks `app` for Multitask windows without overriding the user's global Multitask toggle.
     @MainActor
     static func launchContainerAppInMultitask(_ app: ContainerAppItem) {
-        isGlobalMultitaskEnabled = true
+        configureOptimalMultitaskDefaults()
         _ = setAppMultitaskMode(for: app, mode: 2)
-        clearHostSelectedApp()
-        relaunchHostContainer(payloadURL: nil, classicMode: 0)
-    }
-
-    /// Launches into LiveContainer's Multitask stage (used by notification taps when Multitask is active).
-    @MainActor
-    static func launchContainerAppInMultitask(folderName: String, dataUUID: String?) {
-        isGlobalMultitaskEnabled = true
         clearHostSelectedApp()
         relaunchHostContainer(payloadURL: nil, classicMode: 0)
     }
@@ -469,16 +462,29 @@ enum ContainerBridge {
             return rawItems
         }.value
 
-        var results: [ContainerAppItem] = []
-        for item in scanSnapshot {
-            var iconData: Data? = nil
-            if let iconPath = item.iconPath {
-                if let uncrushed = await RustCoreBridge.shared.uncrushPngFile(path: iconPath) {
-                    iconData = uncrushed
-                } else {
-                    iconData = try? Data(contentsOf: URL(fileURLWithPath: iconPath))
+        // Uncrush all Container app icons concurrently via pure-Rust CgBI uncrusher
+        var iconMap: [Int: Data] = [:]
+        await withTaskGroup(of: (Int, Data?).self) { group in
+            for (idx, item) in scanSnapshot.enumerated() {
+                guard let iconPath = item.iconPath else { continue }
+                group.addTask {
+                    if let uncrushed = await RustCoreBridge.shared.uncrushPngFile(path: iconPath) {
+                        return (idx, uncrushed)
+                    }
+                    let fallback = try? Data(contentsOf: URL(fileURLWithPath: iconPath))
+                    return (idx, fallback)
                 }
             }
+            for await (idx, data) in group {
+                if let data = data {
+                    iconMap[idx] = data
+                }
+            }
+        }
+
+        var results: [ContainerAppItem] = []
+        results.reserveCapacity(scanSnapshot.count)
+        for (idx, item) in scanSnapshot.enumerated() {
             results.append(
                 ContainerAppItem(
                     id: "\(item.isShared ? "shared" : "local"):\(item.folderName)",
@@ -489,7 +495,7 @@ enum ContainerBridge {
                     version: item.version,
                     dataUUID: item.dataUUID,
                     totalSizeBytes: item.sizeBytes,
-                    iconData: iconData,
+                    iconData: iconMap[idx],
                     isShared: item.isShared,
                     classicMode: item.classicMode,
                     fixLocalNotification: item.fixLocalNotif,
@@ -581,12 +587,10 @@ enum ContainerBridge {
         relaunchHostContainer(payloadURL: nil, classicMode: classicMode)
     }
 
+    /// Direct Open always launches the exact requested Container app immediately
+    /// (users enter the Multi-App Stage explicitly via the Multi button or Multi-App Stage card).
     @MainActor
     static func launchContainerApp(_ app: ContainerAppItem) {
-        if isLiveProcessInstalled && (isGlobalMultitaskEnabled || app.multitaskMode == 2) {
-            launchContainerAppInMultitask(app)
-            return
-        }
         launchContainerApp(folderName: app.folderName, dataUUID: app.dataUUID, classicMode: app.classicMode)
     }
 
@@ -732,11 +736,10 @@ enum ContainerBridge {
         relaunchHostContainer(payloadURL: nil, classicMode: 0)
     }
 
-    /// Installs a local `.ipa` file directly into the Container (zero Apple ID, zero VPN, 100% native speed).
-    @MainActor
-    static func installLocalIpaIntoContainer(localIpaURL: URL) -> Bool {
+    /// Copies a local `.ipa` into the Container's `Documents/Inbox/` directory (safe to run off MainActor).
+    static func stageLocalIpaToInbox(localIpaURL: URL) -> URL? {
         guard isRunningInsideContainer, let rootDocs = containerRootDocumentsDirectory() else {
-            return false
+            return nil
         }
         let fm = FileManager.default
         let inboxDir = rootDocs.appendingPathComponent("Inbox", isDirectory: true)
@@ -754,19 +757,33 @@ enum ContainerBridge {
                 }
                 try fm.copyItem(at: localIpaURL, to: dest)
             } catch {
-                return false
+                return nil
             }
         }
+        return dest
+    }
 
+    /// Relaunches into the Container host after an `.ipa` has been staged in `Documents/Inbox/`.
+    @MainActor
+    static func relaunchWithStagedInboxIpa(_ stagedURL: URL) {
         clearHostSelectedApp()
-        relaunchHostContainer(payloadURL: dest, classicMode: 0)
+        relaunchHostContainer(payloadURL: stagedURL, classicMode: 0)
+    }
+
+    /// Installs a local `.ipa` file directly into the Container (zero Apple ID, zero VPN, 100% native speed).
+    @MainActor
+    static func installLocalIpaIntoContainer(localIpaURL: URL) -> Bool {
+        guard let dest = stageLocalIpaToInbox(localIpaURL: localIpaURL) else {
+            return false
+        }
+        relaunchWithStagedInboxIpa(dest)
         return true
     }
 
     /// Hands an HTTPS `.ipa` download URL directly to the Container for zero-slot 100% native installation.
     @MainActor
     static func installUrlIntoContainer(_ downloadURLString: String) -> Bool {
-        let scheme = isRunningInsideContainer ? "signforge" : "livecontainer"
+        let scheme = isRunningInsideContainer ? hostUrlScheme : "livecontainer"
         var comps = URLComponents()
         comps.scheme = scheme
         comps.host = "install"
@@ -795,15 +812,74 @@ enum ContainerBridge {
         UserDefaults.standard.synchronize()
     }
 
-    /// Relaunches the host LiveContainer process (optionally delivering a `__PayloadURL` like a local `.ipa` or `signforge://livecontainer-launch?...`).
+    private final class FrontBoardTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resolved = false
+        private var failedCount = 0
+
+        func record(success: Bool, totalCalls: Int) -> (shouldKill: Bool, shouldFallback: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            if resolved { return (false, false) }
+            if success {
+                resolved = true
+                return (true, false)
+            }
+            failedCount += 1
+            if failedCount >= totalCalls {
+                resolved = true
+                return (false, true)
+            }
+            return (false, false)
+        }
+
+        func claimFallbackIfPending() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if resolved { return false }
+            resolved = true
+            return true
+        }
+    }
+
+    @MainActor
+    private static func relaunchViaLCSharedUtils(classicMode: UInt) {
+        if let lcUtils = NSClassFromString("LCSharedUtils") as? NSObject.Type,
+           let metaCls = object_getClass(lcUtils) {
+            let classicSel = NSSelectorFromString("launchToGuestAppWithClassicMode:")
+            if lcUtils.responds(to: classicSel),
+               let imp = class_getMethodImplementation(metaCls, classicSel) {
+                typealias ClassicLaunchFn = @convention(c) (AnyObject, Selector, UInt) -> Bool
+                let fn = unsafeBitCast(imp, to: ClassicLaunchFn.self)
+                if fn(lcUtils as AnyObject, classicSel, classicMode) {
+                    return
+                }
+            }
+
+            let legacySel = NSSelectorFromString("launchToGuestApp")
+            if lcUtils.responds(to: legacySel),
+               let imp = class_getMethodImplementation(metaCls, legacySel) {
+                typealias LegacyLaunchFn = @convention(c) (AnyObject, Selector) -> Bool
+                let fn = unsafeBitCast(imp, to: LegacyLaunchFn.self)
+                if fn(lcUtils as AnyObject, legacySel) {
+                    return
+                }
+            }
+        }
+
+        isRelaunchingToHost = false
+        Darwin.exit(0)
+    }
+
+    /// Relaunches the host LiveContainer process (optionally delivering a `__PayloadURL` like a local `.ipa`).
+    /// Never blindly calls `SIGKILL` when FrontBoard rejects `__PayloadURL` (e.g. iOS 27) — falls back cleanly
+    /// to `LCSharedUtils.launchToGuestAppWithClassicMode:` so the app stays responsive instead of exiting to Home Screen!
+    @MainActor
     private static func relaunchHostContainer(payloadURL: URL?, classicMode: UInt) {
         guard isRunningInsideContainer else { return }
         isRelaunchingToHost = true
 
-        // 1. FrontBoard __PayloadURL handoff — match LCSharedUtils.m's 2-call pattern (`tries = 2`):
-        //    Call #1 triggers completion -> SIGKILL on the current SignForge Mobile process;
-        //    Call #2 (queued right behind it in FrontBoard) cold-boots LiveContainer's Multi-App Host UI
-        //    and delivers `__PayloadURL` cleanly to `LCTabView.onOpenURL` -> `LCUtils.launchMultitaskGuestApp`!
+        // 1. FrontBoard __PayloadURL handoff — only kill self if FrontBoard reports success == true!
         if let payloadURL = payloadURL,
            let hostBundleId = hostMainBundle()?.bundleIdentifier,
            let wsClass = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
@@ -820,50 +896,41 @@ enum ContainerBridge {
                     let fbOpts: NSDictionary = ["__PayloadURL": payloadURL]
                     config.setValue(fbOpts, forKey: "frontBoardOptions")
 
+                    let tracker = FrontBoardTracker()
                     typealias CompletionBlock = @convention(block) (Bool, NSError?) -> Void
                     typealias OpenFn = @convention(c) (AnyObject, Selector, NSString, AnyObject, AnyObject) -> Void
                     let fn = unsafeBitCast(imp, to: OpenFn.self)
-                    let block: CompletionBlock = { _, _ in
-                        Darwin.raise(SIGKILL)
+                    let block: CompletionBlock = { success, _ in
+                        let decision = tracker.record(success: success, totalCalls: 2)
+                        if decision.shouldKill {
+                            Darwin.raise(SIGKILL)
+                        } else if decision.shouldFallback {
+                            Task { @MainActor in
+                                ContainerBridge.isRelaunchingToHost = false
+                                ContainerBridge.relaunchViaLCSharedUtils(classicMode: classicMode)
+                            }
+                        }
                     }
                     withExtendedLifetime(block) {
                         let blockObj = unsafeBitCast(block, to: AnyObject.self)
-                        // Queue 2 FrontBoard launches back-to-back (matching LCSharedUtils.m `tries = 2`):
-                        // Call #1 terminates this SignForge Mobile process; Call #2 cold-boots LiveContainer Host with __PayloadURL!
                         fn(workspace, openSel, hostBundleId as NSString, config, blockObj)
                         fn(workspace, openSel, hostBundleId as NSString, config, blockObj)
                     }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        Darwin.raise(SIGKILL)
+                    // Safety timeout: if FrontBoard neither succeeded nor failed within 0.65s, fall back to LCSharedUtils
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                        if tracker.claimFallbackIfPending() {
+                            Task { @MainActor in
+                                ContainerBridge.isRelaunchingToHost = false
+                                ContainerBridge.relaunchViaLCSharedUtils(classicMode: classicMode)
+                            }
+                        }
                     }
                     return
                 }
             }
         }
 
-        // 2. Host Container relaunch via LCSharedUtils — always check responds(to:) first so we never hit _objc_msgForward!
-        if let lcUtils = NSClassFromString("LCSharedUtils") as? NSObject.Type,
-           let metaCls = object_getClass(lcUtils) {
-            let classicSel = NSSelectorFromString("launchToGuestAppWithClassicMode:")
-            if lcUtils.responds(to: classicSel),
-               let imp = class_getMethodImplementation(metaCls, classicSel) {
-                typealias ClassicLaunchFn = @convention(c) (AnyObject, Selector, UInt) -> Bool
-                let fn = unsafeBitCast(imp, to: ClassicLaunchFn.self)
-                _ = fn(lcUtils as AnyObject, classicSel, classicMode)
-                return
-            }
-
-            let legacySel = NSSelectorFromString("launchToGuestApp")
-            if lcUtils.responds(to: legacySel),
-               let imp = class_getMethodImplementation(metaCls, legacySel) {
-                typealias LegacyLaunchFn = @convention(c) (AnyObject, Selector) -> Bool
-                let fn = unsafeBitCast(imp, to: LegacyLaunchFn.self)
-                _ = fn(lcUtils as AnyObject, legacySel)
-                return
-            }
-        }
-
-        // 3. Safe fallback inside Container: clean exit so tapping SignForge reopens the selected Container target
-        Darwin.exit(0)
+        // 2. Host Container relaunch via LCSharedUtils
+        relaunchViaLCSharedUtils(classicMode: classicMode)
     }
 }

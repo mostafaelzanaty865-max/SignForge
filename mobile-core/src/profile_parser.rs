@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use plist::Value;
+use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -198,15 +199,11 @@ pub fn validate_pairing_file(path: &Path) -> PairingValidationResult {
                     ),
                 };
             }
-            let has_pem_key = pf
-                .host_private_key
-                .windows(b"PRIVATE KEY".len())
-                .any(|w| w == b"PRIVATE KEY");
-            let has_pem_cert = pf
-                .host_certificate
-                .windows(b"CERTIFICATE".len())
-                .any(|w| w == b"CERTIFICATE");
-            if !has_pem_key || !has_pem_cert {
+            // Note: with idevice's `rustls` feature, `PairingFile::from_bytes` has already parsed
+            // `host_certificate`, `root_certificate`, and `device_certificate` from PEM into
+            // binary ASN.1 DER (`CertificateDer`). Validate `host_private_key` through the exact
+            // same `PrivateKeyDer::from_pem_slice` parser that idevice's TLS stack uses.
+            if PrivateKeyDer::from_pem_slice(&pf.host_private_key).is_err() {
                 return PairingValidationResult {
                     ok: false,
                     path: path_str,
@@ -217,7 +214,7 @@ pub fn validate_pairing_file(path: &Path) -> PairingValidationResult {
                     has_rppairing,
                     has_escrow_bag: pf.escrow_bag.is_some(),
                     error: Some(
-                        "Pairing file contains invalid or corrupted PEM certificate/key blocks."
+                        "Pairing file contains an invalid or corrupted host private key."
                             .to_string(),
                     ),
                 };

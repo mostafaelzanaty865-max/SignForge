@@ -4,6 +4,7 @@ import base64
 import binascii
 import ctypes
 import os
+import threading
 
 if os.name == "nt":
     import ctypes.wintypes as wintypes
@@ -19,6 +20,7 @@ _PREFIX = "dpapi:"
 _AES_PREFIX = "aesgcm:"
 _CRYPT32 = None
 _KERNEL32 = None
+_KEY_LOCK = threading.Lock()
 
 
 def _dpapi_available() -> bool:
@@ -39,17 +41,33 @@ def _posix_machine_key() -> bytes:
         base = (Path(xdg) if xdg else Path.home() / ".config") / "SignForge"
     base.mkdir(parents=True, exist_ok=True)
     key_file = base / ".vault.key"
-    if key_file.is_file():
-        raw = key_file.read_bytes()
-        if len(raw) == 32:
-            return raw
-    key = os.urandom(32)
-    fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, key)
-    finally:
-        os.close(fd)
-    return key
+    with _KEY_LOCK:
+        if key_file.is_file():
+            raw = key_file.read_bytes()
+            if len(raw) == 32:
+                return raw
+        key = os.urandom(32)
+        try:
+            fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, key)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(key_file, 0o600)
+            except OSError:
+                pass
+            return key
+        except FileExistsError:
+            raw = key_file.read_bytes()
+            if len(raw) == 32:
+                return raw
+            fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, key)
+            finally:
+                os.close(fd)
+            return key
 
 
 def _get_win32_dpapi():

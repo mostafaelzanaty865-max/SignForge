@@ -103,23 +103,57 @@ enum BackgroundRenewalScheduler {
         try? BGTaskScheduler.shared.submit(request)
     }
 
+    private final class OnceTaskCompleter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        private let task: BGAppRefreshTask
+
+        init(task: BGAppRefreshTask) {
+            self.task = task
+        }
+
+        func complete(success: Bool) {
+            lock.lock()
+            let shouldComplete = !finished
+            finished = true
+            lock.unlock()
+            if shouldComplete {
+                task.setTaskCompleted(success: success)
+            }
+        }
+    }
+
     private static func handle(_ task: BGAppRefreshTask) {
         scheduleNext()
+        let completer = OnceTaskCompleter(task: task)
 
         let work = Task { @MainActor in
             let store = AppStore.shared
             await store.refreshHybridState()
+            guard !Task.isCancelled else {
+                completer.complete(success: false)
+                return
+            }
             await store.pollContainerNotificationRelays()
+            guard !Task.isCancelled else {
+                completer.complete(success: false)
+                return
+            }
             let hasDue = store.apps.contains { ($0.hoursRemaining ?? 999) <= 48 }
             if hasDue && store.activeMode != .offline {
                 await store.renewAllApps()
             }
-            task.setTaskCompleted(success: true)
+            completer.complete(success: !Task.isCancelled)
         }
 
         task.expirationHandler = {
             work.cancel()
-            task.setTaskCompleted(success: false)
+            Task { @MainActor in
+                if AppStore.shared.hasRunningJob {
+                    await AppStore.shared.cancelActiveJob()
+                }
+            }
+            completer.complete(success: false)
         }
     }
 }

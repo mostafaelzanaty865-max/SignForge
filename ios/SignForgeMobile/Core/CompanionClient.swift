@@ -30,8 +30,8 @@ actor CompanionClient {
 
     init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 6.0
-        cfg.timeoutIntervalForResource = 15.0
+        cfg.timeoutIntervalForRequest = 10.0
+        cfg.timeoutIntervalForResource = 180.0
         cfg.waitsForConnectivity = false
         self.session = URLSession(configuration: cfg)
 
@@ -55,10 +55,20 @@ actor CompanionClient {
             clean = String(clean[..<slashIdx])
         }
         guard !clean.isEmpty else { return nil }
-        // Wrap bare IPv6 literals in brackets for URL authority
-        if clean.contains(":") && !clean.hasPrefix("[") {
-            clean = "[\(clean)]"
+        // Distinguish bracketed IPv6 (`[::1]:18421`), `host:port` (1 colon), and bare IPv6 (2+ colons)
+        if clean.hasPrefix("[") {
+            if let closeBracket = clean.firstIndex(of: "]") {
+                clean = String(clean[...closeBracket])
+            }
+        } else {
+            let colonCount = clean.filter { $0 == ":" }.count
+            if colonCount == 1, let colonIdx = clean.firstIndex(of: ":") {
+                clean = String(clean[..<colonIdx])
+            } else if colonCount >= 2 {
+                clean = "[\(clean)]"
+            }
         }
+        guard !clean.isEmpty else { return nil }
         return clean
     }
 
@@ -316,8 +326,11 @@ actor CompanionClient {
 
         FileManager.default.createFile(atPath: tempMultipartURL.path, contents: nil)
         let outHandle = try FileHandle(forWritingTo: tempMultipartURL)
+        var outHandleClosed = false
         defer {
-            try? outHandle.close()
+            if !outHandleClosed {
+                try? outHandle.close()
+            }
             try? FileManager.default.removeItem(at: tempMultipartURL)
         }
 
@@ -353,6 +366,8 @@ actor CompanionClient {
         }
         try appendString("\r\n--\(boundary)--\r\n")
         try outHandle.synchronize()
+        try outHandle.close()
+        outHandleClosed = true
 
         // Fail over cleanly across all PC interfaces (LAN, Hotspot, Tailscale)
         var lastError: Error = CompanionClientError.unreachable("PC unreachable during IPA upload")

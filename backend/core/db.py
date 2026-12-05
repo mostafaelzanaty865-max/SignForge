@@ -213,6 +213,7 @@ class Database:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
     _INTERNAL_SETTING_KEYS = {"companion_token_enc"}
+    _INTERNAL_SETTING_PREFIXES = ("team_p12_pw_",)
 
     # --- Settings ---
     def get_raw_setting(self, key: str) -> str | None:
@@ -227,7 +228,7 @@ class Database:
         out: dict[str, Any] = {}
         for row in rows:
             k, v = row["key"], row["value"]
-            if k in self._INTERNAL_SETTING_KEYS:
+            if k in self._INTERNAL_SETTING_KEYS or k.startswith(self._INTERNAL_SETTING_PREFIXES):
                 continue
             if v in ("true", "false"):
                 out[k] = v == "true"
@@ -296,6 +297,8 @@ class Database:
         session_json: str | None = None,
         app_ids_used: int | None = None,
         app_ids_max: int | None = None,
+        *,
+        clear_secret: bool = False,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         norm_team_id = team_id or None
@@ -310,31 +313,57 @@ class Database:
             ).fetchone()
             acc_id = str(existing["id"]) if existing else str(uuid.uuid4())
             if existing:
-                conn.execute(
-                    """
-                    UPDATE accounts
-                    SET team_id = COALESCE(?, team_id),
-                        team_name = COALESCE(?, team_name),
-                        account_type = COALESCE(?, account_type),
-                        encrypted_secret_blob = COALESCE(?, encrypted_secret_blob),
-                        session_json = COALESCE(?, session_json),
-                        app_ids_used = COALESCE(?, app_ids_used),
-                        app_ids_max = COALESCE(?, app_ids_max),
-                        last_auth_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        norm_team_id,
-                        norm_team_name,
-                        norm_account_type,
-                        norm_secret,
-                        norm_session,
-                        app_ids_used,
-                        app_ids_max,
-                        now,
-                        acc_id,
-                    ),
-                )
+                if clear_secret and norm_secret is None:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET team_id = COALESCE(?, team_id),
+                            team_name = COALESCE(?, team_name),
+                            account_type = COALESCE(?, account_type),
+                            encrypted_secret_blob = NULL,
+                            session_json = COALESCE(?, session_json),
+                            app_ids_used = COALESCE(?, app_ids_used),
+                            app_ids_max = COALESCE(?, app_ids_max),
+                            last_auth_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            norm_team_id,
+                            norm_team_name,
+                            norm_account_type,
+                            norm_session,
+                            app_ids_used,
+                            app_ids_max,
+                            now,
+                            acc_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET team_id = COALESCE(?, team_id),
+                            team_name = COALESCE(?, team_name),
+                            account_type = COALESCE(?, account_type),
+                            encrypted_secret_blob = COALESCE(?, encrypted_secret_blob),
+                            session_json = COALESCE(?, session_json),
+                            app_ids_used = COALESCE(?, app_ids_used),
+                            app_ids_max = COALESCE(?, app_ids_max),
+                            last_auth_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            norm_team_id,
+                            norm_team_name,
+                            norm_account_type,
+                            norm_secret,
+                            norm_session,
+                            app_ids_used,
+                            app_ids_max,
+                            now,
+                            acc_id,
+                        ),
+                    )
             else:
                 conn.execute(
                     """
@@ -589,6 +618,29 @@ class Database:
             conn.execute(f"UPDATE tracked_apps SET {', '.join(updates)} WHERE id = ?", params)
         return self.get_tracked_app(app_id)
 
+    def claim_app_for_refresh(self, app_id: str) -> dict[str, Any] | None:
+        """Atomically transition a tracked app into 'refreshing' state if not already refreshing."""
+        with _LOCK, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tracked_apps
+                SET last_refresh_status = 'refreshing',
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE id = ? AND COALESCE(last_refresh_status, '') != 'refreshing'
+                """,
+                (utc_now_iso(), app_id),
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM tracked_apps WHERE id = ?", (app_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["auto_refresh"] = bool(d["auto_refresh"])
+        d["patch_options"] = _safe_json_loads(d.pop("patch_options_json", None), {})
+        return d
+
     def delete_tracked_app(self, app_id: str) -> bool:
         with _LOCK, self._connect() as conn:
             cur = conn.execute("DELETE FROM tracked_apps WHERE id = ?", (app_id,))
@@ -605,6 +657,14 @@ class Database:
                 VALUES (?, ?, 'queued', 'queued', 0, ?, '[]', '{}', NULL, ?, ?)
                 """,
                 (job_id, kind, json.dumps(payload), now, now),
+            )
+            # Keep DB compact by pruning terminal jobs beyond the newest 200 records
+            conn.execute(
+                """
+                DELETE FROM jobs
+                WHERE status IN ('completed', 'failed')
+                  AND id NOT IN (SELECT id FROM jobs ORDER BY created_at DESC LIMIT 200)
+                """
             )
         job = self.get_job(job_id)
         assert job is not None

@@ -9,8 +9,8 @@ import ssl
 import time
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 import certifi
 import httpx
@@ -19,10 +19,12 @@ import websockets
 from .config import (
     ANISETTE_REGISTRY_URL,
     APP_DATA_DIR,
+    APP_VERSION,
     APPLE_ROOTS_PEM,
     DEFAULT_ANISETTE_SERVERS,
     ensure_app_dirs,
 )
+from .repo_directory import validate_public_https_url
 
 # Verified Apple-ADI Anisette v3 servers supporting mutually-compatible private /v3/provisioning_session + /v3/get_headers
 V3_PROVISION_SERVERS = list(DEFAULT_ANISETTE_SERVERS)
@@ -73,7 +75,18 @@ def _save_private_v3_state(state: dict[str, Any]) -> None:
     ensure_app_dirs()
     tmp_path = ANISETTE_V3_STATE_PATH.with_name(f".anisette_v3.{uuid.uuid4().hex}.tmp")
     tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
     os.replace(tmp_path, ANISETTE_V3_STATE_PATH)
+
+
+async def _check_public_redirect(response: httpx.Response) -> None:
+    if response.is_redirect and "location" in response.headers:
+        next_url = urljoin(str(response.url), response.headers["location"])
+        await asyncio.to_thread(validate_public_https_url, next_url)
 
 
 def _clean_https_urls(urls: list[str] | None) -> list[str]:
@@ -128,8 +141,17 @@ async def provision_private_v3_identity(
             ws_url = base_url.replace("https://", "wss://").replace("http://", "ws://") + "/v3/provisioning_session"
             try:
                 ssl_ctx = _apple_ssl_context()
-                async with httpx.AsyncClient(timeout=15.0, verify=ssl_ctx, follow_redirects=True) as client:
-                    ci_resp = await client.get(f"{base_url}/v3/client_info", headers={"User-Agent": "SignForge/1.0"})
+                async with httpx.AsyncClient(
+                    timeout=15.0,
+                    verify=ssl_ctx,
+                    follow_redirects=True,
+                    max_redirects=5,
+                    event_hooks={"response": [_check_public_redirect]},
+                ) as client:
+                    ci_resp = await client.get(
+                        f"{base_url}/v3/client_info",
+                        headers={"User-Agent": f"SignForge/{APP_VERSION}"},
+                    )
                     ci_resp.raise_for_status()
                     ci_data = ci_resp.json()
                     if not isinstance(ci_data, dict):
@@ -243,25 +265,33 @@ async def fetch_anisette_headers(
     fallback_urls = _clean_https_urls(([base_url] if base_url else []) + (server_urls or []) + V3_PROVISION_SERVERS)
 
     last_error: Exception | None = None
-    async with httpx.AsyncClient(timeout=timeout, verify=_apple_ssl_context(), follow_redirects=True) as client:
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        verify=_apple_ssl_context(),
+        follow_redirects=True,
+        max_redirects=5,
+        event_hooks={"response": [_check_public_redirect]},
+    ) as client:
         for url in fallback_urls:
             try:
                 resp = await client.post(
                     f"{url}/v3/get_headers",
                     json={"identifier": state["identifier"], "adi_pb": state["adi_pb"]},
-                    headers={"User-Agent": "SignForge/1.0"},
+                    headers={"User-Agent": f"SignForge/{APP_VERSION}"},
                 )
                 resp.raise_for_status()
                 data = resp.json()
                 if not isinstance(data, dict) or data.get("result") != "Headers" or not data.get("X-Apple-I-MD") or not data.get("X-Apple-I-MD-M"):
                     raise ValueError(f"v3 get_headers rejected at {url}: {data}")
 
-                # Persist working mirror so subsequent calls do not stall on an offline primary
+                # Persist working mirror under _PROVISION_LOCK so concurrent reprovisions never race
                 if url != base_url:
                     try:
-                        updated_state = dict(state)
-                        updated_state["server_url"] = url
-                        _save_private_v3_state(updated_state)
+                        async with _PROVISION_LOCK:
+                            latest_state = load_private_v3_state()
+                            if latest_state and latest_state.get("identifier") == state["identifier"]:
+                                latest_state["server_url"] = url
+                                _save_private_v3_state(latest_state)
                     except Exception:
                         pass
 
@@ -294,8 +324,16 @@ async def discover_anisette_servers(
     urls: list[str] = _clean_https_urls(V3_PROVISION_SERVERS + (extra_urls or []))
 
     try:
-        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
-            resp = await client.get(ANISETTE_REGISTRY_URL, headers={"User-Agent": "SignForge/1.0"})
+        async with httpx.AsyncClient(
+            timeout=5.0,
+            follow_redirects=True,
+            max_redirects=5,
+            event_hooks={"response": [_check_public_redirect]},
+        ) as client:
+            resp = await client.get(
+                ANISETTE_REGISTRY_URL,
+                headers={"User-Agent": f"SignForge/{APP_VERSION}"},
+            )
             if resp.status_code == 200:
                 payload = resp.json()
                 raw_servers = (
@@ -333,8 +371,16 @@ async def probe_anisette_servers(
     async def _probe_one(url: str) -> dict[str, Any]:
         started = time.perf_counter()
         try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-                resp = await client.get(f"{url}/v3/client_info", headers={"User-Agent": "SignForge/1.0"})
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=True,
+                max_redirects=5,
+                event_hooks={"response": [_check_public_redirect]},
+            ) as client:
+                resp = await client.get(
+                    f"{url}/v3/client_info",
+                    headers={"User-Agent": f"SignForge/{APP_VERSION}"},
+                )
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
                 if resp.status_code == 200:
                     payload = resp.json()

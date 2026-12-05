@@ -11,7 +11,11 @@ use apple_codesign_quick::{
 use chrono::Utc;
 use idevice::{
     IdeviceError, IdeviceService,
-    afc::{AfcClient, opcode::AfcFopenMode},
+    afc::{
+        AfcClient,
+        errors::AfcError,
+        opcode::{AfcFopenMode, LinkType},
+    },
     installation_proxy::InstallationProxyClient,
     provider::TcpProvider,
 };
@@ -40,11 +44,9 @@ use isideload::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -174,6 +176,9 @@ impl JobStore {
     pub fn update(&self, id: &str, stage: Option<&str>, progress: Option<u8>, log_line: Option<String>) {
         if let Ok(mut map) = self.jobs.lock() {
             if let Some(entry) = map.get_mut(id) {
+                if entry.cancel_flag.load(Ordering::SeqCst) {
+                    return;
+                }
                 if let Some(s) = stage {
                     entry.snapshot.stage = s.to_string();
                 }
@@ -198,18 +203,26 @@ impl JobStore {
         challenge: TwoFactorChallengeDto,
         tx: oneshot::Sender<Option<TwoFactorCallbackResponse>>,
     ) {
+        let mut rejected_tx: Option<oneshot::Sender<Option<TwoFactorCallbackResponse>>> = None;
         if let Ok(mut map) = self.jobs.lock() {
             if let Some(entry) = map.get_mut(id) {
-                entry.snapshot.status = "awaiting_2fa".to_string();
-                entry.snapshot.stage = "awaiting_2fa".to_string();
-                entry.snapshot.two_factor = Some(challenge);
-                entry
-                    .snapshot
-                    .logs
-                    .push("Apple requested Two-Factor Authentication verification".to_string());
-                entry.snapshot.updated_at = Utc::now().to_rfc3339();
-                entry.pending_2fa_tx = Some(tx);
+                if entry.cancel_flag.load(Ordering::SeqCst) {
+                    rejected_tx = Some(tx);
+                } else {
+                    entry.snapshot.status = "awaiting_2fa".to_string();
+                    entry.snapshot.stage = "awaiting_2fa".to_string();
+                    entry.snapshot.two_factor = Some(challenge);
+                    entry
+                        .snapshot
+                        .logs
+                        .push("Apple requested Two-Factor Authentication verification".to_string());
+                    entry.snapshot.updated_at = Utc::now().to_rfc3339();
+                    entry.pending_2fa_tx = Some(tx);
+                }
             }
+        }
+        if let Some(tx) = rejected_tx {
+            let _ = tx.send(None);
         }
     }
 
@@ -324,7 +337,7 @@ impl JobStore {
     pub fn fail(&self, id: &str, err: String) {
         if let Ok(mut map) = self.jobs.lock() {
             if let Some(entry) = map.get_mut(id) {
-                if entry.snapshot.stage == "cancelled" {
+                if entry.cancel_flag.load(Ordering::SeqCst) || entry.snapshot.stage == "cancelled" {
                     return;
                 }
                 entry.snapshot.status = "failed".to_string();
@@ -366,15 +379,23 @@ fn save_cached_spd(path: &Path, spd: &plist::Dictionary) {
         return;
     }
     let tmp = path.with_file_name(format!(".spd_{}.tmp", Uuid::new_v4().simple()));
-    if std::fs::write(&tmp, &buf).is_ok() {
+    let write_res = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        opts.open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, &buf))
+    };
+    if write_res.is_ok() {
         if std::fs::rename(&tmp, path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -548,6 +569,12 @@ async fn download_verified_profile(
         {
             profile = refreshed;
         }
+        if !profile_contains_certificate(profile.encoded_profile.as_ref(), cert_der) {
+            return Err(format!(
+                "Provisioning profile for '{}' does not include the active signing certificate. Retry in a few seconds.",
+                app_id.identifier
+            ));
+        }
     }
     Ok(profile)
 }
@@ -579,9 +606,74 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Verify that a relative symlink target inside `clean_rel` stays strictly inside `dest_dir`.
+fn validate_symlink_target(clean_rel: &Path, raw_target: &str) -> Result<(), String> {
+    if raw_target.is_empty() || raw_target.contains('\0') {
+        return Err("Empty or NUL symlink target rejected in IPA".to_string());
+    }
+    let normalized = raw_target.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(format!("Unsafe absolute symlink rejected in IPA: {raw_target}"));
+    }
+    let mut depth: Vec<String> = clean_rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.contains(':') {
+                    return Err(format!("Unsafe symlink target rejected in IPA: {raw_target}"));
+                }
+                depth.push(s.into_owned());
+            }
+            Component::ParentDir => {
+                if depth.pop().is_none() {
+                    return Err(format!(
+                        "Symlink path traversal outside IPA bundle rejected: {raw_target}"
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Unsafe absolute symlink rejected in IPA: {raw_target}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensure no existing ancestor directory between `dest_dir` and `rel_path` is a symlink.
+fn ensure_no_symlink_ancestors(dest_dir: &Path, clean_rel: &Path) -> Result<(), String> {
+    let mut cursor = dest_dir.to_path_buf();
+    for comp in clean_rel.components() {
+        if let Component::Normal(seg) = comp {
+            cursor.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "ZIP extraction refused to traverse symlink '{}'",
+                        clean_rel.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Safely extract an IPA into `dest_dir` with Zip-Slip, entry-count, and uncompressed-byte limits,
 /// returning the resolved `Payload/*.app` bundle directory.
-fn extract_ipa_safely(ipa_path: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+pub(crate) fn extract_ipa_safely(ipa_path: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     let file = std::fs::File::open(ipa_path)
         .map_err(|e| format!("Failed to open IPA '{}': {e}", ipa_path.display()))?;
     let mut archive = ZipArchive::new(file)
@@ -633,11 +725,15 @@ fn extract_ipa_safely(ipa_path: &Path, dest_dir: &Path) -> Result<PathBuf, Strin
         let out_path = dest_dir.join(&clean_rel);
 
         if entry.is_dir() {
+            ensure_no_symlink_ancestors(dest_dir, &clean_rel)?;
             std::fs::create_dir_all(&out_path)
                 .map_err(|e| format!("Failed creating directory '{}': {e}", clean_rel.display()))?;
             continue;
         }
 
+        if let Some(parent_rel) = clean_rel.parent() {
+            ensure_no_symlink_ancestors(dest_dir, parent_rel)?;
+        }
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed creating parent dir: {e}"))?;
@@ -654,13 +750,8 @@ fn extract_ipa_safely(ipa_path: &Path, dest_dir: &Path) -> Result<PathBuf, Strin
                 .read_to_end(&mut link_bytes)
                 .map_err(|e| format!("Failed reading symlink entry: {e}"))?;
             let link_target = String::from_utf8_lossy(&link_bytes).into_owned();
-            // Reject symlinks escaping the extraction root
-            if link_target.starts_with('/') || link_target.contains("..") {
-                // Allow relative in-bundle framework symlinks like "Versions/Current/Foo"
-                if link_target.starts_with('/') {
-                    return Err(format!("Unsafe absolute symlink rejected in IPA: {link_target}"));
-                }
-            }
+            // Reject absolute symlinks or relative `..` symlinks escaping dest_dir
+            validate_symlink_target(&clean_rel, &link_target)?;
             #[cfg(unix)]
             {
                 let _ = std::fs::remove_file(&out_path);
@@ -675,6 +766,7 @@ fn extract_ipa_safely(ipa_path: &Path, dest_dir: &Path) -> Result<PathBuf, Strin
             continue;
         }
 
+        ensure_no_symlink_ancestors(dest_dir, &clean_rel)?;
         let mut dst = std::fs::File::create(&out_path)
             .map_err(|e| format!("Failed creating extracted file '{}': {e}", clean_rel.display()))?;
         let mut buf = [0u8; 64 * 1024];
@@ -1218,9 +1310,9 @@ async fn run_sideload_inner(
     let work_guard = TempDirGuard::create(data_dir, job_id)?;
     let extract_src = ipa_path.clone();
     let extract_dst = work_guard.path().to_path_buf();
-    let (mut app, plugin_notes, original_bg_tasks) = tokio::task::spawn_blocking(move || -> Result<(Application, Vec<String>, Vec<String>), String> {
+    let (mut app, is_container_bundle, plugin_notes, original_bg_tasks) = tokio::task::spawn_blocking(move || -> Result<(Application, bool, Vec<String>, Vec<String>), String> {
         let app_dir = extract_ipa_safely(&extract_src, &extract_dst)?;
-        let (_is_container, notes) = prepare_plugins_for_signing(&app_dir);
+        let (is_container, notes) = prepare_plugins_for_signing(&app_dir);
         let app = Application::new(app_dir)
             .map_err(|e| format!("Failed to inspect extracted .app bundle: {e}"))?;
         let orig_bg: Vec<String> = app
@@ -1234,7 +1326,7 @@ async fn run_sideload_inner(
                     .collect()
             })
             .unwrap_or_default();
-        Ok((app, notes, orig_bg))
+        Ok((app, is_container, notes, orig_bg))
     })
     .await
     .map_err(|e| format!("IPA extraction worker aborted: {e}"))??;
@@ -1298,10 +1390,11 @@ async fn run_sideload_inner(
     let main_app_id_str = main_app_id.identifier.clone();
 
     // Update main bundle + all kept extensions cleanly (specifically LiveProcess.appex -> <main>.LiveProcess)
+    let main_bundle_dot = format!("{main_bundle_id}.");
     for ext in app.bundle.app_extensions_mut().iter_mut() {
         if let Some(ext_id) = ext.bundle_identifier().map(str::to_string) {
-            let new_ext_id = if ext_id.starts_with(&main_bundle_id) && ext_id.len() > main_bundle_id.len() {
-                format!("{}{}", main_app_id_str, &ext_id[main_bundle_id.len()..])
+            let new_ext_id = if let Some(suffix) = ext_id.strip_prefix(&main_bundle_dot) {
+                format!("{main_app_id_str}.{suffix}")
             } else if let Some(last_seg) = ext_id.rsplit('.').next() {
                 format!("{main_app_id_str}.{last_seg}")
             } else {
@@ -1343,7 +1436,6 @@ async fn run_sideload_inner(
     // an app like AyuGram off `/Library/AppGroupFallback`, AND transient VPN query failures NEVER
     // disable APG3427HIY on an app that already uses App Groups!
     let installed_state: InstalledAppState = {
-        use idevice::{IdeviceService, installation_proxy::InstallationProxyClient};
         match tokio::time::timeout(Duration::from_secs(12), async {
             let mut ipx = InstallationProxyClient::connect(&provider).await?;
             ipx.get_apps(Some("User"), Some(vec![main_app_id_str.clone()])).await
@@ -1371,19 +1463,22 @@ async fn run_sideload_inner(
         }
     };
 
-    let is_special_container = matches!(
-        special,
-        Some(
-            SpecialApp::SideStoreLc
-                | SpecialApp::SideStore
-                | SpecialApp::AltStore
-                | SpecialApp::LiveContainer
-        )
-    );
-    let is_livecontainer_family = matches!(
-        special,
-        Some(SpecialApp::SideStoreLc | SpecialApp::LiveContainer)
-    );
+    let was_installed = matches!(installed_state, InstalledAppState::Installed(_));
+    let is_special_container = is_container_bundle
+        || matches!(
+            special,
+            Some(
+                SpecialApp::SideStoreLc
+                    | SpecialApp::SideStore
+                    | SpecialApp::AltStore
+                    | SpecialApp::LiveContainer
+            )
+        );
+    let is_livecontainer_family = is_container_bundle
+        || matches!(
+            special,
+            Some(SpecialApp::SideStoreLc | SpecialApp::LiveContainer)
+        );
 
     // Resolve all target App Groups to preserve/assign
     let target_groups: Option<Vec<String>> = match &installed_state {
@@ -1675,6 +1770,7 @@ async fn run_sideload_inner(
         &mut heartbeat_guard,
         &app.bundle.bundle_dir,
         &main_app_id_str,
+        was_installed,
         &store,
         job_id,
     )
@@ -1740,44 +1836,74 @@ fn is_transient_tls_or_socket_error(err: &IdeviceError) -> bool {
     }
 }
 
-fn afc_stream_upload_dir<'a>(
-    afc: &'a mut AfcClient,
-    local_dir: &'a Path,
-    remote_dir: &'a str,
-    uploaded: &'a mut u64,
+async fn afc_mk_dir_idempotent(afc: &mut AfcClient, remote_dir: &str) -> Result<(), IdeviceError> {
+    match afc.mk_dir(remote_dir).await {
+        Ok(()) => Ok(()),
+        Err(IdeviceError::Afc(AfcError::ObjectExists)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+async fn afc_stream_upload_dir(
+    afc: &mut AfcClient,
+    local_root: &Path,
+    remote_root: &str,
+    uploaded: &mut u64,
     total_bytes: f64,
-    store: &'a Arc<JobStore>,
-    job_id: &'a str,
-    last_pct: &'a Arc<AtomicU64>,
-) -> Pin<Box<dyn Future<Output = Result<(), IdeviceError>> + Send + 'a>> {
-    Box::pin(async move {
-        let _ = afc.mk_dir(remote_dir).await;
-        let entries = std::fs::read_dir(local_dir).map_err(IdeviceError::Socket)?;
-        let mut buf = vec![0u8; STREAM_AFC_CHUNK_SIZE];
+    store: &Arc<JobStore>,
+    job_id: &str,
+    last_pct: &Arc<AtomicU64>,
+) -> Result<(), IdeviceError> {
+    // Iterative BFS upload with a single shared 512 KiB buffer so deep framework trees
+    // never stack-allocate multiple buffers or hold dozens of simultaneous ReadDir FDs.
+    let mut queue: VecDeque<(PathBuf, String)> = VecDeque::new();
+    queue.push_back((local_root.to_path_buf(), remote_root.to_string()));
+    let mut buf = vec![0u8; STREAM_AFC_CHUNK_SIZE];
 
-        for entry_res in entries {
+    while let Some((local_dir, remote_dir)) = queue.pop_front() {
+        if store.is_cancelled(job_id) {
+            return Err(IdeviceError::Socket(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Job cancelled by user",
+            )));
+        }
+        afc_mk_dir_idempotent(afc, &remote_dir).await?;
+
+        let mut children: Vec<(PathBuf, String)> = Vec::new();
+        for entry_res in std::fs::read_dir(&local_dir).map_err(IdeviceError::Socket)? {
             let entry = entry_res.map_err(IdeviceError::Socket)?;
-            let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path).map_err(IdeviceError::Socket)?;
             let name = entry.file_name().to_string_lossy().to_string();
-            let remote_child = format!("{remote_dir}/{name}");
+            children.push((entry.path(), format!("{remote_dir}/{name}")));
+        }
 
-            if meta.is_dir() {
-                afc_stream_upload_dir(
-                    afc,
-                    &path,
-                    &remote_child,
-                    uploaded,
-                    total_bytes,
-                    store,
-                    job_id,
-                    last_pct,
-                )
-                .await?;
+        for (path, remote_child) in children {
+            if store.is_cancelled(job_id) {
+                return Err(IdeviceError::Socket(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "Job cancelled by user",
+                )));
+            }
+            let meta = std::fs::symlink_metadata(&path).map_err(IdeviceError::Socket)?;
+
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path)
+                    .map_err(IdeviceError::Socket)?
+                    .to_string_lossy()
+                    .into_owned();
+                afc.link(target, remote_child, LinkType::Symlink).await?;
+            } else if meta.is_dir() {
+                queue.push_back((path, remote_child));
             } else if meta.is_file() {
                 let mut f = std::fs::File::open(&path).map_err(IdeviceError::Socket)?;
                 let mut handle = afc.open(&remote_child, AfcFopenMode::WrOnly).await?;
                 loop {
+                    if store.is_cancelled(job_id) {
+                        let _ = handle.close().await;
+                        return Err(IdeviceError::Socket(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "Job cancelled by user",
+                        )));
+                    }
                     let n = f.read(&mut buf).map_err(IdeviceError::Socket)?;
                     if n == 0 {
                         break;
@@ -1802,8 +1928,17 @@ fn afc_stream_upload_dir<'a>(
                 handle.close().await?;
             }
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+async fn cleanup_remote_stage_best_effort(provider: &TcpProvider, remote_stage: &str) {
+    let _ = tokio::time::timeout(Duration::from_secs(12), async {
+        if let Ok(mut afc_clean) = AfcClient::connect(provider).await {
+            let _ = afc_clean.remove_all(remote_stage).await;
+        }
     })
+    .await;
 }
 
 /// Resilient 2-phase on-device installer that eliminates `UnexpectedEof` (`close_notify`) failures
@@ -1812,12 +1947,13 @@ fn afc_stream_upload_dir<'a>(
 /// 2. Closing `AfcClient` completely BEFORE opening `InstallationProxyClient`,
 /// 3. Refreshing `HeartbeatGuard` right before `install_with_callback`, and
 /// 4. Auto-retrying `install_with_callback` directly against the already-uploaded `PublicStaging`
-///    directory (or verifying completion when `installd` dropped TLS after >=90%).
+///    directory (or verifying fresh-install completion when `installd` dropped TLS after >=90%).
 async fn upload_and_install_resilient(
     provider: &TcpProvider,
     heartbeat_guard: &mut Option<crate::device_ops::HeartbeatGuard>,
     bundle_dir: &Path,
     expected_bundle_id: &str,
+    was_installed: bool,
     store: &Arc<JobStore>,
     job_id: &str,
 ) -> Result<(), String> {
@@ -1826,12 +1962,19 @@ async fn upload_and_install_resilient(
         .map(|n| n.to_string_lossy().to_string())
         .ok_or_else(|| "Invalid signed app bundle directory name".to_string())?;
     let remote_stage = format!("PublicStaging/{dir_name}");
-    let total_bytes = compute_dir_size_sync(bundle_dir).max(1) as f64;
+    let dir_for_size = bundle_dir.to_path_buf();
+    let total_bytes = tokio::task::spawn_blocking(move || compute_dir_size_sync(&dir_for_size))
+        .await
+        .unwrap_or(1)
+        .max(1) as f64;
 
     // Phase 1: Streaming AFC upload (with 1 automatic self-healing retry on transient socket drop)
     let mut upload_ok = false;
     let mut last_upload_err = String::new();
     for attempt in 1..=2u8 {
+        if store.is_cancelled(job_id) {
+            return Err("Job cancelled by user".to_string());
+        }
         if attempt > 1 {
             store.update(
                 job_id,
@@ -1844,51 +1987,73 @@ async fn upload_and_install_resilient(
             *heartbeat_guard = Some(start_heartbeat_guard(provider).await?);
         }
 
-        let mut afc = match AfcClient::connect(provider).await {
-            Ok(c) => c,
-            Err(e) => {
+        let mut afc = match tokio::time::timeout(Duration::from_secs(20), AfcClient::connect(provider)).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
                 last_upload_err = format!("AFC connect failed: {}", format_idevice_error(&e));
                 if attempt == 1 && is_transient_tls_or_socket_error(&e) {
                     continue;
                 }
                 return Err(format!("On-device upload failed: {last_upload_err}"));
             }
+            Err(_) => {
+                last_upload_err = "AFC connect timed out after 20s".to_string();
+                if attempt == 1 {
+                    continue;
+                }
+                return Err(format!("On-device upload failed: {last_upload_err}"));
+            }
         };
 
-        let _ = afc.mk_dir("PublicStaging").await;
+        let _ = afc_mk_dir_idempotent(&mut afc, "PublicStaging").await;
         let _ = afc.remove_all(&remote_stage).await;
 
         let mut uploaded = 0u64;
         let last_pct = Arc::new(AtomicU64::new(0));
-        match afc_stream_upload_dir(
-            &mut afc,
-            bundle_dir,
-            &remote_stage,
-            &mut uploaded,
-            total_bytes,
-            store,
-            job_id,
-            &last_pct,
+        match tokio::time::timeout(
+            Duration::from_secs(600),
+            afc_stream_upload_dir(
+                &mut afc,
+                bundle_dir,
+                &remote_stage,
+                &mut uploaded,
+                total_bytes,
+                store,
+                job_id,
+                &last_pct,
+            ),
         )
         .await
         {
-            Ok(()) => {
+            Ok(Ok(())) => {
                 // Explicitly drop AFC socket BEFORE connecting InstallationProxyClient!
                 drop(afc);
                 upload_ok = true;
                 break;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 drop(afc);
+                if store.is_cancelled(job_id) {
+                    cleanup_remote_stage_best_effort(provider, &remote_stage).await;
+                    return Err("Job cancelled by user".to_string());
+                }
                 last_upload_err = format_idevice_error(&e);
                 if attempt == 1 && is_transient_tls_or_socket_error(&e) {
                     continue;
                 }
+                cleanup_remote_stage_best_effort(provider, &remote_stage).await;
+                return Err(format!("On-device upload failed: {last_upload_err}"));
+            }
+            Err(_) => {
+                drop(afc);
+                last_upload_err = "AFC upload timed out after 10 minutes".to_string();
+                cleanup_remote_stage_best_effort(provider, &remote_stage).await;
                 return Err(format!("On-device upload failed: {last_upload_err}"));
             }
         }
     }
     if !upload_ok {
+        cleanup_remote_stage_best_effort(provider, &remote_stage).await;
         return Err(format!("On-device upload failed: {last_upload_err}"));
     }
 
@@ -1900,13 +2065,25 @@ async fn upload_and_install_resilient(
         plist::Value::String("Developer".to_string()),
     );
 
-    let mut last_install_err = String::new();
+    let mut last_install_err: String;
+    let mut result: Result<(), String> = Err("On-device install failed".to_string());
+
     for attempt in 1..=2u8 {
+        if store.is_cancelled(job_id) {
+            result = Err("Job cancelled by user".to_string());
+            break;
+        }
         if attempt == 1 {
             // Brief breather after closing AFC so lockdownd settles cleanly on LocalDevVPN
             drop(heartbeat_guard.take());
             tokio::time::sleep(Duration::from_millis(350)).await;
-            *heartbeat_guard = Some(start_heartbeat_guard(provider).await?);
+            match start_heartbeat_guard(provider).await {
+                Ok(hb) => *heartbeat_guard = Some(hb),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
             store.update(
                 job_id,
                 Some("install"),
@@ -1922,17 +2099,37 @@ async fn upload_and_install_resilient(
             );
             drop(heartbeat_guard.take());
             tokio::time::sleep(Duration::from_millis(1200)).await;
-            *heartbeat_guard = Some(start_heartbeat_guard(provider).await?);
+            match start_heartbeat_guard(provider).await {
+                Ok(hb) => *heartbeat_guard = Some(hb),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
         }
 
-        let mut instproxy = match InstallationProxyClient::connect(provider).await {
-            Ok(c) => c,
-            Err(e) => {
+        let mut instproxy = match tokio::time::timeout(
+            Duration::from_secs(20),
+            InstallationProxyClient::connect(provider),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
                 last_install_err = format_idevice_error(&e);
                 if attempt == 1 && is_transient_tls_or_socket_error(&e) {
                     continue;
                 }
-                return Err(format!("On-device install failed: {last_install_err}"));
+                result = Err(format!("On-device install failed: {last_install_err}"));
+                break;
+            }
+            Err(_) => {
+                last_install_err = "installation_proxy connect timed out after 20s".to_string();
+                if attempt == 1 {
+                    continue;
+                }
+                result = Err(format!("On-device install failed: {last_install_err}"));
+                break;
             }
         };
 
@@ -1941,8 +2138,9 @@ async fn upload_and_install_resilient(
         let store_cb = store.clone();
         let jid_cb = job_id.to_string();
 
-        let call_res = instproxy
-            .install_with_callback(
+        let call_res = tokio::time::timeout(
+            Duration::from_secs(300),
+            instproxy.install_with_callback(
                 remote_stage.clone(),
                 Some(plist::Value::Dictionary(options.clone())),
                 move |(pct, _state): (u64, ())| {
@@ -1962,37 +2160,41 @@ async fn upload_and_install_resilient(
                     }
                 },
                 (),
-            )
-            .await;
+            ),
+        )
+        .await;
 
         match call_res {
-            Ok(()) => {
-                // Best-effort staging cleanup
-                if let Ok(mut afc_clean) = AfcClient::connect(provider).await {
-                    let _ = afc_clean.remove_all(&remote_stage).await;
-                }
-                return Ok(());
+            Ok(Ok(())) => {
+                result = Ok(());
+                break;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let reached = highest_pct.load(Ordering::Relaxed);
                 last_install_err = format_idevice_error(&e);
                 if is_transient_tls_or_socket_error(&e) {
-                    // On iOS 26/27, installd sometimes closes TLS cleanly without close_notify right at 90-100%.
-                    if reached >= 90 {
-                        if let Ok(mut check_proxy) = InstallationProxyClient::connect(provider).await {
-                            if let Ok(apps) = check_proxy
+                    // On iOS 26/27, installd sometimes closes TLS without close_notify right at 90-100%.
+                    // Only treat `apps.contains_key` as proof of success for FRESH installs (`!was_installed`);
+                    // for in-place renewals where the app was already installed, fall through to retry #2
+                    // so a failed renewal can never be falsely reported as succeeded!
+                    if reached >= 90 && !was_installed {
+                        if let Ok(Ok(apps)) = tokio::time::timeout(Duration::from_secs(12), async {
+                            let mut check_proxy = InstallationProxyClient::connect(provider).await?;
+                            check_proxy
                                 .get_apps(Some("User"), Some(vec![expected_bundle_id.to_string()]))
                                 .await
-                            {
-                                if apps.contains_key(expected_bundle_id) {
-                                    store.update(
-                                        job_id,
-                                        Some("install"),
-                                        Some(98),
-                                        Some("Verified app installation succeeded after iOS TLS EOF".to_string()),
-                                    );
-                                    return Ok(());
-                                }
+                        })
+                        .await
+                        {
+                            if apps.contains_key(expected_bundle_id) {
+                                store.update(
+                                    job_id,
+                                    Some("install"),
+                                    Some(98),
+                                    Some("Verified fresh app installation succeeded after iOS TLS EOF".to_string()),
+                                );
+                                result = Ok(());
+                                break;
                             }
                         }
                     }
@@ -2000,10 +2202,19 @@ async fn upload_and_install_resilient(
                         continue;
                     }
                 }
-                return Err(format!("On-device install failed: {last_install_err}"));
+                result = Err(format!("On-device install failed: {last_install_err}"));
+                break;
+            }
+            Err(_) => {
+                last_install_err = "iOS installation_proxy timed out after 5 minutes".to_string();
+                result = Err(format!("On-device install failed: {last_install_err}"));
+                break;
             }
         }
     }
 
-    Err(format!("On-device install failed: {last_install_err}"))
+    // Always clean up PublicStaging/<dir> on every exit path (success, verified EOF, or error)
+    cleanup_remote_stage_best_effort(provider, &remote_stage).await;
+
+    result
 }

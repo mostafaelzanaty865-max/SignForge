@@ -2,7 +2,7 @@
 - Briefly explain what this PR changes and why.
 
 ## Checklist
-- [ ] `backend`: `uv run pytest tests/test_engine.py -v` passes
+- [ ] `backend`: `uv run pytest tests/ -v` passes
 - [ ] `mobile-core`: `cargo test -- --nocapture` passes
 - [ ] `frontend`: `npm run build` passes
 - [ ] `src-tauri`: `cargo check` passes

@@ -6,6 +6,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [2.1.0] - 2026-12-05
+
+Comprehensive line-by-line security, stability, UX, and cross-platform audit across all 5 SignForge surfaces (Pure-Rust `mobile-core` + `signforge-cli`, Python `backend`, Native `iOS` SwiftUI, React 19 + Tauri v2 Desktop, and CI/CD + Packaging).
+
+### Fixed — Pure-Rust `mobile-core` & `signforge-cli`
+- **Pairing File Validator (`profile_parser.rs`):** Fixed `sf_validate_pairing_file` failing valid `.mobiledevicepairing` files due to an invalid ASCII `"CERTIFICATE"` check on DER `CertificateDer` bytes; now verifies `host_private_key` via `PrivateKeyDer::from_pem_slice`.
+- **Self-Healing `HeartbeatGuard` & Zero-PC JIT (`device_ops.rs`, `jit.rs`):** Wrapped `HeartbeatClient::connect` in an 8s timeout, eliminated zombie background tasks when `HeartbeatGuard` is created, reset reconnect counters only after `send_polo()` succeeds, placed `start_heartbeat_guard` inside the 20s JIT timeout, and validated GDB `"OK"`, `vAttach`, and `"D"` responses.
+- **2-Phase Zero-PC Installer & Security (`jobs.rs`):** Replaced recursive AFC upload with an iterative single-buffer streamer preserving symlinks (`LinkType::Symlink`), enforcing cancel checks & bounded timeouts, guarding post-90% TLS EOF verification against pre-existing installs (`!was_installed`), enforcing strict relative `..` & symlink-ancestor checks in `extract_ipa_safely`, setting `0o600` POSIX permissions on SPD caches, and preventing terminal job states from being overwritten after cancellation.
+- **Mach-O Injector, CgBI Uncrusher & CLI (`macho_injector.rs`, `ipa_inspector.rs`, `signforge_cli.rs`):** Added streaming byte caps + 64 MiB LZMA memlimit across `.gz`/`.xz`/`.lzma`/`.zst` `.deb` decompression, added `FAT_MAGIC_64` support, remapped `libsubstrate.dylib` -> `@rpath/libsubstrate.dylib` + `.framework` main binaries, tightened CgBI IHDR validation, fixed CWD output path handling & `0o755` Mach-O permissions, and fixed CLI `help` exit code & `anisette-bench` status reporting.
+
+### Fixed — Python Backend Engine (`backend/`)
+- **Auto-Vault Sync & Standalone Renewal (`pipeline.py`, `device_manager.py`):** Smart host priority + fallback target lookup (`com.signforge.allinone` / `com.signforge.mobile`), exact `target_bundle_id` filename keying, atomic `.sfpart` + `rename` HouseArrest uploads with `skip_if_same_size` deduplication, automatic pruning of superseded old PC cached IPAs, and per-team vaulted random `.p12` passwords with per-job isolated credential directories.
+- **Hardware JIT Enabler & DDI (`jit_enabler.py`, `routes.py`):** Fixed `ProcessControl(dvt)` context management, `sendall`/`recv_any` socket calls, RSD `create_service_connection`, tunneld handle cleanup in `finally`, GDB ACK/reply validation, and HTTP 400 propagation when `mount_ddi` fails.
+- **SSRF Redirect Protection, Backup Hardening & Concurrency (`anisette.py`, `repo_directory.py`, `companion.py`, `backup_vault.py`, `routes.py`, `db.py`, `auto_refresh.py`, `main.py`):** Added `httpx` redirect-hook SSRF validation across all remote fetches, recursive secret stripping & schema-validated `.sfbak` restore (with PBKDF2 offloaded to `to_thread`), atomic SQLite `claim_app_for_refresh` preventing duplicate renewal races, `Content-Security-Policy` headers, startup stale temp cleanup, and macOS/Linux parent-PID watchdog + cross-platform System Doctor checks.
+- **Mach-O Injector & Signer (`macho_injector.py`, `signer.py`, `ipa_studio.py`):** Added bounded `backports.zstd` streaming & `FAT_MAGIC_64` / `libsubstrate.dylib` remapping, wildcard `.appex` signing & Windows long-path support, and bounded ZIP entry reads.
+
+### Fixed — Native iOS App (`ios/`)
+- **Reliable iOS 27 Container Handoffs (`ContainerBridge.swift`, `AppStore.swift`):** Prevented unconditional `SIGKILL` when FrontBoard rejects `__PayloadURL` on iOS 27 (falls back cleanly to `LCSharedUtils`), downloaded repo IPAs via cancellable `StreamingIpaDownloader` before staging into `Documents/Inbox/`, and fixed direct **Open**, notification taps, and Home Screen WebClips so they always launch the exact requested app instead of clearing `selected` into the empty launcher.
+- **Networking, Background & Notifications (`CompanionClient.swift`, `WebClipServer.swift`, `SignForgeIntents.swift`, `NotificationManager.swift`):** Raised `CompanionClient` resource timeout from 15s to 180s and fixed `host:port` vs IPv6 parsing, locked `WebClipProfileServer` strictly to `127.0.0.1` with synchronous `beginBackgroundTask`, prevented double `setTaskCompleted` crashes in `BGAppRefreshTask`, serialized `NtfyRelayService` token/cursor updates, and validated `ntfy` URLs before saving.
+- **Job Lifecycle, Performance & 375pt/RTL Polish (`AppStore.swift`, `Views/*.swift`):** Fixed stuck placeholder jobs & idle-timer leaks, polled ALL batch PC renewal jobs, passed `normalizedLocalVpnIp` to JIT, added concurrent CgBI icon uncrushing + memoized repo updates + banner auto-dismiss, fixed 375pt header/badge wrapping across Shield/Install/Sources/Pairing, surfaced actionable update alerts in Settings, and added a close button + localization on QR camera denial.
+
+### Fixed — Desktop React UI & Tauri v2 (`frontend/` + `src-tauri/`)
+- **Tauri v2 Native Shell (`main.rs`, `tauri.conf.json`):** Added `.on_new_window` opening external `http(s)` links in the OS default browser via argv-safe launchers, replaced hardcoded startup URL with an instant dark splash screen + async port navigation, made system tray non-fatal on minimal Linux desktops, added macOS Dock `RunEvent::Reopen`, canonicalized symlinked executables (Homebrew), passed `SIGNFORGE_PARENT_PID`, and cleaned up Win32 Job Object handles on failure & drop.
+- **React Desktop Views (`frontend/src/`):** Fixed `DoctorView` 60-second checklist IDs, offline/error update checker states, and restored language sync; fixed `ReposJitView` `mountDdi` error status, paired-device picker, and search/"Show all" toggles; lifted `WorkbenchView` selections to `App.tsx`, added multi-file + local `.framework`/`.bundle` tweak injection & accurate Watch App ID math; added shared clipboard fallback, global drop-navigation guard, disabled cursor CSS cascade fix, and Wi-Fi `RemotePairing` USB warnings.
+
+### Fixed — CI/CD, Packaging & Docs
+- Switched macOS release runners to `macos-14` with unified PyInstaller `signforge_engine.spec` + live `/api/health` frozen-engine smoke tests across Windows, macOS, and Linux, plus dynamic asset-verified `latest.json` (zero 404 URLs).
+- Isolated `contents: write` into a dedicated `release-ios` job in `ios-build.yml`, fixed `codemagic.yaml` `--lib` flag & `CFBundleURLTypes[0]`, fixed `winget` `RelativeFilePath: signforge.exe`, added Homebrew `depends_on arch: :arm64`, and fixed the swapped `signforge-cli inject` argument order in `README.md`.
+
+---
+
 ## [2.0.3] - 2026-12-04
 
 ### Fixed

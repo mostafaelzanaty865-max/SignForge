@@ -35,11 +35,8 @@ final class SignForgeNotificationDelegate: NSObject, UNUserNotificationCenterDel
 
         if let target = target {
             Task { @MainActor in
-                if ContainerBridge.isLiveProcessInstalled && ContainerBridge.isGlobalMultitaskEnabled {
-                    ContainerBridge.launchContainerAppInMultitask(folderName: target.folder, dataUUID: target.uuid)
-                } else {
-                    ContainerBridge.launchContainerApp(folderName: target.folder, dataUUID: target.uuid)
-                }
+                // Always launch the exact Container app that triggered the notification
+                ContainerBridge.launchContainerApp(folderName: target.folder, dataUUID: target.uuid)
             }
         }
     }
@@ -69,11 +66,7 @@ final class SignForgeNotificationDelegate: NSObject, UNUserNotificationCenterDel
 
             if ready {
                 Task { @MainActor in
-                    if ContainerBridge.isLiveProcessInstalled && ContainerBridge.isGlobalMultitaskEnabled {
-                        ContainerBridge.launchContainerAppInMultitask(folderName: folder, dataUUID: uuid)
-                    } else {
-                        ContainerBridge.launchContainerApp(folderName: folder, dataUUID: uuid)
-                    }
+                    ContainerBridge.launchContainerApp(folderName: folder, dataUUID: uuid)
                 }
             }
         }
@@ -95,6 +88,7 @@ actor NtfyRelayService {
     }
 
     private var streamTasks: [String: Task<Void, Never>] = [:]
+    private var streamTokens: [String: UUID] = [:]
     private var activeFolders = Set<String>()
 
     private let streamSession: URLSession = {
@@ -157,20 +151,18 @@ actor NtfyRelayService {
     }
 
     private func updateCursorAtomically(folderName: String, newestId: String) {
-        var map = NotificationManager.loadRelayConfigs()
-        guard var existing = map[folderName] else { return }
-        if existing.lastSeenId != newestId {
-            existing.lastSeenId = newestId
-            map[folderName] = existing
-            NotificationManager.persistRelayMap(map)
-        }
+        NotificationManager.updateRelayCursor(folderName: folderName, newestId: newestId)
     }
 
     private func postLocalBanner(for app: ContainerAppItem, ev: NtfyEvent) async {
         guard let msg = ev.message, !msg.isEmpty else { return }
         let content = UNMutableNotificationContent()
-        content.title = (ev.title?.isEmpty == false) ? "\(app.displayName) · \(ev.title!)" : app.displayName
-        content.subtitle = app.displayName
+        content.title = app.displayName
+        if let evTitle = ev.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !evTitle.isEmpty,
+           evTitle.caseInsensitiveCompare(app.displayName) != .orderedSame {
+            content.subtitle = evTitle
+        }
         content.body = msg
         content.sound = .default
         content.threadIdentifier = "sf_container_\(app.folderName)"
@@ -179,6 +171,7 @@ actor NtfyRelayService {
         }
         // Attach the guest app's actual uncrushed PNG icon as a rich notification thumbnail
         // (zero special entitlements needed — works 100% on Free Apple IDs!)
+        var attachedTmpIcon: URL? = nil
         if let iconData = app.iconData, !iconData.isEmpty {
             let tmpIcon = FileManager.default.temporaryDirectory
                 .appendingPathComponent("sf_notif_icon_\(UUID().uuidString).png")
@@ -189,6 +182,7 @@ actor NtfyRelayService {
                    options: [UNNotificationAttachmentOptionsTypeHintKey: "public.png"]
                ) {
                 content.attachments = [att]
+                attachedTmpIcon = tmpIcon
             } else {
                 try? FileManager.default.removeItem(at: tmpIcon)
             }
@@ -201,7 +195,13 @@ actor NtfyRelayService {
 
         let notifId = "sf_relay_\(ev.id ?? UUID().uuidString)"
         let req = UNNotificationRequest(identifier: notifId, content: content, trigger: nil)
-        try? await UNUserNotificationCenter.current().add(req)
+        do {
+            try await UNUserNotificationCenter.current().add(req)
+        } catch {
+            if let tmp = attachedTmpIcon {
+                try? FileManager.default.removeItem(at: tmp)
+            }
+        }
     }
 
     /// Starts real-time (< 200ms latency) streaming listeners for every configured Container app relay
@@ -214,9 +214,11 @@ actor NtfyRelayService {
         for app in apps {
             guard let cfg = configs[app.folderName], !cfg.ntfyUrl.isEmpty else { continue }
             let folder = app.folderName
+            let token = UUID()
+            streamTokens[folder] = token
             let task = Task<Void, Never> { [weak self] in
                 guard let self = self else { return }
-                await self.runStreamLoop(for: app)
+                await self.runStreamLoop(for: app, token: token)
             }
             streamTasks[folder] = task
         }
@@ -227,30 +229,36 @@ actor NtfyRelayService {
             task.cancel()
         }
         streamTasks.removeAll()
+        streamTokens.removeAll()
         activeFolders.removeAll()
     }
 
-    private func runStreamLoop(for app: ContainerAppItem) async {
+    private func runStreamLoop(for app: ContainerAppItem, token: UUID) async {
         var backoffSeconds: UInt64 = 2
         while !Task.isCancelled {
+            guard streamTokens[app.folderName] == token else { return }
             let configs = NotificationManager.loadRelayConfigs()
             guard let cfg = configs[app.folderName],
                   !cfg.ntfyUrl.isEmpty else {
-                activeFolders.remove(app.folderName)
+                if streamTokens[app.folderName] == token {
+                    activeFolders.remove(app.folderName)
+                }
                 return
             }
 
             // Stream only events strictly AFTER our last seen cursor (or live-only on first connect)
             let sinceParam = cfg.lastSeenId ?? "10m"
             guard let url = Self.buildEndpointURL(baseUrl: cfg.ntfyUrl, sinceCursor: sinceParam, pollOnly: false) else {
-                activeFolders.remove(app.folderName)
+                if streamTokens[app.folderName] == token {
+                    activeFolders.remove(app.folderName)
+                }
                 return
             }
 
             var req = URLRequest(url: url)
             req.setValue("SignForgeMobile/\(AppMetadata.appVersion)", forHTTPHeaderField: "User-Agent")
-            if let token = NotificationManager.relayAuthToken(for: app.folderName), !token.isEmpty {
-                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            if let tokenVal = NotificationManager.relayAuthToken(for: app.folderName), !tokenVal.isEmpty {
+                req.setValue("Bearer \(tokenVal)", forHTTPHeaderField: "Authorization")
             }
 
             do {
@@ -259,11 +267,12 @@ actor NtfyRelayService {
                     throw URLError(.badServerResponse)
                 }
 
+                guard !Task.isCancelled, streamTokens[app.folderName] == token else { return }
                 activeFolders.insert(app.folderName)
                 backoffSeconds = 2
 
                 for try await line in bytes.lines {
-                    if Task.isCancelled { break }
+                    if Task.isCancelled || streamTokens[app.folderName] != token { break }
                     guard let data = line.data(using: .utf8),
                           let ev = try? JSONDecoder().decode(NtfyEvent.self, from: data) else {
                         continue
@@ -277,13 +286,17 @@ actor NtfyRelayService {
                     updateCursorAtomically(folderName: app.folderName, newestId: evId)
                 }
             } catch {
-                activeFolders.remove(app.folderName)
-                if Task.isCancelled { return }
+                if streamTokens[app.folderName] == token {
+                    activeFolders.remove(app.folderName)
+                }
+                if Task.isCancelled || streamTokens[app.folderName] != token { return }
                 try? await Task.sleep(nanoseconds: backoffSeconds * 1_000_000_000)
                 backoffSeconds = min(backoffSeconds * 2, 30)
             }
         }
-        activeFolders.remove(app.folderName)
+        if streamTokens[app.folderName] == token {
+            activeFolders.remove(app.folderName)
+        }
     }
 
     /// One-shot cursor-based poll (`?poll=1&since=<lastSeenId>`) used on foreground resume, Save & Test,
@@ -356,6 +369,7 @@ actor NtfyRelayService {
 
 enum NotificationManager {
     private static let relayStorageKey = "sf_container_notification_relays"
+    private static let relayLock = NSLock()
 
     static func installDelegate() {
         UNUserNotificationCenter.current().delegate = SignForgeNotificationDelegate.shared
@@ -429,8 +443,25 @@ enum NotificationManager {
             "Instant Container alert active — tap to launch \(app.displayName) directly"
         )
         content.sound = .default
+        content.threadIdentifier = "sf_container_\(app.folderName)"
         if #available(iOS 15.0, *) {
             content.interruptionLevel = .timeSensitive
+        }
+        var attachedTmpIcon: URL? = nil
+        if let iconData = app.iconData, !iconData.isEmpty {
+            let tmpIcon = FileManager.default.temporaryDirectory
+                .appendingPathComponent("sf_test_icon_\(UUID().uuidString).png")
+            if (try? iconData.write(to: tmpIcon, options: .atomic)) != nil,
+               let att = try? UNNotificationAttachment(
+                   identifier: "guest_test_icon_\(app.folderName)",
+                   url: tmpIcon,
+                   options: [UNNotificationAttachmentOptionsTypeHintKey: "public.png"]
+               ) {
+                content.attachments = [att]
+                attachedTmpIcon = tmpIcon
+            } else {
+                try? FileManager.default.removeItem(at: tmpIcon)
+            }
         }
         var info: [AnyHashable: Any] = ["sf_container_folder": app.folderName]
         if let uuid = app.dataUUID, !uuid.isEmpty {
@@ -444,12 +475,17 @@ enum NotificationManager {
             content: content,
             trigger: trigger
         )
-        UNUserNotificationCenter.current().add(req)
+        let tmpIconToCleanup = attachedTmpIcon
+        UNUserNotificationCenter.current().add(req) { err in
+            if err != nil, let tmp = tmpIconToCleanup {
+                try? FileManager.default.removeItem(at: tmp)
+            }
+        }
     }
 
     // MARK: - Relay Config & Keychain Bearer Token Helpers
 
-    static func loadRelayConfigs() -> [String: ContainerRelayConfig] {
+    private static func loadRelayConfigsLocked() -> [String: ContainerRelayConfig] {
         guard let data = UserDefaults.standard.data(forKey: relayStorageKey),
               let decoded = try? JSONDecoder().decode([String: ContainerRelayConfig].self, from: data) else {
             return [:]
@@ -457,10 +493,41 @@ enum NotificationManager {
         return decoded
     }
 
-    static func persistRelayMap(_ map: [String: ContainerRelayConfig]) {
+    private static func persistRelayMapLocked(_ map: [String: ContainerRelayConfig]) {
         if let data = try? JSONEncoder().encode(map) {
             UserDefaults.standard.set(data, forKey: relayStorageKey)
         }
+    }
+
+    static func loadRelayConfigs() -> [String: ContainerRelayConfig] {
+        relayLock.lock()
+        defer { relayLock.unlock() }
+        return loadRelayConfigsLocked()
+    }
+
+    static func persistRelayMap(_ map: [String: ContainerRelayConfig]) {
+        relayLock.lock()
+        defer { relayLock.unlock() }
+        persistRelayMapLocked(map)
+    }
+
+    static func updateRelayCursor(folderName: String, newestId: String) {
+        relayLock.lock()
+        defer { relayLock.unlock() }
+        var map = loadRelayConfigsLocked()
+        guard var existing = map[folderName], existing.lastSeenId != newestId else { return }
+        existing.lastSeenId = newestId
+        map[folderName] = existing
+        persistRelayMapLocked(map)
+    }
+
+    static func removeRelayConfig(folderName: String) {
+        relayLock.lock()
+        defer { relayLock.unlock() }
+        var map = loadRelayConfigsLocked()
+        map.removeValue(forKey: folderName)
+        KeychainStore.delete(forKey: tokenKey(for: folderName))
+        persistRelayMapLocked(map)
     }
 
     private static func tokenKey(for folderName: String) -> String {
@@ -471,9 +538,17 @@ enum NotificationManager {
         KeychainStore.read(forKey: tokenKey(for: folderName))
     }
 
-    static func saveRelayConfig(folderName: String, ntfyUrl: String, authToken: String? = nil) {
-        var map = loadRelayConfigs()
+    @discardableResult
+    static func saveRelayConfig(folderName: String, ntfyUrl: String, authToken: String? = nil) -> Bool {
         let clean = ntfyUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty,
+           NtfyRelayService.buildEndpointURL(baseUrl: clean, sinceCursor: nil, pollOnly: true) == nil {
+            return false
+        }
+
+        relayLock.lock()
+        defer { relayLock.unlock() }
+        var map = loadRelayConfigsLocked()
         if clean.isEmpty {
             map.removeValue(forKey: folderName)
             KeychainStore.delete(forKey: tokenKey(for: folderName))
@@ -493,7 +568,8 @@ enum NotificationManager {
             let existingLast = map[folderName]?.ntfyUrl == clean ? map[folderName]?.lastSeenId : nil
             map[folderName] = ContainerRelayConfig(ntfyUrl: clean, lastSeenId: existingLast, hasAuthToken: hasToken)
         }
-        persistRelayMap(map)
+        persistRelayMapLocked(map)
+        return true
     }
 
     static func pollConfiguredRelays(for apps: [ContainerAppItem]) async -> Int {
@@ -526,18 +602,29 @@ enum NotificationManager {
         return UIApplication.shared.canOpenURL(probe)
     }
 
+    private static func escapeDoubleQuotedShell(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "$", with: "\\$")
+            .replacingOccurrences(of: "`", with: "\\`")
+    }
+
     /// Generates a ready-to-use webhook command with `Click: signforge://livecontainer-launch?...`
     /// so tapping an instant locked-screen APNs alert from the official `ntfy` app opens the exact Container app!
     static func buildApnsWebhookSnippet(topicURL: String, clickURL: String, appName: String, hasToken: Bool) -> String {
-        let cleanTopic = topicURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/json", with: "")
-        let target = cleanTopic.isEmpty ? "https://ntfy.sh/YOUR-PRIVATE-TOPIC" : cleanTopic
+        var cleanTopic = topicURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanTopic.hasSuffix("/json") {
+            cleanTopic = String(cleanTopic.dropLast(5))
+        }
+        let target = escapeDoubleQuotedShell(cleanTopic.isEmpty ? "https://ntfy.sh/YOUR-PRIVATE-TOPIC" : cleanTopic)
+        let safeTitle = escapeDoubleQuotedShell(appName)
+        let safeClick = escapeDoubleQuotedShell(clickURL)
         let authLine = hasToken ? "  -H \"Authorization: Bearer YOUR_TOKEN\" \\\n" : ""
         return """
         curl -X POST "\(target)" \\
-          -H "Title: \(appName)" \\
+          -H "Title: \(safeTitle)" \\
           -H "Priority: high" \\
-          -H "Click: \(clickURL)" \\
+          -H "Click: \(safeClick)" \\
         \(authLine)  -d "New message"
         """
     }

@@ -18,6 +18,7 @@ permissions:
 jobs:
   verify-windows:
     name: Verify (Windows x64)
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -59,6 +60,7 @@ jobs:
         run: |
           cargo test -- --nocapture
           cargo run --bin signforge-cli -- version
+          cargo run --bin signforge-cli -- help
 
       - name: Build React + TypeScript frontend
         working-directory: frontend
@@ -72,7 +74,8 @@ jobs:
 
   verify-macos:
     name: Verify (macOS Apple Silicon)
-    runs-on: macos-latest
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: macos-14
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -113,6 +116,7 @@ jobs:
         run: |
           cargo test -- --nocapture
           cargo run --bin signforge-cli -- version
+          cargo run --bin signforge-cli -- help
 
       - name: Build React + TypeScript frontend
         working-directory: frontend
@@ -126,6 +130,7 @@ jobs:
 
   verify-linux:
     name: Verify (Linux x64)
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -172,6 +177,7 @@ jobs:
         run: |
           cargo test -- --nocapture
           cargo run --bin signforge-cli -- version
+          cargo run --bin signforge-cli -- help
 
       - name: Build React + TypeScript frontend
         working-directory: frontend
@@ -185,7 +191,6 @@ jobs:
 
   release-windows:
     name: Release (Windows x64 + CLI)
-    needs: verify-windows
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     timeout-minutes: 45
@@ -228,9 +233,16 @@ jobs:
         if: steps.cache-rcodesign.outputs.cache-hit != 'true'
         run: cargo install apple-codesign --version 0.29.0 --root bin
 
-      - name: Install backend dependencies
-        working-directory: backend
-        run: uv sync --dev --locked
+      - name: Install backend dependencies & run test suites
+        shell: pwsh
+        run: |
+          Push-Location backend
+          uv sync --dev --locked
+          uv run pytest tests/ -v
+          Pop-Location
+          Push-Location mobile-core
+          cargo test -- --nocapture
+          Pop-Location
 
       - name: Build portable Windows x64 release
         shell: pwsh
@@ -249,7 +261,7 @@ jobs:
           & $out version
           if ($LASTEXITCODE -ne 0) { throw "signforge-cli smoke check failed" }
 
-      - name: Smoke-check portable release bundle
+      - name: Smoke-check portable release bundle & frozen engine
         shell: pwsh
         run: |
           $bundle = "release/SignForge-Windows-x64"
@@ -260,19 +272,38 @@ jobs:
           & (Join-Path $bundle "bin/rcodesign.exe") --version
           if ($LASTEXITCODE -ne 0) { throw "rcodesign.exe failed smoke check" }
 
+          $env:SIGNFORGE_PORT = "19420"
+          $engineProc = Start-Process -FilePath (Resolve-Path (Join-Path $bundle "engine/signforge-engine.exe")).Path -WorkingDirectory (Resolve-Path (Join-Path $bundle "engine")).Path -PassThru
+          try {
+            $healthy = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:19420/api/health" -TimeoutSec 2 -UseBasicParsing
+                if ($r.StatusCode -eq 200 -and $r.Content -match '"app"\s*:\s*"SignForge"') {
+                  $healthy = $true
+                  break
+                }
+              } catch {}
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $healthy) { throw "Frozen Windows signforge-engine failed /api/health smoke test" }
+            Invoke-WebRequest -Method POST -Uri "http://127.0.0.1:19420/api/system/shutdown" -TimeoutSec 3 -UseBasicParsing | Out-Null
+            $engineProc.WaitForExit(5000) | Out-Null
+          } finally {
+            if (-not $engineProc.HasExited) { $engineProc.Kill() }
+          }
+
       - name: Upload Windows Release artifacts
         uses: softprops/action-gh-release@v2
         with:
           files: |
             release/SignForge-*.zip
             release/SignForge-CLI-*-Windows-x64.exe
-          generate_release_notes: true
 
   release-macos:
     name: Release (macOS arm64 + CLI)
-    needs: verify-macos
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-latest
+    runs-on: macos-14
     timeout-minutes: 45
     permissions:
       contents: write
@@ -313,21 +344,21 @@ jobs:
         if: steps.cache-rcodesign.outputs.cache-hit != 'true'
         run: cargo install apple-codesign --version 0.29.0 --root bin
 
+      - name: Run backend & mobile-core tests
+        run: |
+          (cd backend && uv sync --dev --locked && uv run pytest tests/ -v)
+          (cd mobile-core && cargo test -- --nocapture)
+
       - name: Build frontend
         working-directory: frontend
         run: |
           npm ci
           npm run build
 
-      - name: Build standalone backend engine (PyInstaller)
+      - name: Build standalone backend engine (PyInstaller spec)
         working-directory: backend
         run: |
-          uv sync --dev --locked
-          uv run pyinstaller --noconfirm --clean --onedir --name signforge-engine \
-            --add-data "core/certs:core/certs" \
-            --add-data "../frontend/dist:frontend_dist" \
-            --collect-all pymobiledevice3 \
-            main.py
+          uv run pyinstaller --noconfirm --clean signforge_engine.spec
 
       - name: Build Tauri release shell
         working-directory: src-tauri
@@ -343,9 +374,10 @@ jobs:
           chmod +x "../release/SignForge-CLI-v${TAG}-macOS-arm64"
           "../release/SignForge-CLI-v${TAG}-macOS-arm64" version
 
-      - name: Package portable macOS arm64 archive
+      - name: Package & smoke-check portable macOS arm64 archive
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME#v}"
           BUNDLE="release/SignForge-macOS-arm64"
           mkdir -p "$BUNDLE/bin" "$BUNDLE/engine"
@@ -356,6 +388,23 @@ jobs:
           cp -R "backend/dist/signforge-engine/." "$BUNDLE/engine/"
           cp LICENSE README.md "$BUNDLE/"
           "$BUNDLE/bin/rcodesign" --version
+
+          SIGNFORGE_PORT=19420 "$BUNDLE/engine/signforge-engine" &
+          ENG_PID=$!
+          HEALTHY=0
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:19420/api/health | grep -q '"app":"SignForge"'; then
+              HEALTHY=1
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS -X POST http://127.0.0.1:19420/api/system/shutdown >/dev/null 2>&1 || true
+          sleep 1
+          kill "$ENG_PID" 2>/dev/null || true
+          wait "$ENG_PID" 2>/dev/null || true
+          test "$HEALTHY" -eq 1
+
           tar -czf "release/SignForge-v${TAG}-macOS-arm64-Portable.tar.gz" -C release "SignForge-macOS-arm64"
 
       - name: Upload macOS Release artifacts
@@ -364,11 +413,9 @@ jobs:
           files: |
             release/SignForge-*-macOS-arm64-Portable.tar.gz
             release/SignForge-CLI-*-macOS-arm64
-          generate_release_notes: true
 
   release-linux:
     name: Release (Linux x64 + CLI)
-    needs: verify-linux
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -416,21 +463,21 @@ jobs:
         if: steps.cache-rcodesign.outputs.cache-hit != 'true'
         run: cargo install apple-codesign --version 0.29.0 --root bin
 
+      - name: Run backend & mobile-core tests
+        run: |
+          (cd backend && uv sync --dev --locked && uv run pytest tests/ -v)
+          (cd mobile-core && cargo test -- --nocapture)
+
       - name: Build frontend
         working-directory: frontend
         run: |
           npm ci
           npm run build
 
-      - name: Build standalone backend engine (PyInstaller)
+      - name: Build standalone backend engine (PyInstaller spec)
         working-directory: backend
         run: |
-          uv sync --dev --locked
-          uv run pyinstaller --noconfirm --clean --onedir --name signforge-engine \
-            --add-data "core/certs:core/certs" \
-            --add-data "../frontend/dist:frontend_dist" \
-            --collect-all pymobiledevice3 \
-            main.py
+          uv run pyinstaller --noconfirm --clean signforge_engine.spec
 
       - name: Build Tauri release shell
         working-directory: src-tauri
@@ -446,9 +493,10 @@ jobs:
           chmod +x "../release/SignForge-CLI-v${TAG}-Linux-x64"
           "../release/SignForge-CLI-v${TAG}-Linux-x64" version
 
-      - name: Package portable Linux x64 archive
+      - name: Package & smoke-check portable Linux x64 archive
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME#v}"
           BUNDLE="release/SignForge-Linux-x64"
           mkdir -p "$BUNDLE/bin" "$BUNDLE/engine"
@@ -459,6 +507,23 @@ jobs:
           cp -R "backend/dist/signforge-engine/." "$BUNDLE/engine/"
           cp LICENSE README.md "$BUNDLE/"
           "$BUNDLE/bin/rcodesign" --version
+
+          SIGNFORGE_PORT=19420 "$BUNDLE/engine/signforge-engine" &
+          ENG_PID=$!
+          HEALTHY=0
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:19420/api/health | grep -q '"app":"SignForge"'; then
+              HEALTHY=1
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS -X POST http://127.0.0.1:19420/api/system/shutdown >/dev/null 2>&1 || true
+          sleep 1
+          kill "$ENG_PID" 2>/dev/null || true
+          wait "$ENG_PID" 2>/dev/null || true
+          test "$HEALTHY" -eq 1
+
           tar -czf "release/SignForge-v${TAG}-Linux-x64-Portable.tar.gz" -C release "SignForge-Linux-x64"
 
       - name: Upload Linux Release artifacts
@@ -467,7 +532,6 @@ jobs:
           files: |
             release/SignForge-*-Linux-x64-Portable.tar.gz
             release/SignForge-CLI-*-Linux-x64
-          generate_release_notes: true
 
   publish-manifest:
     name: Publish Update Manifest (latest.json)
@@ -477,40 +541,81 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Generate latest.json manifest
+      - name: Generate dynamic latest.json manifest from published release assets
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WIN_OK: ${{ needs.release-windows.result }}
+          MAC_OK: ${{ needs.release-macos.result }}
+          LIN_OK: ${{ needs.release-linux.result }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
           BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
           NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          cat > latest.json <<EOF
-          {
-            "version": "${VER}",
-            "tag": "${TAG}",
-            "pub_date": "${NOW}",
-            "release_url": "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}",
-            "platforms": {
-              "windows-x86_64": {
-                "url": "${BASE}/SignForge-v${VER}-Windows-x64-Portable.zip",
-                "cli_url": "${BASE}/SignForge-CLI-v${VER}-Windows-x64.exe"
-              },
-              "darwin-aarch64": {
-                "url": "${BASE}/SignForge-v${VER}-macOS-arm64-Portable.tar.gz",
-                "cli_url": "${BASE}/SignForge-CLI-v${VER}-macOS-arm64"
-              },
-              "linux-x86_64": {
-                "url": "${BASE}/SignForge-v${VER}-Linux-x64-Portable.tar.gz",
-                "cli_url": "${BASE}/SignForge-CLI-v${VER}-Linux-x64"
-              },
-              "ios-arm64": {
-                "all_in_one_url": "${BASE}/SignForge-AllInOne.ipa",
-                "standalone_url": "${BASE}/SignForge-iOS.ipa"
-              }
-            }
+
+          ASSETS_JSON="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null || true)"
+          python3 - "$VER" "$TAG" "$BASE" "$NOW" "$GITHUB_REPOSITORY" "$ASSETS_JSON" << 'PYEOF'
+          import json, os, sys
+
+          ver, tag, base, now, repo, raw_assets = sys.argv[1:7]
+          assets = {line.strip() for line in raw_assets.splitlines() if line.strip()}
+          platforms = {}
+
+          if os.environ.get("WIN_OK") == "success":
+              win_zip = f"SignForge-v{ver}-Windows-x64-Portable.zip"
+              win_cli = f"SignForge-CLI-v{ver}-Windows-x64.exe"
+              entry = {}
+              if not assets or win_zip in assets:
+                  entry["url"] = f"{base}/{win_zip}"
+              if not assets or win_cli in assets:
+                  entry["cli_url"] = f"{base}/{win_cli}"
+              if entry:
+                  platforms["windows-x86_64"] = entry
+
+          if os.environ.get("MAC_OK") == "success":
+              mac_tgz = f"SignForge-v{ver}-macOS-arm64-Portable.tar.gz"
+              mac_cli = f"SignForge-CLI-v{ver}-macOS-arm64"
+              entry = {}
+              if not assets or mac_tgz in assets:
+                  entry["url"] = f"{base}/{mac_tgz}"
+              if not assets or mac_cli in assets:
+                  entry["cli_url"] = f"{base}/{mac_cli}"
+              if entry:
+                  platforms["darwin-aarch64"] = entry
+
+          if os.environ.get("LIN_OK") == "success":
+              lin_tgz = f"SignForge-v{ver}-Linux-x64-Portable.tar.gz"
+              lin_cli = f"SignForge-CLI-v{ver}-Linux-x64"
+              entry = {}
+              if not assets or lin_tgz in assets:
+                  entry["url"] = f"{base}/{lin_tgz}"
+              if not assets or lin_cli in assets:
+                  entry["cli_url"] = f"{base}/{lin_cli}"
+              if entry:
+                  platforms["linux-x86_64"] = entry
+
+          ios_entry = {}
+          if "SignForge-AllInOne.ipa" in assets:
+              ios_entry["all_in_one_url"] = f"{base}/SignForge-AllInOne.ipa"
+          if "SignForge-iOS.ipa" in assets:
+              ios_entry["standalone_url"] = f"{base}/SignForge-iOS.ipa"
+          if ios_entry:
+              platforms["ios-arm64"] = ios_entry
+
+          manifest = {
+              "version": ver,
+              "tag": tag,
+              "pub_date": now,
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "platforms": platforms,
           }
-          EOF
-          cat latest.json
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          print(json.dumps(manifest, indent=2))
+          PYEOF
 
       - name: Upload latest.json to GitHub Release
         uses: softprops/action-gh-release@v2

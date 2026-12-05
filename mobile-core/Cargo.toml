@@ -1,10 +1,10 @@
 [package]
 name = "signforge-core"
-version = "2.0.3"
+version = "2.1.0"
 edition = "2024"
 authors = ["Mostafa Elzanaty"]
 license = "GPL-3.0-or-later"
-description = "SignForge v2.0 Pure-Rust iOS sideloading, resilient Zero-PC installer, Mach-O .dylib/.deb (.gz/.xz/.zst) injector, hardware JIT enabler, CgBI icon uncrusher, LiveProcess multitask signer, and standalone CLI"
+description = "SignForge v2.1 Pure-Rust iOS sideloading, resilient Zero-PC installer, Mach-O .dylib/.deb (.gz/.xz/.lzma/.zst) injector, hardware JIT enabler, CgBI icon uncrusher, LiveProcess multitask signer, and standalone CLI"
 
 [lib]
 name = "signforge_core"
@@ -26,7 +26,6 @@ serde_json = "1"
 plist = "1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
-tracing = "0.1"
 rootcause = "0.12"
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
 flate2 = "1.1"

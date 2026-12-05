@@ -19,6 +19,10 @@ from typing import Any
 
 import httpx
 
+from .config import APP_VERSION
+
+_MAX_REPO_JSON_BYTES = 10 * 1024 * 1024  # 10 MB safety cap for AltStore/SideStore JSON catalogs
+
 # Curated 100% open-source & official developer iOS repositories (zero piracy)
 CURATED_OPEN_SOURCE_REPOS: list[dict[str, str]] = [
     {
@@ -65,21 +69,61 @@ def normalize_bundle_id(bundle_id: str) -> str:
     return _TEAM_SUFFIX_RE.sub("", cleaned)
 
 
+def _split_version(version: str) -> tuple[list[int], str]:
+    """Split a version string into (main_numeric_segments, prerelease_tag_lower)."""
+    cleaned = (version or "").strip().lstrip("vV")
+    # Strip build metadata (+...)
+    cleaned = cleaned.split("+", 1)[0]
+    if "-" in cleaned:
+        main_part, pre_part = cleaned.split("-", 1)
+    else:
+        main_part, pre_part = cleaned, ""
+    nums = [int(m.group(0)) for m in _NUM_SEG_RE.finditer(main_part)]
+    return (nums if nums else [0]), pre_part.strip().lower()
+
+
+def _prerelease_key(pre: str) -> tuple[tuple[int, int, str], ...]:
+    """SemVer prerelease comparator: numeric identifiers sort numerically and < alphanumeric."""
+    parts: list[tuple[int, int, str]] = []
+    for tok in re.split(r"[._-]+", pre):
+        if not tok:
+            continue
+        if tok.isdigit():
+            parts.append((0, int(tok), ""))
+        else:
+            # Split embedded digits e.g. 'beta2' -> ('beta', 2)
+            for m in re.finditer(r"\d+|[a-z]+", tok):
+                seg = m.group(0)
+                if seg.isdigit():
+                    parts.append((0, int(seg), ""))
+                else:
+                    parts.append((1, 0, seg))
+    return tuple(parts)
+
+
 def parse_version_tuple(version: str) -> tuple[int, ...]:
     """Parse version strings like `v1.5.0-beta2` or `2.14.3` into comparable numeric tuples."""
-    cleaned = (version or "").strip().lstrip("vV")
-    nums = [int(m.group(0)) for m in _NUM_SEG_RE.finditer(cleaned)]
-    return tuple(nums) if nums else (0,)
+    nums, _ = _split_version(version)
+    return tuple(nums)
 
 
 def is_newer_version(installed_version: str, candidate_version: str) -> bool:
-    """Return True strictly when `candidate_version` is newer than `installed_version`."""
-    cur = list(parse_version_tuple(installed_version))
-    cand = list(parse_version_tuple(candidate_version))
+    """Return True strictly when `candidate_version` is newer than `installed_version` (SemVer prerelease-aware)."""
+    cur, cur_pre = _split_version(installed_version)
+    cand, cand_pre = _split_version(candidate_version)
     max_len = max(len(cur), len(cand))
     cur.extend([0] * (max_len - len(cur)))
     cand.extend([0] * (max_len - len(cand)))
-    return tuple(cand) > tuple(cur)
+    if tuple(cand) != tuple(cur):
+        return tuple(cand) > tuple(cur)
+    # Equal numeric core: stable (no prerelease) > prerelease; compare prerelease tags otherwise
+    if not cur_pre and not cand_pre:
+        return False
+    if not cand_pre and cur_pre:
+        return True
+    if cand_pre and not cur_pre:
+        return False
+    return _prerelease_key(cand_pre) > _prerelease_key(cur_pre)
 
 
 def validate_public_https_url(url: str) -> str:
@@ -133,14 +177,29 @@ def _extract_latest_app_entry(raw_app: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def fetch_repo_catalog(url: str, timeout: float = 12.0) -> dict[str, Any]:
-    """Fetch and normalize an AltStore / SideStore JSON repository."""
+    """Fetch and normalize an AltStore / SideStore JSON repository with redirect SSRF & size caps."""
     safe_url = validate_public_https_url(url)
-    with httpx.Client(timeout=timeout, follow_redirects=True, max_redirects=5) as client:
-        resp = client.get(safe_url, headers={"User-Agent": "SignForge/2.0.0"})
-        resp.raise_for_status()
-        # Re-check final redirected URL host against SSRF
-        validate_public_https_url(str(resp.url))
-        data = resp.json()
+
+    def _check_redirect_sync(response: httpx.Response) -> None:
+        if response.is_redirect and "location" in response.headers:
+            next_url = urllib.parse.urljoin(str(response.url), response.headers["location"])
+            validate_public_https_url(next_url)
+
+    with httpx.Client(
+        timeout=timeout,
+        follow_redirects=True,
+        max_redirects=5,
+        event_hooks={"response": [_check_redirect_sync]},
+    ) as client:
+        with client.stream("GET", safe_url, headers={"User-Agent": f"SignForge/{APP_VERSION}"}) as resp:
+            resp.raise_for_status()
+            validate_public_https_url(str(resp.url))
+            buf = bytearray()
+            for chunk in resp.iter_bytes(65536):
+                buf.extend(chunk)
+                if len(buf) > _MAX_REPO_JSON_BYTES:
+                    raise ValueError(f"Repository JSON exceeds {_MAX_REPO_JSON_BYTES // (1024 * 1024)} MB limit")
+            data = json.loads(buf.decode("utf-8"))
 
     if not isinstance(data, dict):
         raise ValueError("Repository JSON root must be an object")
@@ -207,7 +266,7 @@ def compute_app_updates(
 
 
 def parse_saved_repo_urls(raw_json: str | None) -> list[dict[str, str]]:
-    if not raw_json:
+    if raw_json is None or (isinstance(raw_json, str) and not raw_json.strip()):
         return [dict(r) for r in CURATED_OPEN_SOURCE_REPOS[:2]]
     try:
         items = json.loads(raw_json)
@@ -222,8 +281,8 @@ def parse_saved_repo_urls(raw_json: str | None) -> list[dict[str, str]]:
                             "url": it["url"].strip(),
                         }
                     )
-            if out:
-                return out
+            # Explicitly return empty list when the user deliberately saved `[]`
+            return out
     except Exception:
         pass
     return [dict(r) for r in CURATED_OPEN_SOURCE_REPOS[:2]]

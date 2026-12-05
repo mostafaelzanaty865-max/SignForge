@@ -16,7 +16,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 $Version = $Version.Trim().TrimStart("v")
 if ($Version -notmatch '^\d+\.\d+\.\d+([-\.][0-9A-Za-z\.]+)?$') {
-    throw "Invalid release version '$Version'. Expected semver such as 1.4.0."
+    throw "Invalid release version '$Version'. Expected semver such as 2.1.0."
 }
 $ZipOut = Join-Path $ReleaseRoot "SignForge-v$Version-Windows-x64-Portable.zip"
 
@@ -92,7 +92,7 @@ $RcodesignCandidates = @(
 )
 $Rcodesign = $RcodesignCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $Rcodesign) {
-    throw "rcodesign.exe not found in bin/. Install via: cargo install apple-codesign --root bin"
+    throw "rcodesign.exe not found in bin/. Install via: cargo install apple-codesign --version 0.29.0 --root bin"
 }
 $BundleRcodesign = Join-Path $BundleDir "bin\rcodesign.exe"
 Copy-Item $Rcodesign $BundleRcodesign

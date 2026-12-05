@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,35 @@ from .db import db
 
 
 def _check_usbmuxd_port() -> dict[str, Any]:
+    if sys.platform != "win32":
+        sock_path = Path("/var/run/usbmuxd")
+        if sock_path.exists():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(1.5)
+                    s.connect(str(sock_path))
+                return {
+                    "id": "usbmuxd",
+                    "title_en": "Apple Mobile Device Socket (usbmuxd)",
+                    "title_ar": "خدمة الاتصال بالأجهزة (usbmuxd)",
+                    "status": "ok",
+                    "detail_en": "Connected to /var/run/usbmuxd",
+                    "detail_ar": "نشط ويستجيب عبر /var/run/usbmuxd",
+                }
+            except OSError:
+                pass
+        return {
+            "id": "usbmuxd",
+            "title_en": "Apple Mobile Device Socket (usbmuxd)",
+            "title_ar": "خدمة الاتصال بالأجهزة (usbmuxd)",
+            "status": "error",
+            "detail_en": (
+                "/var/run/usbmuxd is unavailable. Install and start `usbmuxd` (e.g. `sudo systemctl start usbmuxd`)."
+                if sys.platform.startswith("linux")
+                else "/var/run/usbmuxd is unavailable. Restart macOS or verify Apple Mobile Device service."
+            ),
+            "detail_ar": "المقبس /var/run/usbmuxd غير متاح. تأكد من تشغيل خدمة usbmuxd.",
+        }
     try:
         with socket.create_connection(("127.0.0.1", 27015), timeout=1.5):
             return {
@@ -60,6 +90,33 @@ def _query_service_status(service_name: str) -> str | None:
 
 
 def _check_itunes_install() -> dict[str, Any]:
+    if sys.platform == "darwin":
+        return {
+            "id": "itunes",
+            "title_en": "Apple Mobile Device Drivers",
+            "title_ar": "تعريفات Apple / iTunes",
+            "status": "ok",
+            "detail_en": "macOS native Apple Mobile Device framework active.",
+            "detail_ar": "تعريفات Apple المدمجة في macOS نشطة تلقائياً.",
+        }
+    if sys.platform != "win32":
+        has_usbmuxd = Path("/var/run/usbmuxd").exists()
+        return {
+            "id": "itunes",
+            "title_en": "Apple Mobile Device Drivers (usbmuxd)",
+            "title_ar": "تعريفات Apple (usbmuxd)",
+            "status": "ok" if has_usbmuxd else "warning",
+            "detail_en": (
+                "Linux usbmuxd daemon detected."
+                if has_usbmuxd
+                else "Install `usbmuxd` and `libimobiledevice` for USB iPhone connectivity on Linux."
+            ),
+            "detail_ar": (
+                "خدمة usbmuxd تعمل على Linux."
+                if has_usbmuxd
+                else "ثبّت حزمة usbmuxd على Linux للاتصال بالآيفون عبر USB."
+            ),
+        }
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     cpf = os.environ.get("CommonProgramFiles", str(Path(pf) / "Common Files"))
@@ -138,6 +195,15 @@ def _check_itunes_install() -> dict[str, Any]:
 
 
 def _check_usb_pnp() -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {
+            "id": "usb",
+            "title_en": "Apple USB Hardware",
+            "title_ar": "اتصال USB بالآيفون",
+            "status": "ok" if Path("/var/run/usbmuxd").exists() else "warning",
+            "detail_en": "Managed natively by system usbmuxd daemon.",
+            "detail_ar": "يُدار تلقائياً عبر خدمة usbmuxd في النظام.",
+        }
     try:
         proc = subprocess.run(
             [

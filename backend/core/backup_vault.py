@@ -36,18 +36,29 @@ def _derive_key(passphrase: str, salt: bytes) -> bytes:
     return kdf.derive(passphrase.encode("utf-8"))
 
 
+_SECRET_MARKERS = ("password", "p12", "private_key", "spd", "token")
+
+
+def _strip_sensitive_recursive(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _strip_sensitive_recursive(v)
+            for k, v in obj.items()
+            if not any(secret in str(k).lower() for secret in _SECRET_MARKERS)
+        }
+    if isinstance(obj, list):
+        return [_strip_sensitive_recursive(item) for item in obj]
+    return obj
+
+
 def encrypt_backup_payload(payload: dict[str, Any], passphrase: str) -> dict[str, Any]:
     """Encrypt a JSON-serializable SignForge settings dictionary into a `.sfbak` envelope."""
     clean_pass = (passphrase or "").strip()
     if len(clean_pass) < _MIN_PASSPHRASE_LEN:
         raise ValueError(f"Backup passphrase must be at least {_MIN_PASSPHRASE_LEN} characters long")
 
-    # Strip any accidental sensitive keys before serialization
-    safe_payload = {
-        k: v
-        for k, v in payload.items()
-        if not any(secret in k.lower() for secret in ("password", "p12", "private_key", "spd", "token"))
-    }
+    # Recursively strip any accidental sensitive keys at every nesting depth before serialization
+    safe_payload = _strip_sensitive_recursive(payload)
     plaintext = json.dumps(safe_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     salt = os.urandom(16)

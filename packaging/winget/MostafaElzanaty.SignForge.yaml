@@ -1,6 +1,6 @@
 # SignForge Windows Package Manager (winget) Manifest — submit to microsoft/winget-pkgs
 PackageIdentifier: MostafaElzanaty.SignForge
-PackageVersion: 2.0.0
+PackageVersion: 2.1.0
 PackageLocale: en-US
 Publisher: Mostafa Elzanaty
 PublisherUrl: https://github.com/mostafaelzanaty865-max/SignForge
@@ -25,9 +25,9 @@ Installers:
     InstallerType: zip
     NestedInstallerType: portable
     NestedInstallerFiles:
-      - RelativeFilePath: SignForge-Windows-x64\signforge.exe
+      - RelativeFilePath: signforge.exe
         PortableCommandAlias: signforge
-    InstallerUrl: https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.0.0/SignForge-v2.0.0-Windows-x64-Portable.zip
+    InstallerUrl: https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-v2.1.0-Windows-x64-Portable.zip
     # Update InstallerSha256 from GitHub Release checksum before submitting PR to microsoft/winget-pkgs
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: singleton

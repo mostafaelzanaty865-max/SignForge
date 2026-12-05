@@ -16,18 +16,47 @@ struct QRScannerSheet: View {
             SFTheme.bg.ignoresSafeArea()
 
             if let err = cameraError {
-                VStack(spacing: 12) {
-                    Image(systemName: "camera")
-                        .font(.system(size: 32, weight: .regular))
-                        .foregroundColor(SFTheme.textSecondary)
-                    Text(err)
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundColor(SFTheme.textSecondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button {
+                            presentationMode.wrappedValue.dismiss()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(SFTheme.textPrimary)
+                                .frame(width: 36, height: 36)
+                                .background(SFTheme.surfaceRaised)
+                                .clipShape(Circle())
+                        }
+                    }
+                    .padding(16)
+
+                    Spacer()
+
+                    VStack(spacing: 14) {
+                        Image(systemName: "camera")
+                            .font(.system(size: 32, weight: .regular))
+                            .foregroundColor(SFTheme.textSecondary)
+                        Text(err)
+                            .font(.system(size: 14, weight: .regular))
+                            .foregroundColor(SFTheme.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                        Button {
+                            presentationMode.wrappedValue.dismiss()
+                        } label: {
+                            Text(l10n.t("إغلاق", "Close"))
+                        }
+                        .buttonStyle(SFSecondaryButtonStyle(height: 44))
+                        .frame(maxWidth: 180)
+                    }
+
+                    Spacer()
                 }
             } else {
                 QRCameraPreview(
+                    l10n: l10n,
                     onCodeDetected: { value in
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
                         onScanned(value)
@@ -78,11 +107,13 @@ struct QRScannerSheet: View {
 }
 
 private struct QRCameraPreview: UIViewControllerRepresentable {
+    let l10n: L10n
     let onCodeDetected: (String) -> Void
     let onError: (String) -> Void
 
     func makeUIViewController(context: Context) -> QRScannerViewController {
         let vc = QRScannerViewController()
+        vc.l10n = l10n
         vc.onCodeDetected = onCodeDetected
         vc.onError = onError
         return vc
@@ -92,6 +123,7 @@ private struct QRCameraPreview: UIViewControllerRepresentable {
 }
 
 private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    var l10n: L10n = L10n(lang: .en)
     var onCodeDetected: ((String) -> Void)?
     var onError: ((String) -> Void)?
 
@@ -103,6 +135,11 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         super.viewDidLoad()
         view.backgroundColor = .black
 
+        let deniedMsg = l10n.t(
+            "تم رفض صلاحية الكاميرا. فعّل الوصول للكاميرا لتطبيق SignForge من إعدادات الآيفون.",
+            "Camera permission denied. Enable Camera access for SignForge in iOS Settings."
+        )
+
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             configureCamera()
@@ -112,18 +149,18 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
                     if granted {
                         self?.configureCamera()
                     } else {
-                        self?.onError?("Camera permission denied. Enable Camera access for SignForge in iOS Settings.")
+                        self?.onError?(deniedMsg)
                     }
                 }
             }
         default:
-            onError?("Camera permission denied. Enable Camera access for SignForge in iOS Settings.")
+            onError?(deniedMsg)
         }
     }
 
     private func configureCamera() {
         guard let device = AVCaptureDevice.default(for: .video) else {
-            onError?("Camera not available on this device.")
+            onError?(l10n.t("الكاميرا غير متوفرة على هذا الجهاز.", "Camera not available on this device."))
             return
         }
 
@@ -133,7 +170,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
                 captureSession.addInput(input)
             }
         } catch {
-            onError?("Camera access failed: \(error.localizedDescription)")
+            onError?(l10n.t("تعذر تشغيل الكاميرا: \(error.localizedDescription)", "Camera access failed: \(error.localizedDescription)"))
             return
         }
 
@@ -179,7 +216,9 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
               let value = obj.stringValue,
               !value.isEmpty else { return }
         didEmit = true
-        captureSession.stopRunning()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.captureSession.stopRunning()
+        }
         onCodeDetected?(value)
     }
 }

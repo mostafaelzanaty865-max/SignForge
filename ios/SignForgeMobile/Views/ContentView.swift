@@ -54,7 +54,7 @@ struct ContentView: View {
                     Spacer(minLength: 8)
                     Button {
                         withAnimation(.easeOut(duration: 0.16)) {
-                            store.bannerMessage = nil
+                            store.dismissBanner()
                         }
                     } label: {
                         Image(systemName: "xmark")

@@ -9,7 +9,7 @@ use flate2::{
 };
 use plist::Value;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -179,7 +179,11 @@ pub fn uncrush_cgbi_png(raw: &[u8]) -> Option<Vec<u8>> {
     }
 
     let ihdr_bytes = ihdr?;
-    if ihdr_bytes.len() < 13 {
+    if ihdr_bytes.len() != 13
+        || ihdr_bytes[10] != 0
+        || ihdr_bytes[11] != 0
+        || ihdr_bytes[12] != 0
+    {
         return None;
     }
     let width = u32::from_be_bytes([ihdr_bytes[0], ihdr_bytes[1], ihdr_bytes[2], ihdr_bytes[3]]) as usize;
@@ -672,7 +676,7 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
         return fail("Source IPA has no Payload/*.app bundle".to_string());
     };
 
-    if let Some(parent) = dst_path.parent() {
+    if let Some(parent) = dst_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Err(e) = std::fs::create_dir_all(parent) {
             return fail(format!("Cannot create output directory: {e}"));
         }
@@ -708,7 +712,9 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
     let mut stripped_watch_logged = false;
 
     // Pre-load any requested `.dylib` / `.deb` tweak payloads before streaming the ZIP
-    let mut injected_files: Vec<crate::macho_injector::DebExtractedFile> = Vec::new();
+    // Deduplicate by destination ZIP path so multiple tweaks never create duplicate archive entries.
+    let mut injected_files_map: BTreeMap<String, crate::macho_injector::DebExtractedFile> =
+        BTreeMap::new();
     let mut overwritten_zip_paths: BTreeSet<String> = BTreeSet::new();
     let mut lc_install_names: Vec<String> = Vec::new();
     for raw_tweak in &req.inject_tweak_paths {
@@ -720,13 +726,13 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
             Ok(items) => {
                 for item in items {
                     let full_zip = format!("{app_prefix}{}", item.app_rel_path);
-                    overwritten_zip_paths.insert(full_zip);
+                    overwritten_zip_paths.insert(full_zip.clone());
                     if let Some(ref lc) = item.lc_install_name {
                         if !lc_install_names.contains(lc) {
                             lc_install_names.push(lc.clone());
                         }
                     }
-                    injected_files.push(item);
+                    injected_files_map.insert(full_zip, item);
                 }
             }
             Err(e) => return fail(e),
@@ -746,8 +752,7 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
                 .by_name(&info_target)
                 .ok()
                 .and_then(|mut e| {
-                    let mut raw = Vec::new();
-                    e.read_to_end(&mut raw).ok()?;
+                    let raw = read_limited(&mut e, MAX_PLIST_BYTES).ok()?;
                     let val = Value::from_reader(Cursor::new(&raw)).ok()?;
                     let dict = val.as_dictionary()?;
                     let bid = dict
@@ -807,10 +812,10 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
         }
 
         if name == info_target {
-            let mut raw = Vec::new();
-            if let Err(e) = entry.read_to_end(&mut raw) {
-                return fail(format!("Failed reading Info.plist: {e}"));
-            }
+            let raw = match read_limited(&mut entry, MAX_PLIST_BYTES) {
+                Ok(b) => b,
+                Err(e) => return fail(format!("Failed reading Info.plist: {e}")),
+            };
             let is_binary = raw.starts_with(b"bplist00");
             let mut val = match Value::from_reader(Cursor::new(&raw)) {
                 Ok(v) => v,
@@ -875,10 +880,10 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
             && name.ends_with(".appex/Info.plist")
             && target_bundle_id.is_some()
         {
-            let mut raw = Vec::new();
-            if let Err(e) = entry.read_to_end(&mut raw) {
-                return fail(format!("Failed reading extension Info.plist '{name}': {e}"));
-            }
+            let raw = match read_limited(&mut entry, MAX_PLIST_BYTES) {
+                Ok(b) => b,
+                Err(e) => return fail(format!("Failed reading extension Info.plist '{name}': {e}")),
+            };
             let is_binary = raw.starts_with(b"bplist00");
             let new_bid = target_bundle_id.as_deref().unwrap_or("");
             let orig_bid = original_bundle_id.as_deref().unwrap_or("");
@@ -926,10 +931,11 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
         } else if !lc_install_names.is_empty()
             && main_exec_zip_path.as_deref() == Some(name.as_str())
         {
-            let mut exec_bytes = Vec::new();
-            if let Err(e) = entry.read_to_end(&mut exec_bytes) {
-                return fail(format!("Failed reading main Mach-O executable '{name}': {e}"));
-            }
+            const MAX_EXEC_BYTES: usize = 512 * 1024 * 1024;
+            let mut exec_bytes = match read_limited(&mut entry, MAX_EXEC_BYTES) {
+                Ok(b) => b,
+                Err(e) => return fail(format!("Failed reading main Mach-O executable '{name}': {e}")),
+            };
             for lc in &lc_install_names {
                 match crate::macho_injector::inject_load_dylib_bytes(&mut exec_bytes, lc, false) {
                     Ok(true) => applied.push(format!("Injected LC_LOAD_DYLIB -> {lc}")),
@@ -957,9 +963,17 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
         return fail("Main app Mach-O executable was not found in IPA for tweak injection".to_string());
     }
 
-    for item in injected_files {
-        let full_zip = format!("{app_prefix}{}", item.app_rel_path);
-        let perms = if item.lc_install_name.is_some() { 0o755 } else { 0o644 };
+    for (full_zip, item) in injected_files_map {
+        let is_macho = item.bytes.len() >= 4
+            && matches!(
+                u32::from_le_bytes([item.bytes[0], item.bytes[1], item.bytes[2], item.bytes[3]]),
+                0xFEED_FACF | 0xFEED_FACE | 0xBEBA_FECA | 0xBFBA_FECA
+            );
+        let perms = if item.lc_install_name.is_some() || is_macho {
+            0o755
+        } else {
+            0o644
+        };
         let opts = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
             .unix_permissions(perms);
@@ -995,7 +1009,7 @@ pub fn patch_ipa(req: &PatchIpaRequest) -> PatchIpaResult {
 pub async fn probe_anisette_servers(urls: Vec<String>) -> Vec<AnisetteProbeResult> {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
-        .user_agent("SignForgeMobile/1.4")
+        .user_agent(concat!("SignForgeMobile/", env!("CARGO_PKG_VERSION")))
         .build()
     {
         Ok(c) => c,

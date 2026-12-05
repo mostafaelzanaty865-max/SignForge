@@ -72,7 +72,7 @@ $Ready = $false
 for ($i = 0; $i -lt 30; $i++) {
     try {
         $resp = Invoke-WebRequest -Uri "$BaseUrl/api/health" -TimeoutSec 2 -UseBasicParsing
-        if ($resp.StatusCode -eq 200) {
+        if ($resp.StatusCode -eq 200 -and $resp.Content -match "SignForge") {
             $Ready = $true
             break
         }

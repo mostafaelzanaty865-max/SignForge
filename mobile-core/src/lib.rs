@@ -58,14 +58,21 @@ fn get_data_dir() -> PathBuf {
         .unwrap_or_else(|_| std::env::temp_dir().join("signforge_mobile"))
 }
 
-fn cstr_to_string(ptr: *const c_char) -> Option<String> {
+fn cstr_optional(ptr: *const c_char, name: &str) -> Result<Option<String>, String> {
     if ptr.is_null() {
-        return None;
+        return Ok(None);
     }
     unsafe { CStr::from_ptr(ptr) }
         .to_str()
-        .ok()
-        .map(|s| s.to_string())
+        .map(|s| Some(s.to_string()))
+        .map_err(|_| format!("{name} is not valid UTF-8"))
+}
+
+fn cstr_required(ptr: *const c_char, name: &str) -> Result<String, String> {
+    match cstr_optional(ptr, name)? {
+        Some(s) => Ok(s),
+        None => Err(format!("{name} is null")),
+    }
 }
 
 fn json_to_c_char(value: serde_json::Value) -> *mut c_char {
@@ -90,10 +97,11 @@ pub extern "C" fn sf_init(data_dir: *const c_char) -> *mut c_char {
     ffi_guard(|| {
         let _ = ensure_runtime();
         let _ = job_store();
-        let resolved = cstr_to_string(data_dir)
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("signforge_mobile"));
+        let resolved = match cstr_optional(data_dir, "data_dir") {
+            Ok(Some(s)) if !s.trim().is_empty() => PathBuf::from(s),
+            Ok(_) => std::env::temp_dir().join("signforge_mobile"),
+            Err(e) => return json!({"ok": false, "error": e}),
+        };
 
         if let Err(e) = std::fs::create_dir_all(&resolved) {
             return json!({
@@ -131,8 +139,9 @@ pub extern "C" fn sf_version() -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn sf_validate_pairing_file(pairing_path: *const c_char) -> *mut c_char {
     ffi_guard(|| {
-        let Some(path_str) = cstr_to_string(pairing_path) else {
-            return json!({"ok": false, "error": "pairing_path is null or invalid UTF-8"});
+        let path_str = match cstr_required(pairing_path, "pairing_path") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
         let res = validate_pairing_file(std::path::Path::new(&path_str));
         serde_json::to_value(res).unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
@@ -145,10 +154,14 @@ pub extern "C" fn sf_check_local_vpn(
     device_ip: *const c_char,
 ) -> *mut c_char {
     ffi_guard(|| {
-        let Some(path_str) = cstr_to_string(pairing_path) else {
-            return json!({"ok": false, "error": "pairing_path is null"});
+        let path_str = match cstr_required(pairing_path, "pairing_path") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
-        let ip_str = cstr_to_string(device_ip).unwrap_or_else(|| DEFAULT_LOOPBACK_VPN_IP.to_string());
+        let ip_str = match cstr_optional(device_ip, "device_ip") {
+            Ok(opt) => opt.unwrap_or_else(|| DEFAULT_LOOPBACK_VPN_IP.to_string()),
+            Err(e) => return json!({"ok": false, "error": e}),
+        };
         let rt = ensure_runtime();
         let res = rt.block_on(check_local_vpn(std::path::Path::new(&path_str), &ip_str));
         serde_json::to_value(res).unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
@@ -161,10 +174,14 @@ pub extern "C" fn sf_inspect_device_apps(
     device_ip: *const c_char,
 ) -> *mut c_char {
     ffi_guard(|| {
-        let Some(path_str) = cstr_to_string(pairing_path) else {
-            return json!({"ok": false, "error": "pairing_path is null"});
+        let path_str = match cstr_required(pairing_path, "pairing_path") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
-        let ip_str = cstr_to_string(device_ip).unwrap_or_else(|| DEFAULT_LOOPBACK_VPN_IP.to_string());
+        let ip_str = match cstr_optional(device_ip, "device_ip") {
+            Ok(opt) => opt.unwrap_or_else(|| DEFAULT_LOOPBACK_VPN_IP.to_string()),
+            Err(e) => return json!({"ok": false, "error": e}),
+        };
         let rt = ensure_runtime();
         let res = rt.block_on(inspect_device_apps(std::path::Path::new(&path_str), &ip_str));
         serde_json::to_value(res).unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
@@ -174,8 +191,9 @@ pub extern "C" fn sf_inspect_device_apps(
 #[unsafe(no_mangle)]
 pub extern "C" fn sf_inspect_ipa(ipa_path: *const c_char) -> *mut c_char {
     ffi_guard(|| {
-        let Some(path_str) = cstr_to_string(ipa_path) else {
-            return json!({"ok": false, "error": "ipa_path is null"});
+        let path_str = match cstr_required(ipa_path, "ipa_path") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
         let res = inspect_ipa(std::path::Path::new(&path_str));
         serde_json::to_value(res).unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
@@ -185,8 +203,9 @@ pub extern "C" fn sf_inspect_ipa(ipa_path: *const c_char) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn sf_patch_ipa(request_json: *const c_char) -> *mut c_char {
     ffi_guard(|| {
-        let Some(raw) = cstr_to_string(request_json) else {
-            return json!({"ok": false, "error": "request_json is null"});
+        let raw = match cstr_required(request_json, "request_json") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
         let req: PatchIpaRequest = match serde_json::from_str(&raw) {
             Ok(r) => r,
@@ -200,8 +219,9 @@ pub extern "C" fn sf_patch_ipa(request_json: *const c_char) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn sf_uncrush_png_file(png_path: *const c_char) -> *mut c_char {
     ffi_guard(|| {
-        let Some(path_str) = cstr_to_string(png_path) else {
-            return json!({"ok": false, "error": "png_path is null"});
+        let path_str = match cstr_required(png_path, "png_path") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
         match uncrush_png_file_to_b64(std::path::Path::new(&path_str)) {
             Ok(b64) => json!({"ok": true, "png_b64": b64}),
@@ -213,8 +233,9 @@ pub extern "C" fn sf_uncrush_png_file(png_path: *const c_char) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn sf_probe_anisette(urls_json: *const c_char) -> *mut c_char {
     ffi_guard(|| {
-        let Some(raw) = cstr_to_string(urls_json) else {
-            return json!({"ok": false, "error": "urls_json is null"});
+        let raw = match cstr_required(urls_json, "urls_json") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
         let urls: Vec<String> = match serde_json::from_str(&raw) {
             Ok(u) => u,
@@ -229,8 +250,9 @@ pub extern "C" fn sf_probe_anisette(urls_json: *const c_char) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn sf_start_sideload(request_json: *const c_char) -> *mut c_char {
     ffi_guard(|| {
-        let Some(raw) = cstr_to_string(request_json) else {
-            return json!({"ok": false, "error": "request_json is null"});
+        let raw = match cstr_required(request_json, "request_json") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
         let req: SideloadRequest = match serde_json::from_str(&raw) {
             Ok(r) => r,
@@ -271,8 +293,9 @@ pub extern "C" fn sf_start_sideload(request_json: *const c_char) -> *mut c_char 
 #[unsafe(no_mangle)]
 pub extern "C" fn sf_get_job(job_id: *const c_char) -> *mut c_char {
     ffi_guard(|| {
-        let Some(jid) = cstr_to_string(job_id) else {
-            return json!({"ok": false, "error": "job_id is null"});
+        let jid = match cstr_required(job_id, "job_id") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
         let store = job_store();
         match store.get(&jid) {
@@ -288,11 +311,13 @@ pub extern "C" fn sf_submit_2fa(
     response_json: *const c_char,
 ) -> *mut c_char {
     ffi_guard(|| {
-        let Some(jid) = cstr_to_string(job_id) else {
-            return json!({"ok": false, "error": "job_id is null"});
+        let jid = match cstr_required(job_id, "job_id") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
-        let Some(raw) = cstr_to_string(response_json) else {
-            return json!({"ok": false, "error": "response_json is null"});
+        let raw = match cstr_required(response_json, "response_json") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
         let req: TwoFactorSubmitRequest = match serde_json::from_str(&raw) {
             Ok(r) => r,
@@ -309,8 +334,9 @@ pub extern "C" fn sf_submit_2fa(
 #[unsafe(no_mangle)]
 pub extern "C" fn sf_cancel_job(job_id: *const c_char) -> *mut c_char {
     ffi_guard(|| {
-        let Some(jid) = cstr_to_string(job_id) else {
-            return json!({"ok": false, "error": "job_id is null"});
+        let jid = match cstr_required(job_id, "job_id") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
         let store = job_store();
         match store.cancel(&jid) {
@@ -323,7 +349,10 @@ pub extern "C" fn sf_cancel_job(job_id: *const c_char) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn sf_clear_credentials_cache(apple_id: *const c_char) -> *mut c_char {
     ffi_guard(|| {
-        let target_id = cstr_to_string(apple_id);
+        let target_id = match cstr_optional(apple_id, "apple_id") {
+            Ok(opt) => opt,
+            Err(e) => return json!({"ok": false, "error": e}),
+        };
         let removed = clear_spd_cache(&get_data_dir(), target_id.as_deref());
         json!({"ok": true, "removed": removed})
     })
@@ -336,13 +365,18 @@ pub extern "C" fn sf_enable_jit(
     bundle_id: *const c_char,
 ) -> *mut c_char {
     ffi_guard(|| {
-        let Some(path_str) = cstr_to_string(pairing_path) else {
-            return json!({"ok": false, "error": "pairing_path is null"});
+        let path_str = match cstr_required(pairing_path, "pairing_path") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
-        let Some(bid) = cstr_to_string(bundle_id) else {
-            return json!({"ok": false, "error": "bundle_id is null"});
+        let bid = match cstr_required(bundle_id, "bundle_id") {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
         };
-        let ip_str = cstr_to_string(device_ip).unwrap_or_else(|| DEFAULT_LOOPBACK_VPN_IP.to_string());
+        let ip_str = match cstr_optional(device_ip, "device_ip") {
+            Ok(opt) => opt.unwrap_or_else(|| DEFAULT_LOOPBACK_VPN_IP.to_string()),
+            Err(e) => return json!({"ok": false, "error": e}),
+        };
         let rt = ensure_runtime();
         let res = rt.block_on(enable_jit_on_device(std::path::Path::new(&path_str), &ip_str, &bid));
         serde_json::to_value(res).unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
@@ -669,6 +703,71 @@ mod tests {
         let cleared = read_and_free(sf_clear_credentials_cache(std::ptr::null()));
         assert_eq!(cleared["ok"], true);
         assert_eq!(cleared["removed"], 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v210_pairing_validation_and_symlink_zip_slip_guard() {
+        // 1. Valid pairing plist with PEM certs (DER-decoded by idevice rustls) + PEM private key
+        let pem_cert = b"-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n";
+        let pem_key = b"-----BEGIN PRIVATE KEY-----\nMAMCAQA=\n-----END PRIVATE KEY-----\n";
+        let mut dict = plist::Dictionary::new();
+        dict.insert("DeviceCertificate".to_string(), plist::Value::Data(pem_cert.to_vec()));
+        dict.insert("HostCertificate".to_string(), plist::Value::Data(pem_cert.to_vec()));
+        dict.insert("RootCertificate".to_string(), plist::Value::Data(pem_cert.to_vec()));
+        dict.insert("HostPrivateKey".to_string(), plist::Value::Data(pem_key.to_vec()));
+        dict.insert("RootPrivateKey".to_string(), plist::Value::Data(pem_key.to_vec()));
+        dict.insert("HostID".to_string(), plist::Value::String("TEST-HOST-ID".to_string()));
+        dict.insert("SystemBUID".to_string(), plist::Value::String("TEST-SYSTEM-BUID".to_string()));
+        dict.insert("WiFiMACAddress".to_string(), plist::Value::String("00:11:22:33:44:55".to_string()));
+        dict.insert("UDID".to_string(), plist::Value::String("00000000-0000000000000000".to_string()));
+
+        let tmp = std::env::temp_dir().join(format!("sf_v210_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let valid_pair = tmp.join("valid.mobiledevicepairing");
+        plist::Value::Dictionary(dict.clone()).to_file_xml(&valid_pair).unwrap();
+
+        let p_c = CString::new(valid_pair.to_string_lossy().as_bytes()).unwrap();
+        let res = read_and_free(sf_validate_pairing_file(p_c.as_ptr()));
+        assert_eq!(res["ok"], true, "valid pairing file must pass validation: {res}");
+        assert_eq!(res["host_id"], "TEST-HOST-ID");
+
+        // Corrupted private key must fail cleanly
+        dict.insert("HostPrivateKey".to_string(), plist::Value::Data(b"not-a-pem-key".to_vec()));
+        let bad_pair = tmp.join("bad_key.mobiledevicepairing");
+        plist::Value::Dictionary(dict).to_file_xml(&bad_pair).unwrap();
+        let bad_c = CString::new(bad_pair.to_string_lossy().as_bytes()).unwrap();
+        let bad_res = read_and_free(sf_validate_pairing_file(bad_c.as_ptr()));
+        assert_eq!(bad_res["ok"], false);
+
+        // 2. Relative `..` symlink escaping dest_dir must be rejected by extract_ipa_safely
+        let evil_ipa = tmp.join("evil_symlink.ipa");
+        {
+            let fp = std::fs::File::create(&evil_ipa).unwrap();
+            let mut zw = ZipWriter::new(fp);
+            zw.add_symlink(
+                "Payload/Evil.app/escape",
+                "../../../../etc/passwd",
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let extract_dir = tmp.join("out");
+        std::fs::create_dir_all(&extract_dir).unwrap();
+        let ext_err = crate::jobs::extract_ipa_safely(&evil_ipa, &extract_dir).unwrap_err();
+        assert!(ext_err.contains("traversal"), "unexpected error: {ext_err}");
+
+        // 3. Cancelled JobStore entries ignore subsequent update/fail writes
+        let store = JobStore::default();
+        let jid = store.create();
+        store.cancel(&jid).unwrap();
+        store.update(&jid, Some("install"), Some(90), Some("late log".to_string()));
+        store.fail(&jid, "late error".to_string());
+        let snap = store.get(&jid).unwrap();
+        assert_eq!(snap.stage, "cancelled");
+        assert_eq!(snap.error.as_deref(), Some("Job cancelled by user"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

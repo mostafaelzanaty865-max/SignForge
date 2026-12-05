@@ -63,11 +63,17 @@ export function AccountsCertsView({
     device_id: string | null
     server_url: string
   } | null>(null)
+  const [loadingIdentity, setLoadingIdentity] = useState(false)
   const [provisioningV3, setProvisioningV3] = useState(false)
 
   useEffect(() => {
     if (!engineOnline) return
-    api.anisetteIdentity().then(setIdentity).catch(() => {})
+    setLoadingIdentity(true)
+    api
+      .anisetteIdentity()
+      .then(setIdentity)
+      .catch(() => {})
+      .finally(() => setLoadingIdentity(false))
   }, [engineOnline])
 
   // Allow Escape key to dismiss 2FA modal when not actively submitting
@@ -110,6 +116,7 @@ export function AccountsCertsView({
     e.preventDefault()
     if (!email.trim() || !password) return
     setLoginError(null)
+    setVaultError(null)
     setLoggingIn(true)
     try {
       const res = await api.loginApple(email.trim(), password, savePassword)
@@ -188,6 +195,7 @@ export function AccountsCertsView({
     if (!challengeId || !twoFaCode.trim()) return
     setVerifying2fa(true)
     setTwoFaError(null)
+    setVaultError(null)
     try {
       const res = await api.verify2fa(challengeId, twoFaCode.trim(), twoFaMode, selectedPhoneId)
       setChallengeId(null)
@@ -313,7 +321,11 @@ export function AccountsCertsView({
                 />
                 <div className="min-w-0">
                   <div className="text-[12px] font-medium text-[#ededed]">
-                    {identity?.provisioned ? t.privateV3Ready : t.privateV3Pending}
+                    {loadingIdentity && !identity
+                      ? t.loadingStatus
+                      : identity?.provisioned
+                        ? t.privateV3Ready
+                        : t.privateV3Pending}
                   </div>
                   {identity?.device_id ? (
                     <div className="text-[11px] text-[#85858b] mt-0.5 truncate">
@@ -330,10 +342,10 @@ export function AccountsCertsView({
                   ) : null}
                 </div>
               </div>
-              {!identity?.provisioned && (
+              {!loadingIdentity && !identity?.provisioned && (
                 <button
                   type="button"
-                  disabled={provisioningV3}
+                  disabled={!engineOnline || provisioningV3}
                   onClick={handleProvisionV3}
                   className="sf-btn-secondary h-7 px-2.5 text-[11px] shrink-0 cursor-pointer"
                 >
@@ -433,7 +445,7 @@ export function AccountsCertsView({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
-                          disabled={syncingId === acc.id}
+                          disabled={syncingId === acc.id || deletingIds.has(acc.id)}
                           onClick={() => handleSyncAccount(acc.id)}
                           className="text-[#85858b] hover:text-[#ededed] transition-colors p-1.5 cursor-pointer"
                           title={t.syncAccount}
@@ -448,7 +460,7 @@ export function AccountsCertsView({
                           <div className="flex items-center gap-1">
                             <button
                               type="button"
-                              disabled={deletingIds.has(acc.id)}
+                              disabled={deletingIds.has(acc.id) || syncingId === acc.id}
                               onClick={() => handleDeleteAccount(acc.id)}
                               className="h-6 px-2 rounded-[6px] bg-[#e5484d]/15 border border-[#e5484d]/35 text-[#e5484d] text-[11px] cursor-pointer"
                             >
@@ -465,6 +477,7 @@ export function AccountsCertsView({
                         ) : (
                           <button
                             type="button"
+                            disabled={syncingId === acc.id || deletingIds.has(acc.id)}
                             onClick={() => setConfirmDeleteAccountId(acc.id)}
                             className="text-[#85858b] hover:text-[#e5484d] transition-colors p-1.5 cursor-pointer"
                             title={t.deleteBtn}

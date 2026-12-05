@@ -5,11 +5,11 @@ import Foundation
 
 enum AppMetadata {
     static var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.3"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.1.0"
     }
 
     static var buildNumber: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "16"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "17"
     }
 }
 
@@ -391,6 +391,71 @@ struct RustIpaInspectResult: Codable, Equatable {
         case specialApp = "special_app"
         case iconB64 = "icon_b64"
     }
+
+    init(
+        ok: Bool,
+        fileName: String,
+        fileSizeBytes: UInt64,
+        displayName: String?,
+        bundleId: String?,
+        version: String?,
+        buildNumber: String?,
+        minimumOsVersion: String?,
+        executable: String?,
+        architectures: [String],
+        frameworks: [String],
+        plugins: [String],
+        appExtensionsCount: Int,
+        hasWatchApp: Bool,
+        estimatedAppIdsNeeded: Int,
+        fileSharingEnabled: Bool,
+        specialApp: String?,
+        iconB64: String?,
+        error: String?
+    ) {
+        self.ok = ok
+        self.fileName = fileName
+        self.fileSizeBytes = fileSizeBytes
+        self.displayName = displayName
+        self.bundleId = bundleId
+        self.version = version
+        self.buildNumber = buildNumber
+        self.minimumOsVersion = minimumOsVersion
+        self.executable = executable
+        self.architectures = architectures
+        self.frameworks = frameworks
+        self.plugins = plugins
+        self.appExtensionsCount = appExtensionsCount
+        self.hasWatchApp = hasWatchApp
+        self.estimatedAppIdsNeeded = estimatedAppIdsNeeded
+        self.fileSharingEnabled = fileSharingEnabled
+        self.specialApp = specialApp
+        self.iconB64 = iconB64
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.fileName = (try? c.decodeIfPresent(String.self, forKey: .fileName)) ?? ""
+        self.fileSizeBytes = (try? c.decodeIfPresent(UInt64.self, forKey: .fileSizeBytes)) ?? 0
+        self.displayName = try? c.decodeIfPresent(String.self, forKey: .displayName)
+        self.bundleId = try? c.decodeIfPresent(String.self, forKey: .bundleId)
+        self.version = try? c.decodeIfPresent(String.self, forKey: .version)
+        self.buildNumber = try? c.decodeIfPresent(String.self, forKey: .buildNumber)
+        self.minimumOsVersion = try? c.decodeIfPresent(String.self, forKey: .minimumOsVersion)
+        self.executable = try? c.decodeIfPresent(String.self, forKey: .executable)
+        self.architectures = (try? c.decodeIfPresent([String].self, forKey: .architectures)) ?? []
+        self.frameworks = (try? c.decodeIfPresent([String].self, forKey: .frameworks)) ?? []
+        self.plugins = (try? c.decodeIfPresent([String].self, forKey: .plugins)) ?? []
+        self.appExtensionsCount = (try? c.decodeIfPresent(Int.self, forKey: .appExtensionsCount)) ?? 0
+        self.hasWatchApp = (try? c.decodeIfPresent(Bool.self, forKey: .hasWatchApp)) ?? false
+        self.estimatedAppIdsNeeded = (try? c.decodeIfPresent(Int.self, forKey: .estimatedAppIdsNeeded)) ?? 1
+        self.fileSharingEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .fileSharingEnabled)) ?? false
+        self.specialApp = try? c.decodeIfPresent(String.self, forKey: .specialApp)
+        self.iconB64 = try? c.decodeIfPresent(String.self, forKey: .iconB64)
+        self.error = try? c.decodeIfPresent(String.self, forKey: .error)
+    }
 }
 
 struct RustPatchIpaResult: Codable {
@@ -405,6 +470,29 @@ struct RustPatchIpaResult: Codable {
         case outputPath = "output_path"
         case appliedPatches = "applied_patches"
         case outputSizeBytes = "output_size_bytes"
+    }
+
+    init(
+        ok: Bool,
+        outputPath: String,
+        appliedPatches: [String],
+        outputSizeBytes: UInt64,
+        error: String?
+    ) {
+        self.ok = ok
+        self.outputPath = outputPath
+        self.appliedPatches = appliedPatches
+        self.outputSizeBytes = outputSizeBytes
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.outputPath = (try? c.decodeIfPresent(String.self, forKey: .outputPath)) ?? ""
+        self.appliedPatches = (try? c.decodeIfPresent([String].self, forKey: .appliedPatches)) ?? []
+        self.outputSizeBytes = (try? c.decodeIfPresent(UInt64.self, forKey: .outputSizeBytes)) ?? 0
+        self.error = try? c.decodeIfPresent(String.self, forKey: .error)
     }
 }
 

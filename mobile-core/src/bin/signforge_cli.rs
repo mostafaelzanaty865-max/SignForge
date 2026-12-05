@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Mostafa Elzanaty
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! SignForge v2.0 Standalone Pure-Rust CLI (`signforge-cli`).
+//! SignForge v2.1 Standalone Pure-Rust CLI (`signforge-cli`).
 //!
 //! Zero-Python, instant-startup native binary sharing 100% of `signforge-core`:
 //! - `signforge-cli version`
@@ -42,6 +42,10 @@ fn main() -> ExitCode {
     }
 
     match args[1].as_str() {
+        "help" | "--help" | "-h" => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
         "version" | "--version" | "-V" => {
             println!(
                 "{}",
@@ -113,24 +117,20 @@ fn main() -> ExitCode {
             let mut i = 4usize;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--name" if i + 1 < args.len() => {
-                        req.display_name = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--bundle-id" if i + 1 < args.len() => {
-                        req.bundle_id = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--version" if i + 1 < args.len() => {
-                        req.version = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--min-os" if i + 1 < args.len() => {
-                        req.minimum_os_version = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--tweak" if i + 1 < args.len() => {
-                        req.inject_tweak_paths.push(args[i + 1].clone());
+                    flag @ ("--name" | "--bundle-id" | "--version" | "--min-os" | "--tweak") => {
+                        if i + 1 >= args.len() {
+                            eprintln!("Error: {flag} requires a value");
+                            return ExitCode::from(2);
+                        }
+                        let val = args[i + 1].clone();
+                        match flag {
+                            "--name" => req.display_name = Some(val),
+                            "--bundle-id" => req.bundle_id = Some(val),
+                            "--version" => req.version = Some(val),
+                            "--min-os" => req.minimum_os_version = Some(val),
+                            "--tweak" => req.inject_tweak_paths.push(val),
+                            _ => unreachable!(),
+                        }
                         i += 2;
                     }
                     "--file-sharing" => {
@@ -175,7 +175,11 @@ fn main() -> ExitCode {
                 .expect("tokio runtime");
             let probes = rt.block_on(probe_anisette_servers(urls));
             println!("{}", serde_json::to_string_pretty(&probes).unwrap());
-            ExitCode::SUCCESS
+            if probes.iter().any(|p| p.online) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         "jit" => {
             if args.len() < 5 {

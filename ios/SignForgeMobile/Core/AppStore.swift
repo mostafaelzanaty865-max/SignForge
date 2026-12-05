@@ -5,45 +5,70 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// Streams an IPA download to disk with real progress callbacks on iOS 15.0+.
-private final class StreamingIpaDownloader: NSObject, URLSessionDownloadDelegate {
+/// Streams an IPA download to disk with real progress callbacks and task cancellation on iOS 15.0+.
+private final class StreamingIpaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let onProgress: @Sendable (Double) -> Void
     private let lock = NSLock()
     private var continuation: CheckedContinuation<URL, Error>?
     private var finished = false
     private var session: URLSession?
+    private var activeTask: URLSessionDownloadTask?
 
     init(onProgress: @escaping @Sendable (Double) -> Void) {
         self.onProgress = onProgress
         super.init()
     }
 
+    func cancel() {
+        lock.lock()
+        let task = activeTask
+        let sess = session
+        lock.unlock()
+        task?.cancel()
+        sess?.invalidateAndCancel()
+        completeOnce(.failure(CancellationError()))
+    }
+
     func download(from url: URL) async throws -> URL {
-        try await withCheckedThrowingContinuation { cont in
-            self.lock.lock()
-            self.continuation = cont
-            self.lock.unlock()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                self.lock.lock()
+                if self.finished {
+                    self.lock.unlock()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = cont
 
-            let cfg = URLSessionConfiguration.default
-            cfg.timeoutIntervalForRequest = 25.0
-            cfg.timeoutIntervalForResource = 600.0
-            let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-            self.session = s
+                let cfg = URLSessionConfiguration.default
+                cfg.timeoutIntervalForRequest = 25.0
+                cfg.timeoutIntervalForResource = 600.0
+                let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+                self.session = s
 
-            var req = URLRequest(url: url)
-            req.setValue("SignForgeMobile/\(AppMetadata.appVersion)", forHTTPHeaderField: "User-Agent")
-            s.downloadTask(with: req).resume()
+                var req = URLRequest(url: url)
+                req.setValue("SignForgeMobile/\(AppMetadata.appVersion)", forHTTPHeaderField: "User-Agent")
+                let task = s.downloadTask(with: req)
+                self.activeTask = task
+                self.lock.unlock()
+
+                task.resume()
+            }
+        } onCancel: {
+            self.cancel()
         }
     }
 
     private func completeOnce(_ result: Result<URL, Error>) {
         lock.lock()
         guard !finished, let cont = continuation else {
+            finished = true
             lock.unlock()
             return
         }
         finished = true
         continuation = nil
+        activeTask = nil
         let s = session
         session = nil
         lock.unlock()
@@ -193,10 +218,16 @@ final class AppStore: ObservableObject {
     @Published var latestReleaseTag: String? = nil
     @Published var latestReleaseUrl: String? = nil
     @Published var isCheckingUpdate: Bool = false
+    @Published private(set) var availableRepoUpdates: [SmartRepoUpdate] = []
+
+    var hasNewerReleaseAvailable: Bool {
+        guard let tag = latestReleaseTag, !tag.isEmpty else { return false }
+        return isNewerVersion(AppMetadata.appVersion, candidate: tag)
+    }
 
     var hasRunningJob: Bool {
         guard let st = activeJob?.status else { return false }
-        return st == "running" || st == "awaiting_2fa"
+        return st == "running" || st == "queued" || st == "awaiting_2fa"
     }
 
     func openJobSheet() {
@@ -212,6 +243,9 @@ final class AppStore: ObservableObject {
     }
 
     func cancelActiveJob() async {
+        activeOperationToken = nil
+        activeDownloader?.cancel()
+        activeDownloader = nil
         if let job = activeJob, job.isRustJob {
             _ = await RustCoreBridge.shared.cancelJob(jobId: job.id)
         }
@@ -224,6 +258,10 @@ final class AppStore: ObservableObject {
 
     private let companionClient = CompanionClient()
     private var jobPollTask: Task<Void, Never>?
+    private var bannerDismissTask: Task<Void, Never>?
+    private var refreshGeneration: Int = 0
+    private var activeOperationToken: UUID?
+    private weak var activeDownloader: StreamingIpaDownloader?
 
     var l10n: L10n { L10n(lang: language) }
 
@@ -315,7 +353,22 @@ final class AppStore: ObservableObject {
         }
         await NtfyRelayService.shared.startLiveStreams(for: containerApps)
         let configured = NotificationManager.loadRelayConfigs()
-        activeRelayStreamCount = containerApps.filter { configured[$0.folderName] != nil }.count
+        let configuredValid = containerApps.filter { app in
+            guard let url = configured[app.folderName]?.ntfyUrl else { return false }
+            return NtfyRelayService.buildEndpointURL(baseUrl: url, sinceCursor: nil, pollOnly: false) != nil
+        }.count
+        if configuredValid == 0 {
+            activeRelayStreamCount = 0
+            return
+        }
+        // Poll real connected stream count once streams finish initial TLS handshake
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            let liveCount = await NtfyRelayService.shared.activeStreamCount
+            await MainActor.run {
+                self?.activeRelayStreamCount = liveCount
+            }
+        }
     }
 
     // MARK: - Persistence & Auto-Pushed Documents Discovery
@@ -343,7 +396,8 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func savePcCompanionSettings() {
+    @discardableResult
+    func savePcCompanionSettings() -> Bool {
         let ud = UserDefaults.standard
         ud.set(pcHost.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "sf_pc_host")
         ud.set(pcTailscaleHost.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "sf_pc_ts_host")
@@ -351,18 +405,24 @@ final class AppStore: ObservableObject {
         ud.set(pcPort.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "sf_pc_port")
         ud.set(pcName.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "sf_pc_name")
         ud.set(targetDeviceUdid.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "sf_target_udid")
-        KeychainStore.save(pcToken.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "companion_token")
+        let cleanToken = pcToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanToken.isEmpty {
+            return KeychainStore.delete(forKey: "companion_token")
+        }
+        return KeychainStore.save(cleanToken, forKey: "companion_token")
     }
 
-    func saveZeroPcSettings() {
+    @discardableResult
+    func saveZeroPcSettings() -> Bool {
         let ud = UserDefaults.standard
         ud.set(localVpnIp.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "sf_vpn_ip")
         ud.set(anisetteUrl.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "sf_anisette_url")
         ud.set(appleIdEmail.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "sf_apple_email")
         ud.set(pairingPath, forKey: "sf_pairing_path")
-        if !appleIdPassword.isEmpty {
-            KeychainStore.save(appleIdPassword, forKey: "apple_id_password")
+        if appleIdPassword.isEmpty {
+            return KeychainStore.delete(forKey: "apple_id_password")
         }
+        return KeychainStore.save(appleIdPassword, forKey: "apple_id_password")
     }
 
     func clearZeroPcAppleCredentials() {
@@ -409,9 +469,9 @@ final class AppStore: ObservableObject {
                 if !cfg.pcName.isEmpty { pcName = cfg.pcName }
                 if let udid = cfg.deviceUdid, !udid.isEmpty { targetDeviceUdid = udid }
                 if let ani = cfg.anisetteUrl, !ani.isEmpty { anisetteUrl = ani }
-                savePcCompanionSettings()
+                let tokenSaved = savePcCompanionSettings()
                 saveZeroPcSettings()
-                if !pcToken.isEmpty {
+                if tokenSaved && !pcToken.isEmpty {
                     try? fm.removeItem(at: cfgURL)
                 }
                 break
@@ -432,8 +492,25 @@ final class AppStore: ObservableObject {
     }
 
     func showBanner(_ message: String, isError: Bool = false) {
+        bannerDismissTask?.cancel()
         bannerMessage = message
         bannerIsError = isError
+        let delayNs: UInt64 = isError ? 8_000_000_000 : 5_000_000_000
+        bannerDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if self?.bannerMessage == message {
+                    self?.bannerMessage = nil
+                }
+            }
+        }
+    }
+
+    func dismissBanner() {
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        bannerMessage = nil
     }
 
     // MARK: - Unified Container Launchpad (v1.2.0)
@@ -441,11 +518,13 @@ final class AppStore: ObservableObject {
     func refreshContainerApps() async {
         guard ContainerBridge.isRunningInsideContainer else {
             containerApps = []
+            recomputeAvailableRepoUpdates()
             return
         }
         isScanningContainerApps = true
         defer { isScanningContainerApps = false }
         containerApps = await ContainerBridge.scanInstalledContainerApps()
+        recomputeAvailableRepoUpdates()
     }
 
     func launchContainerApp(_ app: ContainerAppItem) {
@@ -458,14 +537,13 @@ final class AppStore: ObservableObject {
         guard ContainerBridge.isLiveProcessInstalled else {
             showBanner(
                 l10n.t(
-                    "ميزة تعدد التطبيقات (LiveProcess) تحتاج إعادة تثبيت SignForge v2.0.1 مع تفعيل LiveProcess",
-                    "Multi-App Multitask requires SignForge v2.0.1 signed with LiveProcess.appex"
+                    "ميزة تعدد التطبيقات (LiveProcess) تحتاج إعادة تثبيت SignForge-AllInOne مع تفعيل LiveProcess",
+                    "Multi-App Multitask requires SignForge-AllInOne signed with LiveProcess.appex"
                 ),
                 isError: true
             )
             return
         }
-        isGlobalMultitaskEnabled = true
         ContainerBridge.launchContainerAppInMultitask(app)
     }
 
@@ -498,7 +576,9 @@ final class AppStore: ObservableObject {
     }
 
     func convertContainerAppToShared(_ app: ContainerAppItem) async {
-        let res = ContainerBridge.convertAppToShared(app)
+        let res = await Task.detached(priority: .userInitiated) {
+            ContainerBridge.convertAppToShared(app)
+        }.value
         switch res {
         case .success:
             await refreshContainerApps()
@@ -536,7 +616,10 @@ final class AppStore: ObservableObject {
 
     func deleteContainerApp(_ app: ContainerAppItem) {
         if ContainerBridge.deleteContainerApp(app) {
+            NotificationManager.removeRelayConfig(folderName: app.folderName)
             containerApps.removeAll { $0.id == app.id }
+            recomputeAvailableRepoUpdates()
+            Task { await self.startLiveNotificationStreams() }
             showBanner(
                 l10n.t("تم حذف \(app.displayName) من الحاوية", "Removed \(app.displayName) from Container"),
                 isError: false
@@ -577,11 +660,20 @@ final class AppStore: ObservableObject {
     }
 
     func saveContainerNotificationRelay(for app: ContainerAppItem, ntfyUrl: String, authToken: String = "") async {
+        let clean = ntfyUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard NotificationManager.saveRelayConfig(folderName: app.folderName, ntfyUrl: clean, authToken: authToken) else {
+            showBanner(
+                l10n.t(
+                    "رابط القناة غير صالح — أدخل رابطاً يبدأ بـ https:// مثل https://ntfy.sh/my-topic",
+                    "Invalid relay URL — enter a full https:// topic URL like https://ntfy.sh/my-topic"
+                ),
+                isError: true
+            )
+            return
+        }
         NotificationManager.requestPermission()
-        NotificationManager.saveRelayConfig(folderName: app.folderName, ntfyUrl: ntfyUrl, authToken: authToken)
         let delivered = await NotificationManager.pollConfiguredRelays(for: [app])
         await startLiveNotificationStreams()
-        let clean = ntfyUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.isEmpty {
             showBanner(l10n.t("تم مسح رابط جسر الإشعارات", "Cleared notification relay URL"), isError: false)
         } else if delivered > 0 {
@@ -712,9 +804,12 @@ final class AppStore: ObservableObject {
             let tempFile = try await downloader.download(from: url)
             defer { try? FileManager.default.removeItem(at: tempFile) }
 
-            let suggested = url.lastPathComponent.isEmpty ? "DownloadedApp.ipa" : url.lastPathComponent
+            let rawLast = url.lastPathComponent
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/."))
+                .replacingOccurrences(of: "/", with: "_")
+            let suggested = rawLast.isEmpty ? "DownloadedApp.ipa" : rawLast
             let cleanName = suggested.lowercased().hasSuffix(".ipa") ? suggested : "\(suggested).ipa"
-            if let cached = cacheIpaToVault(from: tempFile, customName: cleanName) {
+            if let cached = await cacheIpaToVaultAsync(from: tempFile, customName: cleanName) {
                 selectedIpaURL = cached
                 await inspectSelectedIpa()
                 showBanner(
@@ -722,6 +817,8 @@ final class AppStore: ObservableObject {
                     isError: false
                 )
             }
+        } catch is CancellationError {
+            // User cancelled cleanly
         } catch {
             showBanner(
                 l10n.t("فشل التحميل المباشر: \(error.localizedDescription)", "Direct download failed: \(error.localizedDescription)"),
@@ -830,6 +927,8 @@ final class AppStore: ObservableObject {
         }
 
         guard let dlUrl = URL(string: releaseUrlStr) else { return }
+        let opToken = UUID()
+        activeOperationToken = opToken
         activeJob = ActiveJobState(
             id: "self-renew-dl",
             title: ipaName,
@@ -837,24 +936,41 @@ final class AppStore: ObservableObject {
             isRustJob: false,
             status: "running",
             stage: "download",
-            progress: 12,
+            progress: 8,
             logs: [l10n.t("جاري تحميل أحدث نسخة \(ipaName) للتجديد الذاتي...", "Fetching latest \(ipaName) for Zero-PC self-renewal...")],
             error: nil,
             twoFactor: nil
         )
         isJobSheetPresented = true
-        do {
-            let (tmpUrl, response) = try await URLSession.shared.download(from: dlUrl)
-            defer { try? FileManager.default.removeItem(at: tmpUrl) }
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                throw URLError(.badServerResponse)
+
+        let downloader = StreamingIpaDownloader { frac in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.activeOperationToken == opToken else { return }
+                self.activeJob?.progress = 8 + Int(frac * 35.0)
             }
-            guard let cached = cacheIpaToVault(from: tmpUrl, customName: ipaName) else {
+        }
+        activeDownloader = downloader
+        defer {
+            if activeDownloader === downloader {
+                activeDownloader = nil
+            }
+        }
+
+        do {
+            let tmpUrl = try await downloader.download(from: dlUrl)
+            defer { try? FileManager.default.removeItem(at: tmpUrl) }
+            guard activeOperationToken == opToken, !Task.isCancelled else { return }
+            guard let cached = await cacheIpaToVaultAsync(from: tmpUrl, customName: ipaName) else {
                 throw URLError(.cannotCreateFile)
             }
+            guard activeOperationToken == opToken, !Task.isCancelled else { return }
             let readyPath = await prepareIpaForInPlaceRenewal(ipaPath: cached.path, targetInstalledBundleId: hostId)
+            guard activeOperationToken == opToken, !Task.isCancelled else { return }
             await startZeroPcSideload(ipaPath: readyPath, title: "SignForge", replacingPlaceholder: true)
+        } catch is CancellationError {
+            return
         } catch {
+            guard activeOperationToken == opToken else { return }
             activeJob?.status = "failed"
             activeJob?.stage = "error"
             activeJob?.error = l10n.t(
@@ -905,11 +1021,8 @@ final class AppStore: ObservableObject {
                     let bundleName = items.first(where: { $0.name == "bundle-name" })?.value
                     let containerName = items.first(where: { $0.name == "container-folder-name" })?.value
                     if let folder = bundleName, !folder.isEmpty {
-                        if ContainerBridge.isLiveProcessInstalled && ContainerBridge.isGlobalMultitaskEnabled {
-                            ContainerBridge.launchContainerAppInMultitask(folderName: folder, dataUUID: containerName)
-                        } else {
-                            ContainerBridge.launchContainerApp(folderName: folder, dataUUID: containerName)
-                        }
+                        // Always launch the exact target Container app requested by the WebClip / deep link
+                        ContainerBridge.launchContainerApp(folderName: folder, dataUUID: containerName)
                         return
                     }
                 }
@@ -919,7 +1032,7 @@ final class AppStore: ObservableObject {
                    let dlUrl = comps.queryItems?.first(where: { $0.name == "url" })?.value,
                    !dlUrl.isEmpty {
                     if ContainerBridge.isRunningInsideContainer {
-                        _ = ContainerBridge.installUrlIntoContainer(dlUrl)
+                        Task { await self.installUrlIntoContainer(dlUrl, title: "IPA") }
                     } else {
                         selectedTab = 1
                         Task { await downloadDirectIpaURL(dlUrl) }
@@ -940,24 +1053,34 @@ final class AppStore: ObservableObject {
             return
         }
 
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer {
-            if accessed { url.stopAccessingSecurityScopedResource() }
-        }
-
         let ext = url.pathExtension.lowercased()
-        if ext == "ipa" {
-            if let cached = cacheIpaToVault(from: url) {
-                selectedIpaURL = cached
-                selectedTab = 1
-                showBanner(
-                    l10n.t("تم استيراد \(cached.lastPathComponent) — جاهز للتثبيت", "Imported \(cached.lastPathComponent) — ready to install"),
-                    isError: false
-                )
-                Task { await inspectSelectedIpa() }
+        if ext == "ipa" || ext == "tipa" {
+            let cleanName = ext == "tipa"
+                ? "\(url.deletingPathExtension().lastPathComponent).ipa"
+                : url.lastPathComponent
+            Task {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                if let cached = await self.cacheIpaToVaultAsync(from: url, customName: cleanName) {
+                    self.selectedIpaURL = cached
+                    self.selectedTab = 1
+                    self.showBanner(
+                        self.l10n.t("تم استيراد \(cached.lastPathComponent) — جاهز للتثبيت", "Imported \(cached.lastPathComponent) — ready to install"),
+                        isError: false
+                    )
+                    await self.inspectSelectedIpa()
+                }
             }
         } else if ext == "mobiledevicepairing" || ext == "plist" {
             importPairingFile(from: url)
+        } else {
+            showBanner(
+                l10n.t(
+                    "نوع الملف غير مدعوم (\(ext.isEmpty ? "غير معروف" : ".\(ext)")) — اختر ملف .ipa أو .mobiledevicepairing",
+                    "Unsupported file type (\(ext.isEmpty ? "unknown" : ".\(ext)")) — pick an .ipa or .mobiledevicepairing file"
+                ),
+                isError: true
+            )
         }
     }
 
@@ -1159,6 +1282,42 @@ final class AppStore: ObservableObject {
         UserDefaults.standard.set(idx, forKey: Self.vaultIndexKey)
     }
 
+    private func removeVaultBundleId(fileName: String) {
+        var idx = loadVaultBundleIndex()
+        if idx.removeValue(forKey: fileName) != nil {
+            UserDefaults.standard.set(idx, forKey: Self.vaultIndexKey)
+        }
+    }
+
+    func cacheIpaToVaultAsync(from sourceURL: URL, customName: String? = nil) async -> URL? {
+        let rawName = customName ?? sourceURL.lastPathComponent
+        let cleanName = rawName.lowercased().hasSuffix(".ipa") ? rawName : "\(rawName).ipa"
+        let dest = ipaVaultDirectory.appendingPathComponent(cleanName)
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                let canonSrc = sourceURL.resolvingSymlinksInPath()
+                let canonDst = dest.resolvingSymlinksInPath()
+                if canonSrc != canonDst {
+                    if FileManager.default.fileExists(atPath: dest.path) {
+                        try FileManager.default.removeItem(at: dest)
+                    }
+                    try FileManager.default.copyItem(at: sourceURL, to: dest)
+                }
+            }.value
+            scanLocalIpaVault()
+            Task {
+                let meta = await RustCoreBridge.shared.inspectIpa(path: dest.path)
+                if meta.ok, let bid = meta.bundleId, !bid.isEmpty {
+                    self.recordVaultBundleId(fileName: cleanName, bundleId: bid)
+                }
+            }
+            return dest
+        } catch {
+            showBanner("Vault cache failed: \(error.localizedDescription)", isError: true)
+            return nil
+        }
+    }
+
     func cacheIpaToVault(from sourceURL: URL, customName: String? = nil) -> URL? {
         let rawName = customName ?? sourceURL.lastPathComponent
         let cleanName = rawName.lowercased().hasSuffix(".ipa") ? rawName : "\(rawName).ipa"
@@ -1219,6 +1378,7 @@ final class AppStore: ObservableObject {
 
     func deleteVaultItem(_ item: LocalVaultItem) {
         try? FileManager.default.removeItem(atPath: item.filePath)
+        removeVaultBundleId(fileName: item.fileName)
         if selectedIpaURL?.path == item.filePath {
             selectedIpaURL = nil
             inspectedIpa = nil
@@ -1258,10 +1418,18 @@ final class AppStore: ObservableObject {
     // MARK: - Hybrid Auto Discovery (Parallel PC-First -> Zero-PC Fallback)
 
     func refreshHybridState() async {
+        refreshGeneration += 1
+        let gen = refreshGeneration
         isRefreshingShield = true
-        defer { isRefreshingShield = false }
+        defer {
+            if gen == refreshGeneration {
+                isRefreshingShield = false
+            }
+        }
         scanLocalIpaVault()
         await refreshContainerApps()
+        guard gen == refreshGeneration else { return }
+        activeRelayStreamCount = await NtfyRelayService.shared.activeStreamCount
 
         // 1. Try PC Companion First (parallel multi-interface race across LAN + Hotspot + Tailscale!)
         if modePreference != .zeroPcOnly {
@@ -1269,10 +1437,13 @@ final class AppStore: ObservableObject {
             if cfg.isValid {
                 do {
                     let (ping, activeHost) = try await companionClient.ping(config: cfg)
+                    guard gen == refreshGeneration else { return }
                     if ping.ok {
                         let resolvedPcName = ping.pcName ?? cfg.pcName
                         pcName = resolvedPcName
-                        if let lan = ping.lanIp, !lan.isEmpty { pcHost = lan }
+                        if let lan = ping.lanIp, !lan.isEmpty, lan != "127.0.0.1", lan != "::1" {
+                            pcHost = lan
+                        }
                         if let ts = ping.tailscaleIp, !ts.isEmpty { pcTailscaleHost = ts }
                         if let ips = ping.allIps, !ips.isEmpty { pcAllIps = ips }
                         savePcCompanionSettings()
@@ -1283,6 +1454,7 @@ final class AppStore: ObservableObject {
                         async let shieldTask = companionClient.fetchShield(config: freshCfg)
                         async let devicesTask = companionClient.fetchDevices(config: freshCfg)
                         let shield = try await shieldTask
+                        guard gen == refreshGeneration else { return }
                         if let devs = try? await devicesTask {
                             pcDevices = devs
                             if targetDeviceUdid.isEmpty, let first = devs.first(where: { $0.paired == true }) ?? devs.first {
@@ -1314,11 +1486,13 @@ final class AppStore: ObservableObject {
                                 lastError: a.lastError
                             )
                         }
+                        recomputeAvailableRepoUpdates()
                         Task { await hydrateMissingShieldIconsFromVault() }
                         NotificationManager.scheduleExpiryAlerts(for: apps, enabled: notificationsEnabled, lang: language)
                         return
                     }
                 } catch {
+                    guard gen == refreshGeneration else { return }
                     if modePreference == .pcOnly {
                         activeMode = .offline
                         showBanner(error.localizedDescription, isError: true)
@@ -1336,6 +1510,7 @@ final class AppStore: ObservableObject {
 
             for ip in candidates {
                 let candidateSnap = await RustCoreBridge.shared.inspectDeviceApps(pairingPath: pairingPath, deviceIp: ip)
+                guard gen == refreshGeneration else { return }
                 if candidateSnap.ok {
                     connectedSnap = candidateSnap
                     connectedIp = ip
@@ -1387,12 +1562,14 @@ final class AppStore: ObservableObject {
                         lastError: nil
                     )
                 }
+                recomputeAvailableRepoUpdates()
                 Task { await hydrateMissingShieldIconsFromVault() }
                 NotificationManager.scheduleExpiryAlerts(for: apps, enabled: notificationsEnabled, lang: language)
                 return
             }
         }
 
+        guard gen == refreshGeneration else { return }
         activeMode = .offline
         localVpnStatus = nil
     }
@@ -1415,7 +1592,7 @@ final class AppStore: ObservableObject {
 
     private func stripBase64DataUri(_ raw: String?) -> String? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        if let comma = raw.firstIndex(of: ","), raw.prefix(24).lowercased().contains("base64") {
+        if let comma = raw.firstIndex(of: ","), raw[..<comma].lowercased().contains("base64") {
             return String(raw[raw.index(after: comma)...])
         }
         return raw
@@ -1515,15 +1692,13 @@ final class AppStore: ObservableObject {
         case .pcCompanion:
             do {
                 let res = try await companionClient.refreshAll(config: currentCompanionConfig())
-                let count = res.refreshedJobs?.count ?? 0
-                if count > 0 {
+                let jobs = res.refreshedJobs ?? []
+                if !jobs.isEmpty {
                     showBanner(
-                        l10n.t("تم بدء تجديد \(count) تطبيق عبر كمبيوتر SignForge", "Started renewing \(count) app(s) via SignForge PC"),
+                        l10n.t("تم بدء تجديد \(jobs.count) تطبيق عبر كمبيوتر SignForge", "Started renewing \(jobs.count) app(s) via SignForge PC"),
                         isError: false
                     )
-                    if let firstId = res.refreshedJobs?.first {
-                        startPollingPcJob(jobId: firstId, title: l10n.renewAll)
-                    }
+                    startPollingPcJobs(jobIds: jobs, title: l10n.renewAll)
                 } else {
                     showBanner(
                         l10n.t("جميع التطبيقات سليمة ولا يوجد تطبيق مستحق للتجديد الآن", "All apps are healthy — none due for renewal right now"),
@@ -1619,13 +1794,23 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func installSelectedLocalIPAIntoContainer() {
+    func installSelectedLocalIPAIntoContainer() async {
         guard let url = selectedIpaURL else {
             showBanner(l10n.t("اختر ملف IPA أولاً", "Select an .ipa file first"), isError: true)
             return
         }
-        let cachedURL = url.path.hasPrefix(ipaVaultDirectory.path) ? url : (cacheIpaToVault(from: url) ?? url)
-        if !ContainerBridge.installLocalIpaIntoContainer(localIpaURL: cachedURL) {
+        let cachedURL: URL
+        if url.path.hasPrefix(ipaVaultDirectory.path) {
+            cachedURL = url
+        } else {
+            cachedURL = (await cacheIpaToVaultAsync(from: url)) ?? url
+        }
+        let staged = await Task.detached(priority: .userInitiated) {
+            ContainerBridge.stageLocalIpaToInbox(localIpaURL: cachedURL)
+        }.value
+        if let stagedURL = staged {
+            ContainerBridge.relaunchWithStagedInboxIpa(stagedURL)
+        } else {
             showBanner(
                 l10n.t(
                     "تثبيت الحاوية متاح داخل SignForge-AllInOne — افتح الحاوية واضغط + لإضافة الملف.",
@@ -1633,6 +1818,89 @@ final class AppStore: ObservableObject {
                 ),
                 isError: true
             )
+        }
+    }
+
+    /// Downloads an HTTPS `.ipa` directly inside SignForge with progress & cancellation, stages it into
+    /// Container `Inbox/`, and hands it cleanly to LiveContainer (never hits iOS 27 FrontBoard rejection).
+    func installUrlIntoContainer(_ downloadURLString: String, title: String) async {
+        guard ContainerBridge.isRunningInsideContainer else {
+            _ = ContainerBridge.installUrlIntoContainer(downloadURLString)
+            return
+        }
+        if hasRunningJob {
+            openJobSheet()
+            return
+        }
+        guard let dlUrl = URL(string: downloadURLString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = dlUrl.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            showBanner(l10n.t("رابط التحميل غير صالح", "Invalid download URL"), isError: true)
+            return
+        }
+
+        let opToken = UUID()
+        activeOperationToken = opToken
+        activeJob = ActiveJobState(
+            id: "container-dl",
+            title: title,
+            engineLabel: "All-in-One Container",
+            isRustJob: false,
+            status: "running",
+            stage: "download",
+            progress: 5,
+            logs: [l10n.t("جاري تحميل \(title) لتثبيته داخل الحاوية...", "Downloading \(title) for Container installation...")],
+            error: nil,
+            twoFactor: nil
+        )
+        isJobSheetPresented = true
+
+        let downloader = StreamingIpaDownloader { frac in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.activeOperationToken == opToken else { return }
+                self.activeJob?.progress = 5 + Int(frac * 85.0)
+            }
+        }
+        activeDownloader = downloader
+        defer {
+            if activeDownloader === downloader {
+                activeDownloader = nil
+            }
+        }
+
+        do {
+            let tmpUrl = try await downloader.download(from: dlUrl)
+            defer { try? FileManager.default.removeItem(at: tmpUrl) }
+            guard activeOperationToken == opToken, !Task.isCancelled else { return }
+
+            let cleanTitle = title.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+            let fileName = (cleanTitle.isEmpty ? "ContainerApp" : cleanTitle) + ".ipa"
+            guard let cached = await cacheIpaToVaultAsync(from: tmpUrl, customName: fileName) else {
+                throw URLError(.cannotCreateFile)
+            }
+            guard activeOperationToken == opToken, !Task.isCancelled else { return }
+            activeJob?.progress = 95
+            let staged = await Task.detached(priority: .userInitiated) {
+                ContainerBridge.stageLocalIpaToInbox(localIpaURL: cached)
+            }.value
+            guard activeOperationToken == opToken else { return }
+            if let stagedURL = staged {
+                activeJob?.status = "completed"
+                activeJob?.stage = "done"
+                activeJob?.progress = 100
+                isJobSheetPresented = false
+                activeJob = nil
+                ContainerBridge.relaunchWithStagedInboxIpa(stagedURL)
+            } else {
+                throw NSError(domain: "SignForgeContainer", code: 20, userInfo: [NSLocalizedDescriptionKey: "Failed to stage IPA into Container Inbox"])
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard activeOperationToken == opToken else { return }
+            activeJob?.status = "failed"
+            activeJob?.stage = "error"
+            activeJob?.error = error.localizedDescription
         }
     }
 
@@ -1650,7 +1918,12 @@ final class AppStore: ObservableObject {
             return
         }
         let pref = overrideMode ?? modePreference
-        let cachedURL = url.path.hasPrefix(ipaVaultDirectory.path) ? url : (cacheIpaToVault(from: url) ?? url)
+        let cachedURL: URL
+        if url.path.hasPrefix(ipaVaultDirectory.path) {
+            cachedURL = url
+        } else {
+            cachedURL = (await cacheIpaToVaultAsync(from: url)) ?? url
+        }
 
         let shouldUsePc: Bool
         switch pref {
@@ -1754,7 +2027,14 @@ final class AppStore: ObservableObject {
         )
 
         guard start.ok, let jobId = start.jobId else {
-            showBanner(start.error ?? "Failed to start on-device sideload job", isError: true)
+            let errMsg = start.error ?? "Failed to start on-device sideload job"
+            if replacingPlaceholder {
+                activeJob?.status = "failed"
+                activeJob?.stage = "error"
+                activeJob?.error = errMsg
+                activeJob?.logs.append("Error: \(errMsg)")
+            }
+            showBanner(errMsg, isError: true)
             return
         }
 
@@ -1807,10 +2087,12 @@ final class AppStore: ObservableObject {
         )
         isJobSheetPresented = true
 
+        var consecutiveMisses = 0
         while !Task.isCancelled {
             guard activeJob?.id == jobId else { return false }
             let env = await RustCoreBridge.shared.getJob(jobId: jobId)
             if env.ok, let snap = env.job {
+                consecutiveMisses = 0
                 let prevStatus = activeJob?.status
                 activeJob?.status = snap.status
                 activeJob?.stage = snap.stage
@@ -1824,6 +2106,14 @@ final class AppStore: ObservableObject {
                 }
                 if snap.status == "completed" { return true }
                 if snap.status == "failed" { return false }
+            } else {
+                consecutiveMisses += 1
+                if consecutiveMisses >= 25 {
+                    activeJob?.status = "failed"
+                    activeJob?.stage = "error"
+                    activeJob?.error = env.error ?? "Lost track of on-device signing job"
+                    return false
+                }
             }
             try? await Task.sleep(nanoseconds: 350_000_000)
         }
@@ -1839,10 +2129,16 @@ final class AppStore: ObservableObject {
     }
 
     private func startPollingPcJob(jobId: String, title: String) {
+        startPollingPcJobs(jobIds: [jobId], title: title)
+    }
+
+    private func startPollingPcJobs(jobIds: [String], title: String) {
+        guard let firstId = jobIds.first else { return }
         jobPollTask?.cancel()
+        let initialTitle = jobIds.count > 1 ? "[1/\(jobIds.count)] \(title)" : title
         activeJob = ActiveJobState(
-            id: jobId,
-            title: title,
+            id: firstId,
+            title: initialTitle,
             engineLabel: "SignForge PC (\(pcName))",
             isRustJob: false,
             status: "running",
@@ -1857,39 +2153,64 @@ final class AppStore: ObservableObject {
         let cfg = currentCompanionConfig()
         jobPollTask = Task { [weak self] in
             guard let self = self else { return }
-            var consecutiveErrors = 0
-            while !Task.isCancelled {
-                guard self.activeJob?.id == jobId else { break }
-                do {
-                    let dto = try await self.companionClient.fetchJob(config: cfg, jobId: jobId)
-                    consecutiveErrors = 0
-                    let lines = (dto.logs ?? []).map { $0.msg }
-                    self.activeJob?.status = dto.status
-                    self.activeJob?.stage = dto.stage
-                    self.activeJob?.progress = dto.progress
-                    self.activeJob?.logs = lines
-                    self.activeJob?.error = dto.error
-
-                    if dto.status == "completed" || dto.status == "failed" {
-                        if dto.status == "completed" {
-                            await self.refreshHybridState()
-                        }
-                        break
-                    }
-                } catch {
-                    consecutiveErrors += 1
-                    self.activeJob?.logs.append("Poll warning (\(consecutiveErrors)/20): \(error.localizedDescription)")
-                    if consecutiveErrors >= 20 {
-                        self.activeJob?.status = "failed"
-                        self.activeJob?.stage = "error"
-                        self.activeJob?.error = self.l10n.t(
-                            "انقطع الاتصال بكمبيوتر SignForge أثناء متابعة العملية: \(error.localizedDescription)",
-                            "Lost connection to SignForge PC while tracking job: \(error.localizedDescription)"
-                        )
-                        break
-                    }
+            var anyCompleted = false
+            for (idx, jobId) in jobIds.enumerated() {
+                if Task.isCancelled { break }
+                if idx > 0 {
+                    self.activeJob = ActiveJobState(
+                        id: jobId,
+                        title: "[\(idx + 1)/\(jobIds.count)] \(title)",
+                        engineLabel: "SignForge PC (\(self.pcName))",
+                        isRustJob: false,
+                        status: "running",
+                        stage: "inspect",
+                        progress: 10,
+                        logs: [],
+                        error: nil,
+                        twoFactor: nil
+                    )
                 }
-                try? await Task.sleep(nanoseconds: 700_000_000)
+                var consecutiveErrors = 0
+                while !Task.isCancelled {
+                    guard self.activeJob?.id == jobId else { return }
+                    do {
+                        let dto = try await self.companionClient.fetchJob(config: cfg, jobId: jobId)
+                        consecutiveErrors = 0
+                        let lines = (dto.logs ?? []).map { $0.msg }
+                        self.activeJob?.status = dto.status
+                        self.activeJob?.stage = dto.stage
+                        self.activeJob?.progress = dto.progress
+                        self.activeJob?.logs = lines
+                        self.activeJob?.error = dto.error
+
+                        if dto.status == "completed" {
+                            anyCompleted = true
+                            break
+                        }
+                        if dto.status == "failed" {
+                            if anyCompleted {
+                                await self.refreshHybridState()
+                            }
+                            return
+                        }
+                    } catch {
+                        consecutiveErrors += 1
+                        self.activeJob?.logs.append("Poll warning (\(consecutiveErrors)/20): \(error.localizedDescription)")
+                        if consecutiveErrors >= 20 {
+                            self.activeJob?.status = "failed"
+                            self.activeJob?.stage = "error"
+                            self.activeJob?.error = self.l10n.t(
+                                "انقطع الاتصال بكمبيوتر SignForge أثناء متابعة العملية: \(error.localizedDescription)",
+                                "Lost connection to SignForge PC while tracking job: \(error.localizedDescription)"
+                            )
+                            return
+                        }
+                    }
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                }
+            }
+            if anyCompleted && !Task.isCancelled {
+                await self.refreshHybridState()
             }
         }
     }
@@ -1997,6 +2318,7 @@ final class AppStore: ObservableObject {
         sources.removeAll { $0.id == rec.id }
         repoAppsBySource.removeValue(forKey: rec.id)
         persistSources()
+        recomputeAvailableRepoUpdates()
     }
 
     func refreshAllSources() async {
@@ -2010,6 +2332,7 @@ final class AppStore: ObservableObject {
                 }
             }
         }
+        recomputeAvailableRepoUpdates()
     }
 
     private func fetchSingleSource(_ rec: RepoSourceRecord) async {
@@ -2028,6 +2351,7 @@ final class AppStore: ObservableObject {
                 persistSources()
             }
             repoAppsBySource[rec.id] = (payload.apps ?? []).filter { $0.effectiveDownloadURL != nil }
+            recomputeAvailableRepoUpdates()
         } catch {
             // Keep existing cached entries if a remote source is temporarily offline
         }
@@ -2057,6 +2381,8 @@ final class AppStore: ObservableObject {
                 udid = pcDevices.first(where: { $0.paired == true })?.udid ?? pcDevices.first?.udid ?? ""
             }
             if !udid.isEmpty {
+                let opToken = UUID()
+                activeOperationToken = opToken
                 activeJob = ActiveJobState(
                     id: "repo-pc",
                     title: app.name,
@@ -2077,9 +2403,11 @@ final class AppStore: ObservableObject {
                         filename: safeFile,
                         deviceUdid: udid
                     )
+                    guard activeOperationToken == opToken else { return }
                     startPollingPcJob(jobId: job.id, title: app.name)
                     return
                 } catch {
+                    guard activeOperationToken == opToken else { return }
                     activeJob?.status = "failed"
                     activeJob?.stage = "error"
                     activeJob?.error = error.localizedDescription
@@ -2088,6 +2416,8 @@ final class AppStore: ObservableObject {
             }
         }
 
+        let opToken = UUID()
+        activeOperationToken = opToken
         activeJob = ActiveJobState(
             id: "repo-dl",
             title: app.name,
@@ -2095,24 +2425,39 @@ final class AppStore: ObservableObject {
             isRustJob: false,
             status: "running",
             stage: "download",
-            progress: 12,
+            progress: 8,
             logs: [l10n.t("جاري تحميل \(app.name) إلى خزنة الآيفون...", "Downloading \(app.name) into on-device IPA Vault...")],
             error: nil,
             twoFactor: nil
         )
         isJobSheetPresented = true
 
-        do {
-            let (tmpUrl, response) = try await URLSession.shared.download(from: dlUrl)
-            defer { try? FileManager.default.removeItem(at: tmpUrl) }
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                throw URLError(.badServerResponse)
+        let downloader = StreamingIpaDownloader { frac in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.activeOperationToken == opToken else { return }
+                self.activeJob?.progress = 8 + Int(frac * 35.0)
             }
-            guard let cached = cacheIpaToVault(from: tmpUrl, customName: safeFile) else {
+        }
+        activeDownloader = downloader
+        defer {
+            if activeDownloader === downloader {
+                activeDownloader = nil
+            }
+        }
+
+        do {
+            let tmpUrl = try await downloader.download(from: dlUrl)
+            defer { try? FileManager.default.removeItem(at: tmpUrl) }
+            guard activeOperationToken == opToken, !Task.isCancelled else { return }
+            guard let cached = await cacheIpaToVaultAsync(from: tmpUrl, customName: safeFile) else {
                 throw URLError(.cannotCreateFile)
             }
+            guard activeOperationToken == opToken, !Task.isCancelled else { return }
             await startZeroPcSideload(ipaPath: cached.path, title: app.name, replacingPlaceholder: true)
+        } catch is CancellationError {
+            return
         } catch {
+            guard activeOperationToken == opToken else { return }
             activeJob?.status = "failed"
             activeJob?.stage = "error"
             activeJob?.error = error.localizedDescription
@@ -2195,7 +2540,7 @@ final class AppStore: ObservableObject {
         return false
     }
 
-    var availableRepoUpdates: [SmartRepoUpdate] {
+    private func recomputeAvailableRepoUpdates() {
         var latestByNormBid: [String: (AltStoreRepoApp, String)] = [:]
         for src in sources {
             for app in (repoAppsBySource[src.id] ?? []) {
@@ -2247,7 +2592,7 @@ final class AppStore: ObservableObject {
                 ))
             }
         }
-        return updates
+        availableRepoUpdates = updates
     }
 
     func stageIncomingTweakFile(_ sourceUrl: URL) -> URL? {
@@ -2262,6 +2607,11 @@ final class AppStore: ObservableObject {
         let stageDir = documentsDirectory.appendingPathComponent("Tweaks_Stage", isDirectory: true)
         try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
         let dst = stageDir.appendingPathComponent(fname)
+        let canonSrc = sourceUrl.resolvingSymlinksInPath()
+        let canonDst = dst.resolvingSymlinksInPath()
+        if canonSrc == canonDst {
+            return dst
+        }
         try? FileManager.default.removeItem(at: dst)
         do {
             try FileManager.default.copyItem(at: sourceUrl, to: dst)
@@ -2282,7 +2632,7 @@ final class AppStore: ObservableObject {
         defer { isEnablingJitBundleId = nil }
         let res = await RustCoreBridge.shared.enableJit(
             pairingPath: cleanPairing,
-            deviceIp: localVpnIp,
+            deviceIp: normalizedLocalVpnIp,
             bundleId: bundleId
         )
         if res.ok {
@@ -2308,9 +2658,25 @@ final class AppStore: ObservableObject {
         req.setValue("SignForgeMobile/\(AppMetadata.appVersion)", forHTTPHeaderField: "User-Agent")
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let tag = obj["tag_name"] as? String else { return }
+            guard let http = resp as? HTTPURLResponse else {
+                showBanner(l10n.t("استجابة غير صالحة من GitHub", "Invalid response from GitHub"), isError: true)
+                return
+            }
+            guard (200...299).contains(http.statusCode) else {
+                showBanner(
+                    l10n.t(
+                        "تعذر فحص التحديثات من GitHub (HTTP \(http.statusCode))",
+                        "GitHub update check failed (HTTP \(http.statusCode))"
+                    ),
+                    isError: true
+                )
+                return
+            }
+            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = obj["tag_name"] as? String else {
+                showBanner(l10n.t("تعذر قراءة بيانات الإصدار من GitHub", "Could not parse GitHub release metadata"), isError: true)
+                return
+            }
             let cleanLatest = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
             latestReleaseTag = cleanLatest
             latestReleaseUrl = (obj["html_url"] as? String) ?? "https://github.com/mostafaelzanaty865-max/SignForge/releases/latest"

@@ -13,6 +13,7 @@ import {
   Wifi,
 } from 'lucide-react'
 import { api } from '../api'
+import { copyText } from '../clipboard'
 import { formatCountdown, getCopy } from '../i18n'
 import type { DeviceAppsResponse, DeviceInfo, Lang } from '../types'
 
@@ -20,10 +21,17 @@ interface DevicesViewProps {
   lang: Lang
   devices: DeviceInfo[]
   onRefreshDevices: () => Promise<void>
+  onAppUninstalled?: () => Promise<void>
 }
 
-export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProps) {
+export function DevicesView({
+  lang,
+  devices,
+  onRefreshDevices,
+  onAppUninstalled,
+}: DevicesViewProps) {
   const t = getCopy(lang)
+  const isAr = lang === 'ar'
   const [selectedUdid, setSelectedUdid] = useState<string>('')
   const [appsData, setAppsData] = useState<DeviceAppsResponse | null>(null)
   const [loadingApps, setLoadingApps] = useState(false)
@@ -33,6 +41,7 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
   const [filterSideloaded, setFilterSideloaded] = useState(true)
   const [copied, setCopied] = useState(false)
   const [pairingPath, setPairingPath] = useState<string | null>(null)
+  const [pairingUsbWarn, setPairingUsbWarn] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [busyActions, setBusyActions] = useState<Set<string>>(() => new Set())
   const [confirmUninstall, setConfirmUninstall] = useState<string | null>(null)
@@ -58,6 +67,7 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
   // Reset per-device transient state when switching between connected iPhones
   useEffect(() => {
     setPairingPath(null)
+    setPairingUsbWarn(false)
     setActionError(null)
     setConfirmUninstall(null)
   }, [activeDevice?.udid])
@@ -102,7 +112,8 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
   }
 
   async function handlePairDevice(udid: string) {
-    setActionBusy('pair', true)
+    const key = `pair:${udid}`
+    setActionBusy(key, true)
     setActionError(null)
     try {
       await api.pairDevice(udid)
@@ -113,30 +124,34 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
         setActionError(err instanceof Error ? err.message : String(err))
       }
     } finally {
-      setActionBusy('pair', false)
+      setActionBusy(key, false)
     }
   }
 
   async function handleExportPairing(udid: string) {
-    setActionBusy('pairing', true)
+    const key = `pairing:${udid}`
+    setActionBusy(key, true)
     setPairingPath(null)
+    setPairingUsbWarn(false)
     setActionError(null)
     try {
       const res = await api.exportPairing(udid)
       if (activeUdidRef.current === udid) {
         setPairingPath(res.file_path)
+        setPairingUsbWarn(Boolean(res.requires_usb_for_rppairing))
       }
     } catch (err) {
       if (activeUdidRef.current === udid) {
         setActionError(err instanceof Error ? err.message : String(err))
       }
     } finally {
-      setActionBusy('pairing', false)
+      setActionBusy(key, false)
     }
   }
 
   async function handleEnableWifi(udid: string) {
-    setActionBusy('wifi', true)
+    const key = `wifi:${udid}`
+    setActionBusy(key, true)
     setActionError(null)
     try {
       await api.enableWifiSync(udid, true)
@@ -146,7 +161,7 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
         setActionError(err instanceof Error ? err.message : String(err))
       }
     } finally {
-      setActionBusy('wifi', false)
+      setActionBusy(key, false)
     }
   }
 
@@ -163,6 +178,7 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
       if (activeUdidRef.current === udid) {
         setAppsData(res)
       }
+      onAppUninstalled?.().catch(() => {})
     } catch (err) {
       if (activeUdidRef.current === udid) {
         setActionError(err instanceof Error ? err.message : String(err))
@@ -173,29 +189,7 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
   }
 
   async function handleCopyUdid(udid: string) {
-    let ok = false
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(udid)
-        ok = true
-      }
-    } catch {
-      ok = false
-    }
-    if (!ok) {
-      try {
-        const ta = document.createElement('textarea')
-        ta.value = udid
-        ta.style.position = 'fixed'
-        ta.style.opacity = '0'
-        document.body.appendChild(ta)
-        ta.select()
-        ok = document.execCommand('copy')
-        document.body.removeChild(ta)
-      } catch {
-        ok = false
-      }
-    }
+    const ok = await copyText(udid)
     if (ok) {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1800)
@@ -299,34 +293,34 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
                 {!activeDevice.paired ? (
                   <button
                     type="button"
-                    disabled={isActionBusy('pair')}
+                    disabled={isActionBusy(`pair:${activeDevice.udid}`)}
                     onClick={() => handlePairDevice(activeDevice.udid)}
                     className="sf-btn-primary h-9 px-4 text-[13px] flex items-center gap-2 cursor-pointer"
                   >
                     <Link2 size={15} strokeWidth={1.5} />
-                    <span>{isActionBusy('pair') ? '...' : t.pairDeviceBtn}</span>
+                    <span>{isActionBusy(`pair:${activeDevice.udid}`) ? '...' : t.pairDeviceBtn}</span>
                   </button>
                 ) : (
                   <>
                     {!activeDevice.wifi_sync_enabled && (
                       <button
                         type="button"
-                        disabled={isActionBusy('wifi')}
+                        disabled={isActionBusy(`wifi:${activeDevice.udid}`)}
                         onClick={() => handleEnableWifi(activeDevice.udid)}
                         className="sf-btn-secondary h-9 px-3.5 text-[13px] flex items-center gap-2 cursor-pointer"
                       >
                         <Wifi size={15} strokeWidth={1.5} />
-                        <span>{isActionBusy('wifi') ? '...' : t.enableWifiSync}</span>
+                        <span>{isActionBusy(`wifi:${activeDevice.udid}`) ? '...' : t.enableWifiSync}</span>
                       </button>
                     )}
                     <button
                       type="button"
-                      disabled={isActionBusy('pairing')}
+                      disabled={isActionBusy(`pairing:${activeDevice.udid}`)}
                       onClick={() => handleExportPairing(activeDevice.udid)}
                       className="sf-btn-primary h-9 px-3.5 text-[13px] flex items-center gap-2 cursor-pointer"
                     >
                       <FileKey2 size={15} strokeWidth={1.5} />
-                      <span>{isActionBusy('pairing') ? '...' : t.exportPairing}</span>
+                      <span>{isActionBusy(`pairing:${activeDevice.udid}`) ? '...' : t.exportPairing}</span>
                     </button>
                   </>
                 )}
@@ -416,6 +410,14 @@ export function DevicesView({ lang, devices, onRefreshDevices }: DevicesViewProp
                 className="mt-4 p-3 rounded-[8px] bg-[#141415] border border-[rgba(237,237,237,0.1)] text-[12px] font-mono-tabular text-[#4cc38a] break-all"
               >
                 {pairingPath}
+              </div>
+            )}
+
+            {pairingUsbWarn && (
+              <div className="mt-2 p-3 rounded-[8px] bg-[#e0a243]/10 border border-[#e0a243]/30 text-[12px] text-[#e0a243]">
+                {isAr
+                  ? 'ملاحظة iOS 17.4–27: تم التصدير عبر Wi-Fi بدون مفاتيح RemotePairing. وصّل الآيفون بكابل USB مرة واحدة وأعد التصدير لدعم LocalDevVPN وJIT بالكامل.'
+                  : 'iOS 17.4–27 note: exported over Wi-Fi without RemotePairing keys. Connect via USB once and re-export for full LocalDevVPN & JIT support.'}
               </div>
             )}
 

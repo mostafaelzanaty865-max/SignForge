@@ -1,27 +1,14 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SignForge",
-  "version": "2.0.3",
+  "version": "2.1.0",
   "identifier": "com.signforge.desktop",
   "build": {
     "frontendDist": "../frontend/dist",
     "devUrl": "http://127.0.0.1:5173"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "SignForge",
-        "url": "http://127.0.0.1:18420",
-        "width": 1320,
-        "height": 840,
-        "minWidth": 1024,
-        "minHeight": 680,
-        "resizable": true,
-        "center": true,
-        "dragDropEnabled": false
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }

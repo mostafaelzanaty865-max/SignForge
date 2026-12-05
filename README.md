@@ -18,7 +18,7 @@
 
 ## Screenshots
 
-### Native iOS App (`SignForge-AllInOne` v2.0.0 — iOS 15–27)
+### Native iOS App (`SignForge-AllInOne` v2.1.0 — iOS 15–27)
 
 | 7-Day Shield & LiveProcess Multi-App (EN) | 3-Tier Zero-Delay Container Alerts (EN) |
 | :---: | :---: |
@@ -28,7 +28,7 @@
 | :---: | :---: |
 | <img src="docs/screenshots/ios-settings-en.png" alt="SignForge iOS System Doctor and Anisette v3 Benchmark" width="310" /> | <img src="docs/screenshots/ios-shield-ar.png" alt="SignForge iOS Arabic RTL Renewal Shield" width="310" /> |
 
-### Cross-Platform Desktop Studio (v2.0.0 — Windows / macOS / Linux)
+### Cross-Platform Desktop Studio (v2.1.0 — Windows / macOS / Linux)
 
 | 7-Day Renewal Shield (EN) | Open-Source Repos & 1-Tap JIT + Auto-DDI |
 | :---: | :---: |
@@ -40,11 +40,11 @@
 
 ---
 
-## What Makes SignForge v2.0 Different?
+## What Makes SignForge v2.1 Different?
 
-Most iOS sideloading tools force you to choose between closed-source desktop utilities or juggling multiple fragile apps on your iPhone. **SignForge v2.0** unifies **five tightly integrated surfaces** — **Cross-Platform Desktop (`Windows`, `macOS`, `Linux` — `Tauri v2` + `React 19` + `FastAPI`)**, **Standalone Pure-Rust CLI (`signforge-cli`)**, **Native iOS (`SwiftUI`)**, **Pure-Rust On-Device Core (`mobile-core` FFI)**, and the **`SignForge-AllInOne` Unlimited Container (`LiveContainer` + `LiveProcess.appex`)** — with first-class **Arabic (RTL)** and **English (LTR)** UX:
+Most iOS sideloading tools force you to choose between closed-source desktop utilities or juggling multiple fragile apps on your iPhone. **SignForge v2.1** unifies **five tightly integrated surfaces** — **Cross-Platform Desktop (`Windows`, `macOS`, `Linux` — `Tauri v2` + `React 19` + `FastAPI`)**, **Standalone Pure-Rust CLI (`signforge-cli`)**, **Native iOS (`SwiftUI`)**, **Pure-Rust On-Device Core (`mobile-core` FFI)**, and the **`SignForge-AllInOne` Unlimited Container (`LiveContainer` + `LiveProcess.appex`)** — with first-class **Arabic (RTL)** and **English (LTR)** UX:
 
-| Capability | SignForge v2.0 | Sideloadly | AltServer | SideStore + LC | iloader |
+| Capability | SignForge v2.1 | Sideloadly | AltServer | SideStore + LC | iloader |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **100% Open Source (GPL-3.0) + Windows / macOS / Linux + Pure-Rust CLI** | Yes | No | Partial | Yes | Yes |
 | **Built-In `.dylib` / `.deb` (`gz`/`xz`/`lzma`/`zst`) Mach-O Tweak Injector** | Yes (PC + iOS + CLI) | PC Only | No | No | No |
@@ -89,11 +89,11 @@ Free Apple IDs cannot hold Apple remote APNs push certificates, so SignForge pro
   - **Tri-State App Group Preservation:** Inspects live installed entitlements on iPhone before provisioning so apps like **AyuGram / Telegram** (installed without App Groups on `/Library/AppGroupFallback`) **never lose their chats or login state** during renewal.
   - **AltStore / SideStore JSON Repo Store**, **On-Device IPA Studio & App Cloner**, **Concurrent Anisette v3 Speed Benchmarker**, **Apple Shortcuts (`AppIntents`)**, and **`BGAppRefreshTask`**.
 
-### 4. Windows Desktop Studio (`Tauri v2` + `React 19` + `FastAPI`)
+### 4. Cross-Platform Desktop Studio (`Tauri v2` + `React 19` + `FastAPI`)
 - **2-Step Native Cryptographic Signing (`rcodesign`):** Signs nested `.appex` extensions (like `PlugIns/LiveProcess.appex`) individually first and passes `--exclude` on the parent pass so **both Slot 5 XML and Slot 7 DER entitlements** are freshly sealed with the Apple WWDR G3 chain and verified cryptographically before installation (fixing an upstream `rcodesign 0.29.0` nested DER bug that caused `0xe8008015` on iOS 15–27).
-- **Exclusive Per-PC Private Anisette v3 + LockoutGuard:** Provisions a persistent per-PC ADI identity in `%LOCALAPPDATA%\SignForge\anisette_v3.json` with a 60-second anti-lockout cooldown on risky Apple error codes.
-- **7-Day Wi-Fi Tray Shield:** Discovers paired iPhones directly over LAN Wi-Fi (`_apple-mobdev2._tcp` mDNS + TCP 62078 Lockdown), syncs live `misagent` expiration dates, and renews silently in the background.
-- **System Doctor:** Instant diagnostics covering `rcodesign`, Apple Root/WWDR G3 certs, Private Anisette v3 identity, `usbmuxd`, Apple Mobile Device drivers, USB PnP interfaces, and live Anisette mirror latencies.
+- **Exclusive Per-PC Private Anisette v3 + LockoutGuard:** Provisions a persistent per-PC ADI identity in `%LOCALAPPDATA%\SignForge\anisette_v3.json` (Windows), `~/Library/Application Support/SignForge/` (macOS), or `~/.local/share/signforge/` (Linux) with a 60-second anti-lockout cooldown on risky Apple error codes.
+- **7-Day Wi-Fi Tray Shield:** Discovers paired iPhones directly over LAN Wi-Fi (`_apple-mobdev2._tcp` mDNS + TCP 62078 Lockdown), syncs live `misagent` expiration dates + `SpringBoard` app icons, and renews silently in the background.
+- **System Doctor:** Instant cross-platform diagnostics covering `rcodesign`, Apple Root/WWDR G3 certs, Private Anisette v3 identity, `usbmuxd`, Apple Mobile Device drivers, USB interfaces, and live Anisette mirror latencies.
 
 ---
 
@@ -101,19 +101,19 @@ Free Apple IDs cannot hold Apple remote APNs push certificates, so SignForge pro
 
 ```mermaid
 flowchart TB
-    subgraph PC["Windows Desktop Studio (x64)"]
+    subgraph PC["Cross-Platform Desktop Studio (Windows / macOS / Linux)"]
         UI["Tauri v2 Native Shell + System Tray\nReact 19 · Tailwind v4 · AR RTL / EN LTR"]
-        API["Local FastAPI Engine (127.0.0.1:18420)\nOrigin/Host Guard · Graceful Shutdown"]
+        API["Local FastAPI Engine (127.0.0.1:18420)\nOrigin/Host/CSP Guard · Graceful Shutdown"]
         SIGN["2-Step Native Rust Signer (rcodesign)\nFresh Slot 5 XML + Slot 7 DER · WWDR G3"]
         GSA["Apple GrandSlam SRP-6a + Dev Portal\nPrivate Anisette v3 · LockoutGuard"]
         DEV["pymobiledevice3\nLockdown · RPPairing Ed25519 · HouseArrest · Misagent"]
-        VAULT["Local Vault (%LOCALAPPDATA%\\SignForge)\nSQLite WAL · Windows DPAPI"]
+        VAULT["Local Vault (DPAPI / AES-256-GCM)\nSQLite WAL · Encrypted .sfbak Backups"]
         COMP["Opt-In Companion Bridge (:18421)\nBearer Auth · LAN / Tailscale · Patch Allowlist"]
     end
 
     subgraph IOS["SignForge-AllInOne on iPhone (iOS 15–27)"]
         SWIFT["SignForge Mobile (SwiftUI)\nLaunchpad · IPA Studio · Repo Store · 3-Tier Alerts"]
-        CORE["Pure-Rust mobile-core (Static FFI)\nisideload · idevice · apple-codesign-quick · CgBI"]
+        CORE["Pure-Rust mobile-core (Static FFI + CLI)\nisideload · idevice · apple-codesign-quick · CgBI"]
         LC["LiveContainer + PlugIns/LiveProcess.appex\nUnlimited Native Apps · Simultaneous Multitask · JIT-less ZSign"]
         NOTIF["3-Tier Zero-Delay Notification Engine\nTier 1 TweakLoader · Tier 2 Live SSE · Tier 3 ntfy APNs"]
     end
@@ -125,8 +125,8 @@ flowchart TB
     API --> VAULT
     API <--> COMP
 
-    COMP <-->|Wi-Fi / Tailscale HTTPS-ready LAN| SWIFT
-    DEV -->|USB / Direct Wi-Fi Install + Auto-Push| LC
+    COMP <-->|Wi-Fi / Tailscale LAN| SWIFT
+    DEV -->|USB / Direct Wi-Fi Install + Auto-Vault Sync| LC
     SWIFT <-->|C FFI| CORE
     SWIFT <-->|App Group + Launch URLs| LC
     SWIFT <--> NOTIF
@@ -139,18 +139,19 @@ flowchart TB
 
 ```text
 signforge/
-├── backend/                # FastAPI signing & device engine (Python 3.12, pymobiledevice3, SRP-6a, 28 pytest tests)
-│   ├── api/                # REST + WebSocket routes (origin/host-locked)
-│   ├── core/               # apple_gsa, signer, pipeline, ipa_studio, device_manager, auto_refresh, companion, db, vault
-│   └── tests/              # Comprehensive unit & synthetic Mach-O cryptographic test suite
+├── backend/                # FastAPI signing & device engine (Python 3.12, pymobiledevice3, SRP-6a, 36 pytest tests)
+│   ├── api/                # REST + WebSocket routes (origin/host/CSP-locked)
+│   ├── core/               # apple_gsa, signer, pipeline, ipa_studio, macho_injector, jit_enabler, device_manager, auto_refresh, companion, backup_vault, repo_directory, db, vault
+│   └── tests/              # Comprehensive unit, security & synthetic Mach-O cryptographic test suite
 ├── frontend/               # React 19 + TypeScript + Tailwind v4 desktop UI (Dark Graphite AR RTL / EN LTR)
-├── src-tauri/              # Tauri v2 native Windows desktop shell, system tray, Job Object & graceful shutdown
-├── mobile-core/            # Pure-Rust iOS static library (libsignforge_core.a) for Zero-PC signing, CgBI & IPA patching
+├── src-tauri/              # Tauri v2 cross-platform desktop shell, instant splash, tray icon, Job Object & graceful shutdown
+├── mobile-core/            # Pure-Rust iOS static library (libsignforge_core.a) + standalone CLI (signforge-cli) (11 tests)
 ├── ios/                    # Native SwiftUI SignForge Mobile app + XcodeGen project.yml
 │   └── SignForgeMobile/    # Core (AppStore, ContainerBridge, NotificationManager, RustCoreBridge) & Views
+├── packaging/              # Windows Package Manager (winget) & Homebrew Cask manifests
 ├── scripts/                # Portable Windows x64 release bundler (build-release.ps1)
 ├── docs/                   # User guides (Multitask & Zero-Delay Notifications) and UI screenshots
-├── .github/workflows/      # Automated Windows CI/Release (ci-release.yml) & macOS iOS/All-in-One builds (ios-build.yml)
+├── .github/workflows/      # Cross-platform CI/Release (ci-release.yml) & macOS iOS/All-in-One builds (ios-build.yml)
 └── codemagic.yaml          # Fast Apple Silicon M2 iOS build workflow
 ```
 
@@ -160,9 +161,9 @@ signforge/
 
 ### Option 1: Ready-to-Use Releases (Windows + macOS + Linux + CLI + iPhone)
 1. **Install Apple Drivers on Windows:** Install Apple's 64-bit iTunes drivers from [apple.com/itunes/download/win64](https://www.apple.com/itunes/download/win64) *(recommended for full Bonjour + Wi-Fi discovery; Microsoft Store **Apple Devices** also works)*.
-2. **Download Release v2.0.0** from [**GitHub Releases**](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest):
-   - **`SignForge-v2.0.0-Windows-x64-Portable.zip`** / **`macOS-arm64-Portable.tar.gz`** / **`Linux-x64-Portable.tar.gz`** — extract and run *(no Python or Rust needed)*.
-   - **`SignForge-CLI-v2.0.0-*`** — Standalone zero-dependency Pure-Rust CLI (`inspect`, `inject`, `patch`, `anisette-bench`, `jit`).
+2. **Download Release v2.1.0** from [**GitHub Releases**](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest):
+   - **`SignForge-v2.1.0-Windows-x64-Portable.zip`** / **`macOS-arm64-Portable.tar.gz`** / **`Linux-x64-Portable.tar.gz`** — extract and run *(no Python or Rust needed)*.
+   - **`SignForge-CLI-v2.1.0-*`** — Standalone zero-dependency Pure-Rust CLI (`inspect`, `inject`, `patch`, `anisette-bench`, `jit`).
    - **`SignForge-AllInOne.ipa`** — *(Recommended)* SignForge Mobile + Unlimited Multi-App Container (`LiveProcess.appex`) in **1 Apple ID slot**.
    - **`SignForge-iOS.ipa`** — Standalone SignForge Mobile app (without Container).
 3. **Install on iPhone:** Drop `SignForge-AllInOne.ipa` (or any standalone `.ipa`) into SignForge Desktop → click **Sign & Install**. SignForge signs `PlugIns/LiveProcess.appex`, registers your App Group, arms JIT-less ZSign, pushes your Zero-PC pairing file + Companion token, **and automatically syncs every installed `.ipa` into your iPhone's `IPA_Vault`** so Zero-PC `"Renew All"` works on Day 1!
@@ -175,7 +176,10 @@ signforge/
 signforge-cli inspect ./MyApp.ipa
 
 # Inject .dylib / .deb (gz, xz, lzma, zst) directly into an IPA (zero macOS/Python needed)
-signforge-cli inject ./MyApp.ipa ./Output.ipa ./MyTweak.deb
+signforge-cli inject ./MyApp.ipa ./MyTweak.deb ./Output.ipa
+
+# Patch metadata / clone bundle ID / inject tweaks in one command
+signforge-cli patch ./MyApp.ipa ./Output.ipa --bundle-id com.example.clone --file-sharing --tweak ./MyTweak.deb
 
 # Benchmark Anisette v3 mirrors concurrently
 signforge-cli anisette-bench
@@ -186,45 +190,43 @@ signforge-cli jit ./device.mobiledevicepairing 192.168.1.241 com.utmapp.UTM
 
 ### Option 3: Build & Run From Source (Developers)
 
-**Prerequisites (Windows / macOS / Linux):** Python 3.12+ (`uv`), Node.js 22+, Rust (`cargo`), and Apple Mobile Device drivers (on Windows).
+**Prerequisites (Windows / macOS / Linux):** Python 3.12+ (`uv`), Node.js 22+, Rust (`cargo`), and Apple Mobile Device drivers (on Windows) or `usbmuxd` (on Linux).
 
 ```powershell
-# One-command developer setup (backend deps, frontend build, rcodesign.exe)
+# Windows one-command setup & launch
 .\install.ps1
-
-# Launch SignForge
 .\start-signforge.ps1
+
+# Build self-contained portable Windows x64 release ZIP locally
+.\scripts\build-release.ps1 -Version 2.1.0
 ```
 
-Build the self-contained portable Windows x64 release ZIP locally:
-
-```powershell
-.\scripts\build-release.ps1 -Version 2.0.0
+```bash
+# macOS / Linux developer setup & run
+(cd backend && uv sync --dev --locked)
+(cd frontend && npm ci && npm run build)
+cargo install apple-codesign --version 0.29.0 --root bin
+(cd src-tauri && cargo run)
 ```
 
 ---
 
 ## Running Tests & Verification
 
-SignForge ships automated test suites across all stacks:
+SignForge ships **47 automated tests** across all stacks:
 
-```powershell
-# 1. PC Backend unit, security, LiveProcess, tweak injector, JIT & crypto tests (34 tests)
-cd backend
-uv run pytest tests/ -v
+```bash
+# 1. PC Backend unit, security, LiveProcess, tweak injector, JIT & crypto tests (36 tests)
+cd backend && uv run pytest tests/ -v
 
-# 2. Pure-Rust iOS mobile-core + signforge-cli tests (8 tests)
-cd ..\mobile-core
-cargo test -- --nocapture
-cargo run --bin signforge-cli -- version
+# 2. Pure-Rust iOS mobile-core + signforge-cli tests (11 tests)
+cd ../mobile-core && cargo test -- --nocapture && cargo run --bin signforge-cli -- version
 
 # 3. Frontend TypeScript strict check + Vite production bundle
-cd ..\frontend
-npm run build
+cd ../frontend && npm run build
 
 # 4. Native Tauri v2 desktop shell check
-cd ..\src-tauri
-cargo check
+cd ../src-tauri && cargo check
 ```
 
 > iOS binaries (`SignForge-iOS.ipa` and `SignForge-AllInOne.ipa`) are compiled automatically on macOS via GitHub Actions ([`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml)) or Codemagic ([`codemagic.yaml`](codemagic.yaml)) with SHA-256-pinned `dylibify` and automated `MH_DYLIB` + `PlugIns/LiveProcess.appex` smoke checks.
@@ -233,11 +235,11 @@ cargo check
 
 ## Security & Privacy
 
-- All PC credentials, SQLite WAL state, and private Anisette v3 identities remain strictly local inside `%LOCALAPPDATA%\SignForge` encrypted with **Windows DPAPI**.
+- All PC credentials, SQLite WAL state, and private Anisette v3 identities remain strictly local, encrypted with **Windows DPAPI** (on Windows) or a `0o600` per-machine **AES-256-GCM** key (on macOS/Linux).
 - All iOS credentials (Apple ID password, Companion token, private `ntfy` Bearer tokens) are stored atomically in **iOS Hardware Keychain** (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
-- Local API binds exclusively to `127.0.0.1:18420` with strict Origin/Host/WebSocket validation, SSRF `ip.is_global` guards, and an explicit Companion patch allowlist.
+- Local API binds exclusively to `127.0.0.1:18420` with strict Origin/Host/WebSocket/CSP guards, SSRF `ip.is_global` redirect validation hooks, and an explicit Companion patch allowlist.
 - Always prefer a secondary Apple ID when sideloading with a free Personal Team account.
-- Read [SECURITY.md](SECURITY.md) for the full 4-stack security model.
+- Read [SECURITY.md](SECURITY.md) for the full 5-surface security model.
 
 ---
 

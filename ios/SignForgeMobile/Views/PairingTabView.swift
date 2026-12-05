@@ -10,6 +10,9 @@ struct PairingTabView: View {
     @State private var showPairingPicker = false
     @State private var manualPairingUri: String = ""
     @State private var copiedField: String? = nil
+    @State private var isTestingPc: Bool = false
+    @State private var isPullingPairing: Bool = false
+    @State private var isTestingVpn: Bool = false
 
     var body: some View {
         let l10n = store.l10n
@@ -66,19 +69,39 @@ struct PairingTabView: View {
                             HStack(spacing: 12) {
                                 Button {
                                     store.savePcCompanionSettings()
-                                    Task { await store.refreshHybridState() }
+                                    isTestingPc = true
+                                    Task {
+                                        await store.refreshHybridState()
+                                        isTestingPc = false
+                                    }
                                 } label: {
-                                    Text(l10n.testPcBtn)
+                                    HStack(spacing: 6) {
+                                        if isTestingPc {
+                                            ProgressView().tint(SFTheme.textPrimary).scaleEffect(0.8)
+                                        }
+                                        Text(l10n.testPcBtn)
+                                    }
                                 }
                                 .buttonStyle(SFSecondaryButtonStyle(height: 44))
+                                .disabled(isTestingPc)
 
                                 Button {
                                     store.savePcCompanionSettings()
-                                    Task { await store.pullPairingFileFromPC() }
+                                    isPullingPairing = true
+                                    Task {
+                                        await store.pullPairingFileFromPC()
+                                        isPullingPairing = false
+                                    }
                                 } label: {
-                                    Text(l10n.t("سحب ملف الاقتران", "Pull pairing file"))
+                                    HStack(spacing: 6) {
+                                        if isPullingPairing {
+                                            ProgressView().tint(SFTheme.textPrimary).scaleEffect(0.8)
+                                        }
+                                        Text(l10n.t("سحب ملف الاقتران", "Pull pairing file"))
+                                    }
                                 }
                                 .buttonStyle(SFSecondaryButtonStyle(height: 44))
+                                .disabled(isPullingPairing)
                             }
 
                             HStack(spacing: 10) {
@@ -162,11 +185,21 @@ struct PairingTabView: View {
 
                                 Button {
                                     store.saveZeroPcSettings()
-                                    Task { await store.testLocalVpn() }
+                                    isTestingVpn = true
+                                    Task {
+                                        await store.testLocalVpn()
+                                        isTestingVpn = false
+                                    }
                                 } label: {
-                                    Text(l10n.t("فحص LocalDevVPN", "Test LocalDevVPN"))
+                                    HStack(spacing: 6) {
+                                        if isTestingVpn {
+                                            ProgressView().tint(SFTheme.deepest).scaleEffect(0.8)
+                                        }
+                                        Text(l10n.t("فحص LocalDevVPN", "Test LocalDevVPN"))
+                                    }
                                 }
-                                .buttonStyle(SFPrimaryButtonStyle(height: 44))
+                                .buttonStyle(SFPrimaryButtonStyle(isDisabled: isTestingVpn, height: 44))
+                                .disabled(isTestingVpn)
                             }
 
                             if let vpn = store.localVpnStatus {
@@ -218,6 +251,7 @@ struct PairingTabView: View {
                                         let active = store.anisetteUrl == srv
                                         Button {
                                             store.anisetteUrl = srv
+                                            store.saveZeroPcSettings()
                                         } label: {
                                             Text(URL(string: srv)?.host ?? srv)
                                                 .font(.system(size: 12.5, weight: active ? .medium : .regular, design: .monospaced))
@@ -422,6 +456,7 @@ struct PairingTabView: View {
                 .font(.system(size: 13, weight: .medium, design: .monospaced))
                 .foregroundColor(SFTheme.textPrimary)
                 .lineLimit(1)
+                .environment(\.layoutDirection, .leftToRight)
             Spacer(minLength: 6)
             Button(action: onCopy) {
                 Text(isCopied ? l10n.t("تم النسخ", "Copied") : l10n.t("نسخ", "Copy"))
@@ -446,12 +481,15 @@ struct PairingTabView: View {
                 .font(.system(size: 15.5, weight: .semibold))
                 .foregroundColor(SFTheme.textPrimary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
             Spacer(minLength: 8)
             HStack(spacing: 6) {
                 SFStatusDot(color: ready ? SFTheme.positive : SFTheme.textMuted)
                 Text(statusText)
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundColor(ready ? SFTheme.positive : SFTheme.textMuted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
     }

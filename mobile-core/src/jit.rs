@@ -66,14 +66,11 @@ pub async fn enable_jit_on_device(
         Err(e) => return fail(e),
     };
 
-    // Keep Heartbeat alive so iOS 17–27 does not drop CoreDeviceProxy mid-session
-    let _heartbeat = match start_heartbeat_guard(&provider).await {
-        Ok(hb) => hb,
-        Err(e) => return fail(e),
-    };
-
     let bid_for_task = clean_bid.clone();
     let run = tokio::time::timeout(Duration::from_secs(20), async move {
+        // Keep Heartbeat alive inside the bounded timeout so a stalled VPN never hangs indefinitely
+        let _heartbeat = start_heartbeat_guard(&provider).await?;
+
         let proxy = CoreDeviceProxy::connect(&provider)
             .await
             .map_err(|e| format!("CoreDeviceProxy connection failed (is LocalDevVPN ON and DDI mounted?): {}", format_idevice_error(&e)))?;
@@ -115,10 +112,14 @@ pub async fn enable_jit_on_device(
             .await
             .map_err(|e| format!("Failed connecting to remote debugproxy: {}", format_idevice_error(&e)))?;
 
-        let _ = debug_proxy
+        if let Ok(Some(ack_resp)) = debug_proxy
             .send_command(DebugserverCommand::new("QStartNoAckMode".to_string(), vec![]))
-            .await;
-        debug_proxy.set_ack_mode(false);
+            .await
+        {
+            if ack_resp == "OK" {
+                debug_proxy.set_ack_mode(false);
+            }
+        }
 
         let attach_pkt = format!("vAttach;{pid:x}");
         let attach_resp = debug_proxy
@@ -126,15 +127,39 @@ pub async fn enable_jit_on_device(
             .await
             .map_err(|e| format!("debugproxy vAttach failed for PID {pid}: {}", format_idevice_error(&e)))?;
 
-        if let Some(ref resp) = attach_resp {
-            if resp.starts_with('E') {
+        match attach_resp.as_deref().map(str::trim) {
+            Some(resp) if !resp.is_empty() && !resp.starts_with('E') => {}
+            Some(resp) if resp.starts_with('E') => {
                 return Err(format!("debugproxy rejected vAttach for PID {pid}: {resp}"));
+            }
+            _ => {
+                return Err(format!("debugproxy returned empty vAttach reply for PID {pid}"));
             }
         }
 
-        let _ = debug_proxy
+        match debug_proxy
             .send_command(DebugserverCommand::new("D".to_string(), vec![]))
-            .await;
+            .await
+        {
+            Ok(Some(resp)) if resp.starts_with('E') => {
+                return Err(format!("debugproxy failed to detach PID {pid}: {resp}"));
+            }
+            Ok(_) => {}
+            Err(idevice::IdeviceError::Socket(io_err))
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                // debugserver occasionally closes the pipe right after processing detach
+            }
+            Err(e) => {
+                return Err(format!(
+                    "debugproxy detach failed for PID {pid}: {}",
+                    format_idevice_error(&e)
+                ));
+            }
+        }
 
         Ok::<u64, String>(pid)
     })

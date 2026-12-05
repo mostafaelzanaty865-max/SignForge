@@ -10,7 +10,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
@@ -151,8 +151,20 @@ def _prune_old_temp_uploads(max_age_seconds: float = 86400.0) -> None:
         pass
 
 
+def _reject_unc_path(raw: str) -> str:
+    clean = (raw or "").strip()
+    if clean.startswith("\\\\") or clean.startswith("//"):
+        raise ValueError("Network/UNC paths are not permitted")
+    return clean
+
+
 class InspectPathRequest(BaseModel):
     ipa_path: str = Field(min_length=1)
+
+    @field_validator("ipa_path")
+    @classmethod
+    def _val_ipa_path(cls, v: str) -> str:
+        return _reject_unc_path(v)
 
 
 class SideloadRequest(BaseModel):
@@ -164,6 +176,11 @@ class SideloadRequest(BaseModel):
     cert_id: str | None = None
     auto_refresh: bool = True
     patch_options: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("ipa_path")
+    @classmethod
+    def _val_ipa_path(cls, v: str) -> str:
+        return _reject_unc_path(v)
 
 
 class AccountLoginRequest(BaseModel):
@@ -444,6 +461,7 @@ async def api_account_login(body: AccountLoginRequest) -> dict[str, Any]:
             apple=apple,
             session=session,
             encrypted_password=enc_pw,
+            clear_secret=(not body.save_password_for_auto_refresh),
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to save Apple ID session: {exc}")
@@ -456,23 +474,27 @@ async def api_account_2fa_resend(body: Account2FAResendRequest) -> dict[str, Any
     if not entry:
         raise HTTPException(status_code=404, detail="2FA challenge expired or not found")
 
-    pending = entry["pending"]
-    apple = AppleSession(email=pending["email"], anisette_servers=entry["servers"])
-    try:
-        if pending.get("auth_mode") == "sms" or body.phone_id is not None:
-            phone_id = int(body.phone_id or pending.get("phone_id") or 1)
-            resolved_pid, resolved_phones = await apple.request_sms_2fa(
-                str(pending["adsid"]), str(pending["idms_token"]), phone_id=phone_id
-            )
-            pending["phone_id"] = resolved_pid
-            if resolved_phones:
-                pending["trusted_phones"] = resolved_phones
-        else:
-            await apple.request_2fa_push(str(pending["adsid"]), str(pending["idms_token"]))
-        entry["created_at"] = time.monotonic()
-        return {"ok": True}
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    lock: asyncio.Lock = entry.setdefault("lock", asyncio.Lock())
+    async with lock:
+        if body.challenge_id not in _PENDING_2FA:
+            raise HTTPException(status_code=404, detail="2FA challenge expired or not found")
+        pending = entry["pending"]
+        apple = AppleSession(email=pending["email"], anisette_servers=entry["servers"])
+        try:
+            if pending.get("auth_mode") == "sms" or body.phone_id is not None:
+                phone_id = int(body.phone_id or pending.get("phone_id") or 1)
+                resolved_pid, resolved_phones = await apple.request_sms_2fa(
+                    str(pending["adsid"]), str(pending["idms_token"]), phone_id=phone_id
+                )
+                pending["phone_id"] = resolved_pid
+                if resolved_phones:
+                    pending["trusted_phones"] = resolved_phones
+            else:
+                await apple.request_2fa_push(str(pending["adsid"]), str(pending["idms_token"]))
+            entry["created_at"] = time.monotonic()
+            return {"ok": True}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/api/accounts/2fa/sms-send")
@@ -482,25 +504,29 @@ async def api_account_2fa_sms_send(body: Account2FAResendRequest) -> dict[str, A
     if not entry:
         raise HTTPException(status_code=404, detail="2FA challenge expired or not found")
 
-    pending = entry["pending"]
-    apple = AppleSession(email=pending["email"], anisette_servers=entry["servers"])
-    try:
-        phones = pending.get("trusted_phones") or await apple.get_trusted_phone_numbers(
-            str(pending["adsid"]), str(pending["idms_token"])
-        )
-        phone_id = int(body.phone_id or (phones[0]["id"] if phones else 1))
-        resolved_pid, resolved_phones = await apple.request_sms_2fa(
-            str(pending["adsid"]), str(pending["idms_token"]), phone_id=phone_id
-        )
-        if resolved_phones:
-            phones = resolved_phones
-        pending["auth_mode"] = "sms"
-        pending["trusted_phones"] = phones
-        pending["phone_id"] = resolved_pid
-        entry["created_at"] = time.monotonic()
-        return {"ok": True, "auth_mode": "sms", "phone_id": resolved_pid, "trusted_phones": phones}
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    lock: asyncio.Lock = entry.setdefault("lock", asyncio.Lock())
+    async with lock:
+        if body.challenge_id not in _PENDING_2FA:
+            raise HTTPException(status_code=404, detail="2FA challenge expired or not found")
+        pending = entry["pending"]
+        apple = AppleSession(email=pending["email"], anisette_servers=entry["servers"])
+        try:
+            phones = pending.get("trusted_phones") or await apple.get_trusted_phone_numbers(
+                str(pending["adsid"]), str(pending["idms_token"])
+            )
+            phone_id = int(body.phone_id or (phones[0]["id"] if phones else 1))
+            resolved_pid, resolved_phones = await apple.request_sms_2fa(
+                str(pending["adsid"]), str(pending["idms_token"]), phone_id=phone_id
+            )
+            if resolved_phones:
+                phones = resolved_phones
+            pending["auth_mode"] = "sms"
+            pending["trusted_phones"] = phones
+            pending["phone_id"] = resolved_pid
+            entry["created_at"] = time.monotonic()
+            return {"ok": True, "auth_mode": "sms", "phone_id": resolved_pid, "trusted_phones": phones}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/api/accounts/2fa")
@@ -547,6 +573,7 @@ async def api_account_2fa(body: Account2FARequest) -> dict[str, Any]:
             apple=apple,
             session=session,
             encrypted_password=entry["encrypted_password"] if entry["save_password"] else None,
+            clear_secret=(not entry["save_password"]),
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to save Apple ID session: {exc}")
@@ -591,6 +618,7 @@ async def _finalize_apple_account(
     session: dict[str, Any],
     encrypted_password: str | None,
     prefetched_teams: list[dict[str, Any]] | None = None,
+    clear_secret: bool = False,
 ) -> dict[str, Any]:
     existing_acc = db.get_account_by_email(apple.email)
     team_id = existing_acc.get("team_id") if existing_acc else None
@@ -622,6 +650,7 @@ async def _finalize_apple_account(
         session_json=dump_session_json(session),
         app_ids_used=app_ids_used,
         app_ids_max=app_ids_max,
+        clear_secret=clear_secret,
     )
     out: dict[str, Any] = {"status": "authenticated", "account": account}
     if portal_warning:
@@ -714,7 +743,6 @@ async def api_delete_certificate(cert_id: str) -> dict[str, Any]:
             except OSError:
                 pass
     db.delete_certificate(cert_id)
-    db.pause_auto_refresh_for_cert(cert_id)
     return {"ok": True}
 
 
@@ -819,7 +847,7 @@ async def api_zeropc_download_ipa(body: DownloadEcosystemRequest) -> dict[str, A
 # --- SignForge Mobile Companion Bridge (Opt-In LAN / Tailscale) ---
 @router.get("/api/companion/status")
 async def api_companion_status() -> dict[str, Any]:
-    return {"companion": companion_bridge.get_status()}
+    return {"companion": await companion_bridge.get_status_async()}
 
 
 @router.post("/api/companion/enable")
@@ -924,9 +952,12 @@ async def api_jit_enable(body: JitEnableRequest) -> dict[str, Any]:
 @router.post("/api/jit/mount-ddi/{udid}")
 async def api_jit_mount_ddi(udid: str) -> dict[str, Any]:
     try:
-        return await mount_ddi_for_device(udid)
+        res = await mount_ddi_for_device(udid)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("detail") or "Failed to mount Developer Disk Image"))
+    return res
 
 
 # --- v1.5.0: Curated Open-Source Repo Directory & Smart Update Tracker ---
@@ -1014,18 +1045,29 @@ async def api_repos_catalog() -> dict[str, Any]:
 async def api_repos_download_ipa(body: RepoDownloadRequest) -> dict[str, Any]:
     ensure_app_dirs()
     try:
-        safe_url = validate_public_https_url(body.download_url)
+        safe_url = await asyncio.to_thread(validate_public_https_url, body.download_url)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", body.app_name or "repo_app")[:64]
     out_path = CACHE_DIR / f"{safe_stem}_{uuid.uuid4().hex[:6]}.ipa"
     max_bytes = 2 * 1024 * 1024 * 1024  # 2 GB
     total = 0
+
+    async def _check_redirect(response: httpx.Response) -> None:
+        if response.is_redirect and "location" in response.headers:
+            next_url = urljoin(str(response.url), response.headers["location"])
+            await asyncio.to_thread(validate_public_https_url, next_url)
+
     try:
-        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True, max_redirects=5) as client:
+        async with httpx.AsyncClient(
+            timeout=120.0,
+            follow_redirects=True,
+            max_redirects=5,
+            event_hooks={"response": [_check_redirect]},
+        ) as client:
             async with client.stream("GET", safe_url, headers={"User-Agent": f"SignForge/{APP_VERSION}"}) as resp:
                 resp.raise_for_status()
-                validate_public_https_url(str(resp.url))
+                await asyncio.to_thread(validate_public_https_url, str(resp.url))
                 with out_path.open("wb") as f:
                     async for chunk in resp.aiter_bytes(1024 * 512):
                         total += len(chunk)
@@ -1068,7 +1110,7 @@ async def api_backup_export(body: BackupExportRequest) -> dict[str, Any]:
             },
             "repo_sources": parse_saved_repo_urls(settings.get("repo_sources_json")),
         }
-        envelope = encrypt_backup_payload(payload, body.passphrase)
+        envelope = await asyncio.to_thread(encrypt_backup_payload, payload, body.passphrase)
         return {"ok": True, "filename": f"SignForge-Backup-v{APP_VERSION}.sfbak", "envelope": envelope}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1077,7 +1119,7 @@ async def api_backup_export(body: BackupExportRequest) -> dict[str, Any]:
 @router.post("/api/backup/import")
 async def api_backup_import(body: BackupImportRequest) -> dict[str, Any]:
     try:
-        restored = decrypt_backup_payload(body.envelope, body.passphrase)
+        restored = await asyncio.to_thread(decrypt_backup_payload, body.envelope, body.passphrase)
         patch: dict[str, Any] = {}
         raw_settings = restored.get("settings")
         if isinstance(raw_settings, dict):
@@ -1092,18 +1134,26 @@ async def api_backup_import(body: BackupImportRequest) -> dict[str, Any]:
                 "anisette_servers",
                 "language",
             }
-            for k, v in raw_settings.items():
-                if k in allowed and v is not None:
-                    patch[k] = v
+            filtered = {k: v for k, v in raw_settings.items() if k in allowed and v is not None}
+            if filtered:
+                # Enforce exact SettingsPatchRequest + SSRF Anisette URL validation on imported backups!
+                validated_settings = await asyncio.to_thread(SettingsPatchRequest.model_validate, filtered)
+                patch.update(validated_settings.model_dump(exclude_none=True))
         raw_repos = restored.get("repo_sources")
         if isinstance(raw_repos, list):
-            valid_repos = [
-                r
-                for r in raw_repos
-                if isinstance(r, dict) and isinstance(r.get("url"), str) and r["url"].startswith("https://")
-            ]
-            if valid_repos:
-                patch["repo_sources_json"] = valid_repos
+            valid_repos: list[dict[str, str]] = []
+            for r in raw_repos[:25]:
+                if not isinstance(r, dict) or not isinstance(r.get("url"), str):
+                    continue
+                safe_repo_url = await asyncio.to_thread(validate_public_https_url, r["url"])
+                valid_repos.append(
+                    {
+                        "id": str(r.get("id") or uuid.uuid4().hex[:10])[:64],
+                        "name": str(r.get("name") or urlparse(safe_repo_url).hostname or "Repo").strip()[:128],
+                        "url": safe_repo_url,
+                    }
+                )
+            patch["repo_sources_json"] = valid_repos
         updated = db.update_settings(patch) if patch else db.get_settings()
         return {"ok": True, "restored_keys": sorted(patch.keys()), "settings": updated}
     except Exception as exc:

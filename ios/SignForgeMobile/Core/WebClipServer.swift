@@ -91,6 +91,7 @@ final class WebClipProfileServer {
 
     /// Starts a temporary localhost HTTP server (protected with a UIKit background task while Safari fetches)
     /// and opens Safari to download the Home Screen Icon profile.
+    @MainActor
     func presentWebClipInSafari(
         label: String,
         launchURL: String,
@@ -104,31 +105,34 @@ final class WebClipProfileServer {
             iconPNG: iconPNG,
             identifierSuffix: identifierSuffix
         ) else {
-            DispatchQueue.main.async {
-                completion(.failure(NSError(domain: "SignForgeWebClip", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to build .mobileconfig profile"])))
-            }
+            completion(.failure(NSError(domain: "SignForgeWebClip", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to build .mobileconfig profile"])))
             return
         }
 
-        queue.async { [weak self] in
-            guard let self = self else { return }
-            self.stopOnQueue()
-            self.currentPayload = profileData
+        // Begin background task synchronously on MainActor before switching to Safari so iOS never suspends early
+        let newTaskId = UIApplication.shared.beginBackgroundTask(withName: "SignForgeWebClipServer") { [weak self] in
+            self?.stop()
+        }
 
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                let taskId = UIApplication.shared.beginBackgroundTask(withName: "SignForgeWebClipServer") { [weak self] in
-                    self?.stop()
+        queue.async { [weak self] in
+            guard let self = self else {
+                if newTaskId != .invalid {
+                    DispatchQueue.main.async {
+                        UIApplication.shared.endBackgroundTask(newTaskId)
+                    }
                 }
-                self.queue.async {
-                    self.bgTaskId = taskId
-                }
+                return
             }
+            self.stopOnQueue()
+            self.bgTaskId = newTaskId
+            self.currentPayload = profileData
 
             do {
                 let params = NWParameters.tcp
                 params.allowLocalEndpointReuse = true
-                let nwListener = try NWListener(using: params, on: .any)
+                // Bind strictly to IPv4 loopback (127.0.0.1) so the profile is never exposed on LAN
+                params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+                let nwListener = try NWListener(using: params)
                 self.listener = nwListener
 
                 var completed = false

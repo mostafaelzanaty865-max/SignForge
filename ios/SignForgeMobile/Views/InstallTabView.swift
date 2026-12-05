@@ -50,9 +50,23 @@ struct InstallTabView: View {
                                 Text(l10n.t("اختيار ملف التطبيق", "Select IPA file"))
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundColor(SFTheme.textPrimary)
-                                Spacer()
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 6)
                                 if let url = store.selectedIpaURL {
-                                    SFKeycap(text: url.lastPathComponent, color: SFTheme.positive)
+                                    Text(url.lastPathComponent)
+                                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                                        .foregroundColor(SFTheme.positive)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(SFTheme.surfaceRaised)
+                                        .clipShape(RoundedRectangle(cornerRadius: SFTheme.radiusKeycap, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: SFTheme.radiusKeycap, style: .continuous)
+                                                .stroke(SFTheme.border, lineWidth: 1)
+                                        )
                                 }
                             }
 
@@ -166,7 +180,7 @@ struct InstallTabView: View {
 
                                 Button {
                                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                    store.installSelectedLocalIPAIntoContainer()
+                                    Task { await store.installSelectedLocalIPAIntoContainer() }
                                 } label: {
                                     HStack(spacing: 8) {
                                         Image(systemName: "square.grid.2x2")
@@ -251,13 +265,9 @@ struct InstallTabView: View {
                                 HStack(spacing: 8) {
                                     Image(systemName: "iphone.and.arrow.forward")
                                         .font(.system(size: 15, weight: .semibold))
-                                    Text(
-                                        inContainer
-                                            ? l10n.t("تثبيت مستقل على الشاشة الرئيسية (بدون كمبيوتر)", "Install Standalone on Home Screen (Zero-PC)")
-                                            : l10n.signAndInstall
-                                    )
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.82)
+                                    Text(standaloneInstallButtonLabel(inContainer: inContainer, l10n: l10n))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.82)
                                 }
                             }
                             .buttonStyle(SFPrimaryButtonStyle(isDisabled: !hasIpa))
@@ -367,23 +377,30 @@ struct InstallTabView: View {
             .onAppear {
                 chosenEngine = store.modePreference
                 store.scanLocalIpaVault()
-                if store.selectedIpaURL != nil && store.inspectedIpa == nil {
+                if let m = store.inspectedIpa, m.ok {
+                    syncPatchFields(from: m)
+                } else if store.selectedIpaURL != nil {
                     Task { await store.inspectSelectedIpa() }
                 }
             }
+            .onChange(of: store.selectedIpaURL) { _ in
+                stagedTweakPaths = []
+            }
             .onChange(of: store.inspectedIpa) { meta in
                 guard let m = meta, m.ok else { return }
-                patchName = m.displayName ?? ""
-                patchBundleId = m.bundleId ?? ""
-                patchVersion = m.version ?? ""
-                patchMinOs = m.minimumOsVersion ?? ""
-                patchFileSharing = m.fileSharingEnabled
-                patchStripPlugins = m.appExtensionsCount > 0
-                patchStripWatch = m.hasWatchApp
+                syncPatchFields(from: m)
             }
             .sheet(isPresented: $showIpaPicker) {
                 DocumentPicker(allowedTypes: [.signForgeIPA, .zip, .data]) { url in
                     store.handleIncomingURL(url)
+                }
+            }
+            .sheet(isPresented: $showTweakPicker) {
+                DocumentPicker(allowedTypes: [.data, .item]) { url in
+                    if let staged = store.stageIncomingTweakFile(url),
+                       !stagedTweakPaths.contains(staged.path) {
+                        stagedTweakPaths.append(staged.path)
+                    }
                 }
             }
         }
@@ -465,7 +482,7 @@ struct InstallTabView: View {
 
                 if showStudio {
                     VStack(alignment: .leading, spacing: 14) {
-                        studioField(l10n.t("اسم التطبيق", "Display name"), text: $patchName)
+                        studioField(l10n.t("اسم التطبيق", "Display name"), text: $patchName, forceLTR: false)
 
                         HStack(spacing: 10) {
                             studioField("Bundle ID", text: $patchBundleId)
@@ -563,14 +580,6 @@ struct InstallTabView: View {
                                     )
                                 }
                             }
-                            .sheet(isPresented: $showTweakPicker) {
-                                DocumentPicker(allowedTypes: [.data, .item]) { url in
-                                    if let staged = store.stageIncomingTweakFile(url),
-                                       !stagedTweakPaths.contains(staged.path) {
-                                        stagedTweakPaths.append(staged.path)
-                                    }
-                                }
-                            }
 
                             if !stagedTweakPaths.isEmpty {
                                 VStack(spacing: 8) {
@@ -645,12 +654,34 @@ struct InstallTabView: View {
         .sfCard()
     }
 
-    private func studioField(_ placeholder: String, text: Binding<String>) -> some View {
-        TextField(placeholder, text: text)
+    private func syncPatchFields(from m: RustIpaInspectResult) {
+        patchName = m.displayName ?? ""
+        patchBundleId = m.bundleId ?? ""
+        patchVersion = m.version ?? ""
+        patchMinOs = m.minimumOsVersion ?? ""
+        patchFileSharing = m.fileSharingEnabled
+        patchStripPlugins = m.appExtensionsCount > 0
+        patchStripWatch = m.hasWatchApp
+    }
+
+    private func standaloneInstallButtonLabel(inContainer: Bool, l10n: L10n) -> String {
+        guard inContainer else { return l10n.signAndInstall }
+        switch chosenEngine {
+        case .pcOnly:
+            return l10n.t("تثبيت مستقل عبر الكمبيوتر", "Install Standalone via PC")
+        case .zeroPcOnly:
+            return l10n.t("تثبيت مستقل على الشاشة الرئيسية (Zero-PC)", "Install Standalone on Home Screen (Zero-PC)")
+        case .hybridAuto:
+            return l10n.t("تثبيت مستقل على الشاشة الرئيسية (تلقائي)", "Install Standalone on Home Screen (Auto)")
+        }
+    }
+
+    @ViewBuilder
+    private func studioField(_ placeholder: String, text: Binding<String>, forceLTR: Bool = true) -> some View {
+        let base = TextField(placeholder, text: text)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled(true)
-            .environment(\.layoutDirection, .leftToRight)
-            .font(.system(size: 14, weight: .regular, design: .monospaced))
+            .font(.system(size: 14, weight: .regular, design: forceLTR ? .monospaced : .default))
             .foregroundColor(SFTheme.textPrimary)
             .padding(.horizontal, 14)
             .frame(height: 44)
@@ -660,6 +691,11 @@ struct InstallTabView: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .stroke(SFTheme.border, lineWidth: 1)
             )
+        if forceLTR {
+            base.environment(\.layoutDirection, .leftToRight)
+        } else {
+            base
+        }
     }
 
     private var isPcOnline: Bool {

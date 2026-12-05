@@ -169,7 +169,7 @@ struct ShieldTabView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 10)
-                Image(systemName: store.language == .ar ? "chevron.left" : "chevron.right")
+                Image(systemName: "chevron.forward")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundColor(SFTheme.textMuted)
             }
@@ -322,8 +322,8 @@ struct ShieldTabView: View {
                                 "Run 2+ Container apps at the exact same time (e.g. Music/Spotify + Instagram) without closing SignForge via LiveProcess windows"
                             )
                             : l10n.t(
-                                "أعد تثبيت SignForge v2.0.1 ليتم توقيع LiveProcess.appex وتفعيل تشغيل أكثر من تطبيق معاً",
-                                "Install SignForge v2.0.1 signed with LiveProcess.appex to run 2+ Container apps simultaneously"
+                                "أعد تثبيت SignForge-AllInOne ليتم توقيع LiveProcess.appex وتفعيل تشغيل أكثر من تطبيق معاً",
+                                "Install SignForge-AllInOne signed with LiveProcess.appex to run 2+ Container apps simultaneously"
                             )
                     )
                     .font(.system(size: 12.5, weight: .regular))
@@ -461,6 +461,8 @@ struct ShieldTabView: View {
                             app: app,
                             l10n: l10n,
                             isEnablingJit: store.isEnablingJitBundleId == app.bundleId,
+                            anyJitBusy: store.isEnablingJitBundleId != nil,
+                            isOffline: store.activeMode == .offline,
                             onRenew: {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 Task { await store.renewSingleApp(app) }
@@ -516,11 +518,13 @@ private struct ContainerAppCard: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
+                    Text(app.displayName)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(SFTheme.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.88)
+
                     HStack(spacing: 6) {
-                        Text(app.displayName)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundColor(SFTheme.textPrimary)
-                            .lineLimit(1)
                         SFKeycap(text: "v\(app.version)")
                         if app.isShared {
                             SFKeycap(text: "Shared", color: SFTheme.cobalt)
@@ -528,17 +532,20 @@ private struct ContainerAppCard: View {
                         if app.multitaskMode == 2 {
                             SFKeycap(text: "Multi", color: SFTheme.positive)
                         }
-                    }
-
-                    HStack(spacing: 8) {
-                        Text(app.bundleId)
-                            .lineLimit(1)
                         if app.totalSizeBytes > 0 {
-                            Text("· \(l10n.formatBytes(app.totalSizeBytes))")
+                            Text(l10n.formatBytes(app.totalSizeBytes))
+                                .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                                .foregroundColor(SFTheme.textMuted)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
-                    .font(.system(size: 12, weight: .regular, design: .monospaced))
-                    .foregroundColor(SFTheme.textMuted)
+
+                    Text(app.bundleId)
+                        .font(.system(size: 12, weight: .regular, design: .monospaced))
+                        .foregroundColor(SFTheme.textMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
 
                 Spacer(minLength: 4)
@@ -636,6 +643,8 @@ private struct ShieldAppCard: View {
     let app: UnifiedShieldApp
     let l10n: L10n
     let isEnablingJit: Bool
+    let anyJitBusy: Bool
+    let isOffline: Bool
     let onRenew: () -> Void
     let onEnableJit: () -> Void
 
@@ -715,6 +724,14 @@ private struct ShieldAppCard: View {
                     }
                 }
 
+                if let lastErr = app.lastError, !lastErr.isEmpty {
+                    Text(lastErr)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundColor(SFTheme.negative)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 HStack(spacing: 10) {
                     Button(action: onEnableJit) {
                         HStack(spacing: 5) {
@@ -723,13 +740,13 @@ private struct ShieldAppCard: View {
                             } else {
                                 Image(systemName: "bolt.fill")
                                     .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(SFTheme.positive)
+                                    .foregroundColor(anyJitBusy ? SFTheme.textMuted : SFTheme.positive)
                             }
                             Text("JIT")
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .lineLimit(1)
                         }
-                        .foregroundColor(SFTheme.textPrimary)
+                        .foregroundColor(anyJitBusy ? SFTheme.textMuted : SFTheme.textPrimary)
                         .frame(maxWidth: .infinity)
                         .frame(height: 40)
                         .background(SFTheme.surfaceRaised)
@@ -740,7 +757,7 @@ private struct ShieldAppCard: View {
                         )
                     }
                     .frame(maxWidth: 108)
-                    .disabled(isEnablingJit)
+                    .disabled(anyJitBusy)
 
                     Button(action: onRenew) {
                         HStack(spacing: 6) {
@@ -751,7 +768,7 @@ private struct ShieldAppCard: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                         }
-                        .foregroundColor(SFTheme.textPrimary)
+                        .foregroundColor(isOffline ? SFTheme.textMuted : SFTheme.textPrimary)
                         .frame(maxWidth: .infinity)
                         .frame(height: 40)
                         .background(SFTheme.surfaceRaised)
@@ -761,6 +778,7 @@ private struct ShieldAppCard: View {
                                 .stroke(SFTheme.borderStrong, lineWidth: 1)
                         )
                     }
+                    .disabled(isOffline)
                 }
             }
         }
@@ -794,7 +812,7 @@ private struct ShieldAppCard: View {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let payload: String
-        if let comma = trimmed.firstIndex(of: ","), trimmed.prefix(24).lowercased().contains("base64") {
+        if let comma = trimmed.firstIndex(of: ","), trimmed[..<comma].lowercased().contains("base64") {
             payload = String(trimmed[trimmed.index(after: comma)...])
         } else {
             payload = trimmed
@@ -949,11 +967,12 @@ private struct ContainerNotificationsSheet: View {
                         // Tier 3: True < 0.5s Locked-Screen APNs Bridge via Official App Store ntfy App
                         VStack(alignment: .leading, spacing: 14) {
                             HStack(spacing: 8) {
-                                SFKeycap(text: "TIER 3 · ZERO DELAY", color: SFTheme.positive)
+                                SFKeycap(text: "TIER 3", color: SFTheme.positive)
                                 Text(l10n.t("إشعارات شاشة القفل الفورية (APNs < 0.5ث)", "Instant Locked-Screen APNs (< 0.5s)"))
                                     .font(.system(size: 14.5, weight: .semibold))
                                     .foregroundColor(SFTheme.textPrimary)
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             }
 
                             Text(

@@ -10,20 +10,19 @@
 Normally, a container host can only run one guest app process at a time. Starting in **SignForge v1.4.0**, both **SignForge PC** and **SignForge Mobile (Zero-PC)** preserve and cryptographically sign **`PlugIns/LiveProcess.appex`** (with its own `<main>.LiveProcess` App ID, shared App Group, and 128 LiveContainer shared keychain access groups) while stripping unused extensions (`ShareExtension`, `LaunchAppExtension`).
 
 ### Step-by-Step (English)
-1. Install **`SignForge-AllInOne.ipa` v1.4.0+** via SignForge PC or Zero-PC.
+1. Install **`SignForge-AllInOne.ipa` v2.1.0+** via SignForge Desktop or Zero-PC.
 2. Open **SignForge** on your iPhone → **Shield** tab. Confirm the green card reads:
    **`Simultaneous Multi-App (LiveProcess Ready)`**.
 3. On each app you want to keep running alongside other apps (for example, modded **Spotify** and modded **WhatsApp**):
    - Tap **`•••`** → **Convert to Shared App** *(one-time safe atomic migration into the shared App Group — keeps 100% of your login & app data)*.
-4. Launch your first app (e.g., **Spotify**) using the **`Multi`** button (or enable the global **Launch Container apps in Multitask windows by default** toggle).
-5. Launch your second app (e.g., **WhatsApp**) — both run **simultaneously** inside a single Free Apple ID slot!
+4. Tap **Open Multi-App Stage** (or tap **`Multi`** on any Container app) to open LiveContainer's Multi-App Virtual Window stage and run **2+ apps simultaneously** inside a single Free Apple ID slot! Tapping **`Open`** on a card, a notification banner, or a Home Screen icon always boots that exact app directly.
 
 ### الخطوات بالعربي
-1. ثبّت **`SignForge-AllInOne.ipa` v1.4.0** (أو أحدث) من SignForge PC أو من وضع Zero-PC.
+1. ثبّت **`SignForge-AllInOne.ipa` v2.1.0** (أو أحدث) من SignForge Desktop أو من وضع Zero-PC.
 2. افتح **SignForge** على الآيفون ← تبويب **الدرع** وتأكد من ظهور البطاقة الخضراء: **«تشغيل أكثر من تطبيق معاً (LiveProcess جاهز)»**.
 3. لكل تطبيق عايزه يفضل شغال مع غيره (مثل **Spotify** و **WhatsApp** المعدّلين):
    - اضغط قائمة **`•••`** جنب التطبيق ← اختار **«تحويل لتطبيق مشترك (Shared)»** *(مرة واحدة فقط — بينقل ملفات وبيانات التطبيق بأمان بدون ما تفقد تسجيل الدخول)*.
-4. اضغط زرار **«متعدد / Multi»** على التطبيق الأول (أو فعّل خيار **«فتح تطبيقات الحاوية بوضع النوافذ المتعددة تلقائياً»**)، ثم افتح التطبيق التاني — الاتنين هيفضلوا شغالين مع بعض في نفس الوقت داخل نفس الـ Slot الواحد!
+4. اضغط **«فتح ساحة تعدد التطبيقات»** أو زر **«متعدد / Multi»** لفتح نوافذ `LiveProcess` وتشغيل تطبيقين أو أكثر معاً في نفس الوقت داخل نفس الـ Slot الواحد — بينما زر **«تشغيل / Open»** أو الإشعارات أو أيقونات الشاشة الرئيسية تفتح التطبيق المحدد مباشرة!
 
 | English (`LiveProcess Ready`) | العربية (`درع التجديد`) |
 | :---: | :---: |

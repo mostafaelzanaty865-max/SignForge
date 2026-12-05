@@ -43,12 +43,19 @@ export function ReposJitView({
   const [repoError, setRepoError] = useState<string | null>(null)
   const [customUrl, setCustomUrl] = useState('')
   const [subscribing, setSubscribing] = useState<string | null>(null)
+  const [unsubscribingUrl, setUnsubscribingUrl] = useState<string | null>(null)
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null)
   const [search, setSearch] = useState('')
+  const [expandedCatalogs, setExpandedCatalogs] = useState<Set<string>>(() => new Set())
 
-  // JIT Enabler state
-  const pairedDevice = devices.find((d) => d.paired) || devices[0] || null
+  // JIT Enabler state — strictly require paired devices
+  const pairedDevices = useMemo(() => devices.filter((d) => d.paired), [devices])
+  const [selectedJitUdid, setSelectedJitUdid] = useState<string>('')
+  const pairedDevice =
+    pairedDevices.find((d) => d.udid === selectedJitUdid) || pairedDevices[0] || null
   const [jitApps, setJitApps] = useState<JitApp[]>([])
+  const [jitSearch, setJitSearch] = useState('')
+  const [showAllJitApps, setShowAllJitApps] = useState(false)
   const [loadingJit, setLoadingJit] = useState(false)
   const [jitBusyBid, setJitBusyBid] = useState<string | null>(null)
   const [mountingDdi, setMountingDdi] = useState(false)
@@ -76,8 +83,12 @@ export function ReposJitView({
     try {
       const res = await api.jitApps(udid)
       setJitApps(res.apps || [])
-    } catch {
+    } catch (err) {
       setJitApps([])
+      setJitBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      })
     } finally {
       setLoadingJit(false)
     }
@@ -90,9 +101,13 @@ export function ReposJitView({
   }, [engineOnline])
 
   useEffect(() => {
-    if (engineOnline && pairedDevice?.udid) {
-      loadJitCandidates(pairedDevice.udid)
+    if (!engineOnline || !pairedDevice?.udid) {
+      setJitApps([])
+      setJitBanner(null)
+      return
     }
+    setJitBanner(null)
+    loadJitCandidates(pairedDevice.udid)
   }, [engineOnline, pairedDevice?.udid])
 
   const subscribedUrls = useMemo(
@@ -102,7 +117,7 @@ export function ReposJitView({
 
   async function handleSubscribe(url: string, name?: string) {
     const clean = url.trim()
-    if (!clean) return
+    if (!clean || !engineOnline) return
     setSubscribing(clean)
     setRepoError(null)
     try {
@@ -117,15 +132,21 @@ export function ReposJitView({
   }
 
   async function handleUnsubscribe(url: string) {
+    if (!engineOnline) return
+    setUnsubscribingUrl(url)
+    setRepoError(null)
     try {
       await api.unsubscribeRepo(url)
       await loadCatalogs()
     } catch (err) {
       setRepoError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setUnsubscribingUrl(null)
     }
   }
 
   async function handleFetchIpa(downloadUrl: string, appName: string) {
+    if (!engineOnline) return
     setDownloadingKey(downloadUrl)
     setRepoError(null)
     try {
@@ -139,13 +160,13 @@ export function ReposJitView({
   }
 
   async function handleEnableJit(bundleId: string) {
-    if (!pairedDevice?.udid) return
+    if (!pairedDevice?.udid || !engineOnline) return
     setJitBusyBid(bundleId)
     setJitBanner(null)
     try {
       const res = await api.enableJit(pairedDevice.udid, bundleId)
       setJitBanner({
-        ok: true,
+        ok: Boolean(res.ok),
         text: res.detail || tr(`تم تفعيل JIT بنجاح لتطبيق ${bundleId}`, `Hardware JIT armed for ${bundleId}`),
       })
     } catch (err) {
@@ -159,19 +180,23 @@ export function ReposJitView({
   }
 
   async function handleMountDdi() {
-    if (!pairedDevice?.udid) return
+    if (!pairedDevice?.udid || !engineOnline) return
     setMountingDdi(true)
     setJitBanner(null)
     try {
       const res = await api.mountDdi(pairedDevice.udid)
+      const ok = Boolean(res.ok)
       setJitBanner({
-        ok: true,
+        ok,
         text:
           res.detail ||
-          tr(
-            `تم تحميل وتفعيل Developer Disk Image بنجاح لـ iOS ${pairedDevice.ios_version}`,
-            `Developer Disk Image mounted for iOS ${pairedDevice.ios_version}`,
-          ),
+          res.error ||
+          (ok
+            ? tr(
+                `تم تحميل وتفعيل Developer Disk Image بنجاح لـ iOS ${pairedDevice.ios_version}`,
+                `Developer Disk Image mounted for iOS ${pairedDevice.ios_version}`,
+              )
+            : tr('تعذّر تثبيت صورة المطور (DDI)', 'Failed to mount Developer Disk Image')),
       })
     } catch (err) {
       setJitBanner({
@@ -184,6 +209,16 @@ export function ReposJitView({
   }
 
   const query = search.trim().toLowerCase()
+  const jitQuery = jitSearch.trim().toLowerCase()
+  const filteredJitApps = useMemo(() => {
+    if (!jitQuery) return jitApps
+    return jitApps.filter(
+      (a) =>
+        a.display_name.toLowerCase().includes(jitQuery) ||
+        a.bundle_id.toLowerCase().includes(jitQuery),
+    )
+  }, [jitApps, jitQuery])
+  const visibleJitApps = showAllJitApps ? filteredJitApps : filteredJitApps.slice(0, 9)
 
   return (
     <div className="sf-enter flex flex-col gap-6">
@@ -205,7 +240,7 @@ export function ReposJitView({
             loadCatalogs()
             if (pairedDevice?.udid) loadJitCandidates(pairedDevice.udid)
           }}
-          disabled={loadingRepos}
+          disabled={!engineOnline || loadingRepos}
           className="sf-btn-secondary h-9 px-3.5 text-[13px] flex items-center gap-2 cursor-pointer"
         >
           <RefreshCw size={14} className={loadingRepos ? 'animate-spin' : ''} />
@@ -229,14 +264,16 @@ export function ReposJitView({
                 className="p-3.5 rounded-[10px] bg-[#141415] border border-[rgba(237,237,237,0.08)] flex items-center justify-between gap-3"
               >
                 <div className="min-w-0">
-                  <div className="text-[14px] font-medium text-[#ededed] truncate">{u.display_name}</div>
-                  <div className="text-[12px] font-mono-tabular text-[#a1a1a6] mt-0.5">
+                  <div className="text-[14px] font-medium text-[#ededed] truncate" dir="ltr">
+                    {u.display_name}
+                  </div>
+                  <div className="text-[12px] font-mono-tabular text-[#a1a1a6] mt-0.5" dir="ltr">
                     v{u.installed_version} → <span className="text-[#4cc38a]">v{u.latest_version}</span> · {u.source_name}
                   </div>
                 </div>
                 <button
                   type="button"
-                  disabled={downloadingKey !== null}
+                  disabled={!engineOnline || downloadingKey !== null}
                   onClick={() => handleFetchIpa(u.download_url, u.display_name)}
                   className="sf-btn-primary h-8 px-3 text-[12px] shrink-0 flex items-center gap-1.5 cursor-pointer"
                 >
@@ -276,19 +313,35 @@ export function ReposJitView({
             </div>
           </div>
           {pairedDevice && (
-            <button
-              type="button"
-              disabled={mountingDdi || jitBusyBid !== null}
-              onClick={handleMountDdi}
-              className="sf-btn-secondary h-8 px-3 text-[12px] flex items-center gap-1.5 cursor-pointer shrink-0"
-            >
-              <Download size={13} className={mountingDdi ? 'animate-pulse' : ''} />
-              <span>
-                {mountingDdi
-                  ? tr('جاري تحميل DDI...', 'Mounting DDI...')
-                  : tr('تثبيت صورة المطور (DDI)', 'Auto-Mount DDI')}
-              </span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {pairedDevices.length > 1 && (
+                <select
+                  value={pairedDevice.udid}
+                  onChange={(e) => setSelectedJitUdid(e.target.value)}
+                  dir="ltr"
+                  className="sf-input h-8 px-2.5 text-[12px]"
+                >
+                  {pairedDevices.map((d) => (
+                    <option key={d.udid} value={d.udid}>
+                      {d.name} (iOS {d.ios_version})
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button"
+                disabled={!engineOnline || mountingDdi || jitBusyBid !== null}
+                onClick={handleMountDdi}
+                className="sf-btn-secondary h-8 px-3 text-[12px] flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <Download size={13} className={mountingDdi ? 'animate-pulse' : ''} />
+                <span>
+                  {mountingDdi
+                    ? tr('جاري تحميل DDI...', 'Mounting DDI...')
+                    : tr('تثبيت صورة المطور (DDI)', 'Auto-Mount DDI')}
+                </span>
+              </button>
+            </div>
           )}
         </div>
 
@@ -306,39 +359,68 @@ export function ReposJitView({
         )}
 
         {pairedDevice && (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
-            {loadingJit && jitApps.length === 0 ? (
-              <div className="text-[13px] text-[#85858b] py-2">{tr('جاري فحص التطبيقات...', 'Scanning device apps...')}</div>
-            ) : (
-              jitApps.slice(0, 9).map((app) => (
-                <div
-                  key={app.bundle_id}
-                  className="p-3 rounded-[10px] bg-[#141415] border border-[rgba(237,237,237,0.08)] flex items-center justify-between gap-2.5"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[13.5px] font-medium text-[#ededed] truncate">{app.display_name}</span>
-                      {app.is_sideloaded && (
-                        <span className="sf-keycap text-[10px]" style={{ color: '#4cc38a' }}>
-                          {tr('جانبي', 'Sideload')}
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[11px] font-mono-tabular text-[#85858b] truncate" dir="ltr">
-                      {app.bundle_id}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={jitBusyBid !== null}
-                    onClick={() => handleEnableJit(app.bundle_id)}
-                    className="sf-btn-secondary h-8 px-2.5 text-[12px] shrink-0 flex items-center gap-1 cursor-pointer"
+          <div className="flex flex-col gap-3">
+            {jitApps.length > 6 && (
+              <div className="relative max-w-sm">
+                <Search size={14} className="absolute top-2.5 start-3 text-[#85858b]" />
+                <input
+                  type="text"
+                  value={jitSearch}
+                  onChange={(e) => setJitSearch(e.target.value)}
+                  placeholder={tr('ابحث في تطبيقات الجهاز لـ JIT...', 'Filter device apps for JIT...')}
+                  className="sf-input w-full h-8 ps-8 pe-3 text-[12.5px]"
+                />
+              </div>
+            )}
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+              {loadingJit && jitApps.length === 0 ? (
+                <div className="text-[13px] text-[#85858b] py-2">{tr('جاري فحص التطبيقات...', 'Scanning device apps...')}</div>
+              ) : (
+                visibleJitApps.map((app) => (
+                  <div
+                    key={app.bundle_id}
+                    className="p-3 rounded-[10px] bg-[#141415] border border-[rgba(237,237,237,0.08)] flex items-center justify-between gap-2.5"
                   >
-                    <Zap size={12} className="text-[#4cc38a]" />
-                    <span>{jitBusyBid === app.bundle_id ? '...' : 'JIT'}</span>
-                  </button>
-                </div>
-              ))
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[13.5px] font-medium text-[#ededed] truncate" dir="ltr">
+                          {app.display_name}
+                        </span>
+                        {app.is_sideloaded && (
+                          <span className="sf-keycap text-[10px]" style={{ color: '#4cc38a' }}>
+                            {tr('جانبي', 'Sideload')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] font-mono-tabular text-[#85858b] truncate" dir="ltr">
+                        {app.bundle_id}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!engineOnline || jitBusyBid !== null}
+                      onClick={() => handleEnableJit(app.bundle_id)}
+                      className="sf-btn-secondary h-8 px-2.5 text-[12px] shrink-0 flex items-center gap-1 cursor-pointer"
+                    >
+                      <Zap size={12} className="text-[#4cc38a]" />
+                      <span>{jitBusyBid === app.bundle_id ? '...' : 'JIT'}</span>
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+            {filteredJitApps.length > 9 && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowAllJitApps((v) => !v)}
+                  className="sf-btn-secondary h-8 px-3 text-[12px] cursor-pointer"
+                >
+                  {showAllJitApps
+                    ? tr('عرض أقل (أول 9 تطبيقات)', 'Show fewer (first 9)')
+                    : tr(`عرض الكل (${filteredJitApps.length})`, `Show all (${filteredJitApps.length})`)}
+                </button>
+              </div>
             )}
           </div>
         )}
@@ -366,12 +448,18 @@ export function ReposJitView({
             dir="ltr"
             value={customUrl}
             onChange={(e) => setCustomUrl(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && customUrl.trim() && engineOnline && subscribing === null) {
+                e.preventDefault()
+                handleSubscribe(customUrl)
+              }
+            }}
             placeholder="https://apps.altstore.io"
             className="sf-input flex-1 h-9 px-3 text-[13px] font-mono-tabular"
           />
           <button
             type="button"
-            disabled={!customUrl.trim() || subscribing !== null}
+            disabled={!engineOnline || !customUrl.trim() || subscribing !== null}
             onClick={() => handleSubscribe(customUrl)}
             className="sf-btn-primary h-9 px-4 text-[13px] flex items-center gap-1.5 cursor-pointer"
           >
@@ -413,7 +501,7 @@ export function ReposJitView({
                 ) : (
                   <button
                     type="button"
-                    disabled={subscribing !== null}
+                    disabled={!engineOnline || subscribing !== null}
                     onClick={() => handleSubscribe(repo.url, repo.name)}
                     className="sf-btn-secondary h-8 px-3 text-[12px] shrink-0 cursor-pointer"
                   >
@@ -462,6 +550,7 @@ export function ReposJitView({
               </div>
               <button
                 type="button"
+                disabled={!engineOnline || unsubscribingUrl === cat.url}
                 onClick={() => handleUnsubscribe(cat.url)}
                 className="sf-btn-secondary h-8 px-2.5 text-[12px] text-[#a1a1a6] hover:text-[#e5484d] cursor-pointer"
                 title={tr('إزالة السورس', 'Remove source')}
@@ -472,55 +561,79 @@ export function ReposJitView({
             {cat.error ? (
               <div className="text-[12.5px] text-[#e0a243]">{cat.error}</div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-                {filtered.slice(0, 18).map((app) => (
-                  <div
-                    key={`${cat.url}:${app.bundle_id}`}
-                    className="p-3.5 rounded-[10px] bg-[#141415] border border-[rgba(237,237,237,0.07)] flex flex-col justify-between gap-3"
-                  >
-                    <div className="flex items-start gap-3">
-                      {app.icon_url ? (
-                        <img
-                          src={app.icon_url}
-                          alt={app.name}
-                          className="w-10 h-10 rounded-[9px] object-cover shrink-0 bg-[#232325]"
-                        />
-                      ) : (
-                        <div className="w-10 h-10 rounded-[9px] bg-[#232325] shrink-0" />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[13.5px] font-medium text-[#ededed] truncate">
-                            {app.name}
-                          </span>
-                          <span className="sf-keycap text-[10px]">v{app.version}</span>
-                        </div>
-                        {app.subtitle && (
-                          <p className="text-[12px] text-[#85858b] mt-0.5 line-clamp-2">{app.subtitle}</p>
+              <>
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                  {(expandedCatalogs.has(cat.url) ? filtered : filtered.slice(0, 18)).map((app, idx) => (
+                    <div
+                      key={`${cat.url}:${app.bundle_id || app.name}:${idx}`}
+                      className="p-3.5 rounded-[10px] bg-[#141415] border border-[rgba(237,237,237,0.07)] flex flex-col justify-between gap-3"
+                    >
+                      <div className="flex items-start gap-3">
+                        {app.icon_url ? (
+                          <img
+                            src={app.icon_url}
+                            alt={app.name}
+                            className="w-10 h-10 rounded-[9px] object-cover shrink-0 bg-[#232325]"
+                          />
+                        ) : (
+                          <div className="w-10 h-10 rounded-[9px] bg-[#232325] shrink-0" />
                         )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[13.5px] font-medium text-[#ededed] truncate" dir="ltr">
+                              {app.name}
+                            </span>
+                            <span className="sf-keycap text-[10px]" dir="ltr">
+                              v{app.version}
+                            </span>
+                          </div>
+                          {app.subtitle && (
+                            <p className="text-[12px] text-[#85858b] mt-0.5 line-clamp-2">{app.subtitle}</p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-[rgba(237,237,237,0.06)]">
+                        <span className="text-[11px] font-mono-tabular text-[#85858b]" dir="ltr">
+                          {app.size_bytes > 0 ? formatBytes(app.size_bytes) : app.developer || 'IPA'}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!engineOnline || downloadingKey !== null}
+                          onClick={() => handleFetchIpa(app.download_url, app.name)}
+                          className="sf-btn-secondary h-7 px-2.5 text-[12px] flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Download size={12} />
+                          <span>
+                            {downloadingKey === app.download_url
+                              ? tr('جاري التحميل...', 'Fetching...')
+                              : tr('فتح في المنصة', 'Open in Workbench')}
+                          </span>
+                        </button>
                       </div>
                     </div>
-                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-[rgba(237,237,237,0.06)]">
-                      <span className="text-[11px] font-mono-tabular text-[#85858b]">
-                        {app.size_bytes > 0 ? formatBytes(app.size_bytes) : app.developer || 'IPA'}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={downloadingKey !== null}
-                        onClick={() => handleFetchIpa(app.download_url, app.name)}
-                        className="sf-btn-secondary h-7 px-2.5 text-[12px] flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Download size={12} />
-                        <span>
-                          {downloadingKey === app.download_url
-                            ? tr('جاري التحميل...', 'Fetching...')
-                            : tr('فتح في المنصة', 'Open in Workbench')}
-                        </span>
-                      </button>
-                    </div>
+                  ))}
+                </div>
+                {filtered.length > 18 && (
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedCatalogs((prev) => {
+                          const next = new Set(prev)
+                          if (next.has(cat.url)) next.delete(cat.url)
+                          else next.add(cat.url)
+                          return next
+                        })
+                      }
+                      className="sf-btn-secondary h-8 px-3 text-[12px] cursor-pointer"
+                    >
+                      {expandedCatalogs.has(cat.url)
+                        ? tr('عرض أقل (أول 18 تطبيق)', 'Show fewer (first 18)')
+                        : tr(`عرض كل التطبيقات (${filtered.length})`, `Show all ${filtered.length} apps`)}
+                    </button>
                   </div>
-                ))}
-              </div>
+                )}
+              </>
             )}
           </div>
         )

@@ -75,7 +75,10 @@ struct SFPrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 15, weight: .semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
             .foregroundColor(isDisabled ? SFTheme.textMuted : SFTheme.deepest)
+            .padding(.horizontal, 12)
             .frame(maxWidth: .infinity)
             .frame(height: height)
             .background(isDisabled ? SFTheme.surfaceRaised : SFTheme.textPrimary)
@@ -91,7 +94,10 @@ struct SFSecondaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 14, weight: .medium))
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
             .foregroundColor(SFTheme.textPrimary)
+            .padding(.horizontal, 12)
             .frame(maxWidth: .infinity)
             .frame(height: height)
             .background(SFTheme.surfaceRaised)

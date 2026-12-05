@@ -44,7 +44,11 @@ _DEVICE_IO_LOCKS: dict[str, asyncio.Lock] = {}
 _ACTIVE_USB_NORMS: set[str] = set()
 _LAST_DEVICE_INFO: dict[str, dict[str, Any]] = {}
 _LAST_APPS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-_SPRINGBOARD_ICON_CACHE: dict[str, str] = {}
+# (norm_udid, bundle_id) -> data_uri (bounded LRU up to 256 entries)
+_SPRINGBOARD_ICON_CACHE: dict[tuple[str, str], str] = {}
+_SPRINGBOARD_ICON_MISS: dict[tuple[str, str], float] = {}
+_SPRINGBOARD_ICON_CACHE_MAX = 256
+_SPRINGBOARD_ICON_MISS_TTL = 600.0
 _LAST_WIFI_SCAN: tuple[float, list[dict[str, Any]]] = (0.0, [])
 _WIFI_SCAN_TTL_SECONDS = 10.0
 _WIFI_APPS_TTL_SECONDS = 45.0
@@ -424,6 +428,7 @@ def _discover_mdns_ios_hosts_sync(timeout_s: float = 1.8, expected_count: int = 
     try:
         bind_targets = local_ips if local_ips else [""]
         for bind_ip in bind_targets:
+            s: socket.socket | None = None
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -434,10 +439,11 @@ def _discover_mdns_ios_hosts_sync(timeout_s: float = 1.8, expected_count: int = 
                 s.sendto(query, ("224.0.0.251", 5353))
                 sockets_open.append(s)
             except OSError:
-                try:
-                    s.close()
-                except Exception:
-                    pass
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
 
         if not sockets_open:
             return found
@@ -690,7 +696,14 @@ async def _discover_direct_wifi_devices(exclude_norms: set[str], *, force: bool 
             for stale_norm in cached_ip_to_norms.get(ip, []):
                 if _WIFI_DEVICE_MAP.get(stale_norm, ("",))[0] == ip:
                     _WIFI_DEVICE_MAP.pop(stale_norm, None)
-    _LAST_WIFI_SCAN = (time.monotonic(), [dict(d) for d in devices])
+    # Preserve active-transfer Wi-Fi devices in _LAST_WIFI_SCAN so cached polls never drop them
+    active_norms = {n for n, cnt in _ACTIVE_WIFI_OPS.items() if cnt > 0}
+    preserved_active = [
+        dict(d)
+        for d in _LAST_WIFI_SCAN[1]
+        if _norm_udid(d.get("udid")) in active_norms and _norm_udid(d.get("udid")) not in seen_norms
+    ]
+    _LAST_WIFI_SCAN = (time.monotonic(), [dict(d) for d in devices] + preserved_active)
     return devices
 
 
@@ -792,16 +805,17 @@ async def _connect_lockdown(
 
 async def pair_device(udid: str) -> dict[str, Any]:
     """Explicitly trigger iOS 'Trust This Computer' pairing over USB/Wi-Fi."""
-    async with await _connect_lockdown(udid, autopair=True, timeout=25.0) as client:
-        paired = bool(getattr(client, "paired", False))
-        if not paired:
-            await asyncio.wait_for(client.pair(), timeout=20.0)
-            paired = bool(getattr(client, "paired", True))
-        name = str(await asyncio.wait_for(client.get_value(key="DeviceName"), timeout=5.0) or "iPhone")
-        canonical_udid = str(getattr(client, "udid", None) or udid)
-        if paired:
-            _cache_pair_record(canonical_udid, getattr(client, "pair_record", None))
-        return {"ok": paired, "paired": paired, "udid": canonical_udid, "name": name}
+    async with _wifi_op_guard(udid):
+        async with await _connect_lockdown(udid, autopair=True, timeout=25.0) as client:
+            paired = bool(getattr(client, "paired", False))
+            if not paired:
+                await asyncio.wait_for(client.pair(), timeout=20.0)
+                paired = bool(getattr(client, "paired", True))
+            name = str(await asyncio.wait_for(client.get_value(key="DeviceName"), timeout=5.0) or "iPhone")
+            canon_udid = str(getattr(client, "udid", None) or udid)
+            if paired:
+                _cache_pair_record(canon_udid, getattr(client, "pair_record", None))
+            return {"ok": paired, "paired": paired, "udid": canon_udid, "name": name}
 
 
 async def _probe_single_device(serial: str, conn_type: str) -> dict[str, Any]:
@@ -916,18 +930,27 @@ async def list_devices() -> list[dict[str, Any]]:
 
 
 async def enable_wifi_sync(udid: str, enabled: bool = True) -> bool:
-    async with await _connect_lockdown(udid) as client:
-        await client.set_enable_wifi_connections(enabled)
-        if enabled:
-            try:
-                await client.set_value(
-                    True,
-                    domain="com.apple.mobile.wireless_lockdown",
-                    key="EnableWifiDebugging",
-                )
-            except Exception:
-                pass
-        return bool(await client.get_enable_wifi_connections())
+    async with _wifi_op_guard(udid):
+        async with await _connect_lockdown(udid) as client:
+            await client.set_enable_wifi_connections(enabled)
+            if enabled:
+                try:
+                    await client.set_value(
+                        True,
+                        domain="com.apple.mobile.wireless_lockdown",
+                        key="EnableWifiDebugging",
+                    )
+                except Exception:
+                    pass
+            return bool(await client.get_enable_wifi_connections())
+
+
+def _invalidate_device_caches(norm: str) -> None:
+    _LAST_APPS_CACHE.pop(norm, None)
+    for k in [key for key in _SPRINGBOARD_ICON_CACHE if key[0] == norm]:
+        _SPRINGBOARD_ICON_CACHE.pop(k, None)
+    for k in [key for key in _SPRINGBOARD_ICON_MISS if key[0] == norm]:
+        _SPRINGBOARD_ICON_MISS.pop(k, None)
 
 
 async def get_installed_apps_and_profiles(udid: str, *, force: bool = False) -> dict[str, Any]:
@@ -953,8 +976,15 @@ async def get_installed_apps_and_profiles(udid: str, *, force: bool = False) -> 
         if (time.monotonic() - cached_entry[0]) < _WIFI_APPS_TTL_SECONDS:
             return dict(cached_entry[1])
 
+    dev_name: str | None = None
+    ios_ver: str | None = None
     async with _wifi_op_guard(udid):
         async with await _connect_lockdown(udid) as client:
+            try:
+                dev_name = str(getattr(client, "display_name", None) or "") or None
+                ios_ver = str(getattr(client, "product_version", None) or "") or None
+            except Exception:
+                pass
             apps_raw: dict[str, dict[str, Any]] = {}
             async with InstallationProxyService(client) as installer:
                 apps_raw = await asyncio.wait_for(
@@ -974,52 +1004,69 @@ async def get_installed_apps_and_profiles(udid: str, *, force: bool = False) -> 
             except Exception:
                 pass
 
-            # Fetch live SpringBoard PNG icons for sideloaded apps once per session (cached in memory)
+            # Index profiles BEFORE SpringBoard icon fetch so enterprise/custom-profile sideloaded apps get icons too!
+            exact_profiles: dict[str, dict[str, Any]] = {}
+            wildcard_profiles: list[dict[str, Any]] = []
+            for p in profiles_parsed:
+                pat = p.get("bundle_id_pattern") or ""
+                if "*" in pat:
+                    wildcard_profiles.append(p)
+                elif pat:
+                    prev = exact_profiles.get(pat)
+                    if not prev or ((p.get("remaining_seconds") or 0) > (prev.get("remaining_seconds") or 0)):
+                        exact_profiles[pat] = p
+
+            wildcard_profiles.sort(
+                key=lambda wp: (
+                    len((wp.get("bundle_id_pattern") or "").replace("*", "")),
+                    wp.get("remaining_seconds") or 0,
+                ),
+                reverse=True,
+            )
+
+            now_mono = time.monotonic()
             sideload_candidates: list[str] = []
             for bid, meta in apps_raw.items():
                 signer = meta.get("SignerIdentity") or ""
-                if "Apple iPhone OS Application Signing" not in signer and (
+                is_app_store = "Apple iPhone OS Application Signing" in signer
+                is_dev_signer = (not is_app_store) and (
                     "Apple Development" in signer
                     or "iPhone Developer" in signer
                     or "Apple Distribution" in signer
                     or "iPhone Distribution" in signer
-                ):
-                    if bid not in _SPRINGBOARD_ICON_CACHE:
-                        sideload_candidates.append(bid)
+                )
+                is_sideload = (not is_app_store) and (bid in exact_profiles or is_dev_signer)
+                if not is_sideload:
+                    continue
+                cache_key = (norm, bid)
+                if cache_key in _SPRINGBOARD_ICON_CACHE:
+                    continue
+                miss_at = _SPRINGBOARD_ICON_MISS.get(cache_key)
+                if miss_at is not None and (now_mono - miss_at) < _SPRINGBOARD_ICON_MISS_TTL:
+                    continue
+                sideload_candidates.append(bid)
+
             if sideload_candidates:
                 try:
                     async with SpringBoardServicesService(client) as sb:
-                        for bid in sideload_candidates[:12]:
+                        for bid in sideload_candidates[:16]:
+                            cache_key = (norm, bid)
                             try:
                                 png_bytes = await asyncio.wait_for(sb.get_icon_pngdata(bid), timeout=5.0)
                                 if png_bytes and len(png_bytes) > 64:
-                                    _SPRINGBOARD_ICON_CACHE[bid] = (
+                                    if len(_SPRINGBOARD_ICON_CACHE) >= _SPRINGBOARD_ICON_CACHE_MAX:
+                                        _SPRINGBOARD_ICON_CACHE.pop(next(iter(_SPRINGBOARD_ICON_CACHE)), None)
+                                    _SPRINGBOARD_ICON_CACHE[cache_key] = (
                                         "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
                                     )
+                                    _SPRINGBOARD_ICON_MISS.pop(cache_key, None)
+                                else:
+                                    _SPRINGBOARD_ICON_MISS[cache_key] = now_mono
                             except Exception:
+                                _SPRINGBOARD_ICON_MISS[cache_key] = now_mono
                                 continue
                 except Exception:
                     pass
-
-    # Index profiles by exact bundle id and wildcard pattern (preferring most specific + longest remaining)
-    exact_profiles: dict[str, dict[str, Any]] = {}
-    wildcard_profiles: list[dict[str, Any]] = []
-    for p in profiles_parsed:
-        pat = p.get("bundle_id_pattern") or ""
-        if "*" in pat:
-            wildcard_profiles.append(p)
-        elif pat:
-            prev = exact_profiles.get(pat)
-            if not prev or ((p.get("remaining_seconds") or 0) > (prev.get("remaining_seconds") or 0)):
-                exact_profiles[pat] = p
-
-    wildcard_profiles.sort(
-        key=lambda wp: (
-            len((wp.get("bundle_id_pattern") or "").replace("*", "")),
-            wp.get("remaining_seconds") or 0,
-        ),
-        reverse=True,
-    )
 
     apps_list: list[dict[str, Any]] = []
     for bundle_id, meta in apps_raw.items():
@@ -1058,7 +1105,7 @@ async def get_installed_apps_and_profiles(udid: str, *, force: bool = False) -> 
                     or bundle_id.split(".")[-1]
                 ),
                 "version": str(meta.get("CFBundleShortVersionString") or meta.get("CFBundleVersion") or ""),
-                "icon_b64": _SPRINGBOARD_ICON_CACHE.get(bundle_id) if is_sideloaded else None,
+                "icon_b64": _SPRINGBOARD_ICON_CACHE.get((norm, bundle_id)) if is_sideloaded else None,
                 "signer_identity": signer,
                 "is_sideloaded": is_sideloaded,
                 "application_groups": app_groups_list,
@@ -1083,8 +1130,11 @@ async def get_installed_apps_and_profiles(udid: str, *, force: bool = False) -> 
         )
     )
 
+    cached_dev = _LAST_DEVICE_INFO.get(norm, {})
     result = {
         "udid": udid,
+        "device_name": dev_name or cached_dev.get("name"),
+        "ios_version": ios_ver or cached_dev.get("ios_version"),
         "total_user_apps": len(apps_list),
         "sideloaded_count": sum(1 for a in apps_list if a["is_sideloaded"]),
         "profiles_count": len(profiles_parsed),
@@ -1225,8 +1275,10 @@ async def install_signed_ipa(
                         )
 
                         # Phase 2: Install on the SAME unbroken LockdownClient (AFC is already closed)
-                        # Try preferred PackageType first, falling back once on PackageType mismatch (iOS 14-15 / Enterprise)
+                        # Try preferred PackageType first, falling back once on PackageType mismatch using a FRESH InstallationProxyService
                         try:
+                            primary_app_exc: AppInstallError | None = None
+                            retry_with_fallback = False
                             async with InstallationProxyService(client) as installer:
                                 try:
                                     await asyncio.wait_for(
@@ -1251,23 +1303,27 @@ async def install_signed_ipa(
                                         )
                                     )
                                     if retryable_pkg_type and fallback_opts != primary_opts:
-                                        try:
-                                            await asyncio.wait_for(
-                                                installer.send_package(
-                                                    "Install",
-                                                    fallback_opts,
-                                                    _handler,
-                                                    remote_path,
-                                                ),
-                                                timeout=install_timeout_s,
-                                            )
-                                        except AppInstallError as fb_exc:
-                                            cleanup_remote = True
-                                            if "missingpackagepath" in str(fb_exc).lower():
-                                                raise app_exc from None
-                                            raise
+                                        primary_app_exc = app_exc
+                                        retry_with_fallback = True
                                     else:
                                         cleanup_remote = True
+                                        raise
+                            if retry_with_fallback:
+                                async with InstallationProxyService(client) as fallback_installer:
+                                    try:
+                                        await asyncio.wait_for(
+                                            fallback_installer.send_package(
+                                                "Install",
+                                                fallback_opts,
+                                                _handler,
+                                                remote_path,
+                                            ),
+                                            timeout=install_timeout_s,
+                                        )
+                                    except AppInstallError as fb_exc:
+                                        cleanup_remote = True
+                                        if "missingpackagepath" in str(fb_exc).lower() and primary_app_exc is not None:
+                                            raise primary_app_exc from None
                                         raise
                             cleanup_remote = True
                         except AppInstallError:
@@ -1306,8 +1362,8 @@ async def install_signed_ipa(
             if last_exc:
                 raise last_exc
         finally:
-            # Invalidate cached apps/profiles so UI immediately reflects newly installed/renewed expiry
-            _LAST_APPS_CACHE.pop(norm, None)
+            # Invalidate cached apps/profiles/icons so UI immediately reflects newly installed/renewed app
+            _invalidate_device_caches(norm)
 
 
 async def uninstall_app(udid: str, bundle_id: str) -> None:
@@ -1317,7 +1373,7 @@ async def uninstall_app(udid: str, bundle_id: str) -> None:
                 async with InstallationProxyService(client) as installer:
                     await asyncio.wait_for(installer.uninstall(bundle_id), timeout=60.0)
         finally:
-            _LAST_APPS_CACHE.pop(norm, None)
+            _invalidate_device_caches(norm)
 
 
 async def export_pairing_file(udid: str, out_dir: Path | None = None) -> dict[str, Any]:
@@ -1458,11 +1514,13 @@ async def push_files_to_app_documents(
     bundle_id: str,
     local_file_path: str | Path,
     remote_filenames: list[str],
+    *,
+    skip_if_same_size: bool = False,
 ) -> list[str]:
     """Push a local file to one or more paths inside an iOS app's Documents/ folder in ONE session.
 
-    Streams files > 512 KB in 256 KB AFC chunks with dynamic timeouts so large 100+ MB IPAs
-    transfer reliably into iPhone IPA_Vault over Wi-Fi without timeouts or RAM spikes.
+    Streams files > 512 KB in 256 KB AFC chunks into an atomic `.sfpart` file before renaming so
+    large 100+ MB IPAs transfer reliably into iPhone IPA_Vault over Wi-Fi without corrupting partial files.
     """
     src = Path(local_file_path)
     total_size = src.stat().st_size
@@ -1478,34 +1536,51 @@ async def push_files_to_app_documents(
                     parent_dir = posixpath.dirname(remote_path)
                     if parent_dir and parent_dir != "/Documents":
                         await asyncio.wait_for(ha.makedirs(parent_dir), timeout=20.0)
+                    if skip_if_same_size:
+                        try:
+                            existing_st = await asyncio.wait_for(ha.stat(remote_path), timeout=8.0)
+                            if int(existing_st.get("st_size") or -1) == total_size:
+                                delivered.append(remote_path)
+                                continue
+                        except Exception:
+                            pass
                     if total_size <= 512 * 1024:
                         data = await asyncio.to_thread(src.read_bytes)
                         await asyncio.wait_for(ha.set_file_contents(remote_path, data), timeout=30.0)
                     else:
-                        handle = await asyncio.wait_for(ha.fopen(remote_path, "w"), timeout=20.0)
+                        tmp_remote = f"{remote_path}.{uuid.uuid4().hex[:6]}.sfpart"
                         try:
-                            with src.open("rb") as f:
-                                while True:
-                                    chunk = f.read(_AFC_WIFI_CHUNK_SIZE)
-                                    if not chunk:
-                                        break
-                                    if time.monotonic() > deadline:
-                                        raise TimeoutError(f"HouseArrest upload timed out for {src.name}")
-                                    await asyncio.wait_for(
-                                        ha.fwrite(handle, chunk, chunk_size=_AFC_WIFI_CHUNK_SIZE),
-                                        timeout=30.0,
-                                    )
-                        finally:
+                            handle = await asyncio.wait_for(ha.fopen(tmp_remote, "w"), timeout=20.0)
                             try:
-                                await asyncio.wait_for(ha.fclose(handle), timeout=10.0)
+                                with src.open("rb") as f:
+                                    while True:
+                                        chunk = f.read(_AFC_WIFI_CHUNK_SIZE)
+                                        if not chunk:
+                                            break
+                                        if time.monotonic() > deadline:
+                                            raise TimeoutError(f"HouseArrest upload timed out for {src.name}")
+                                        await asyncio.wait_for(
+                                            ha.fwrite(handle, chunk, chunk_size=_AFC_WIFI_CHUNK_SIZE),
+                                            timeout=30.0,
+                                        )
+                            finally:
+                                try:
+                                    await asyncio.wait_for(ha.fclose(handle), timeout=10.0)
+                                except Exception:
+                                    pass
+                            st = await asyncio.wait_for(ha.stat(tmp_remote), timeout=10.0)
+                            written = int(st.get("st_size") or 0)
+                            if written != total_size:
+                                raise OSError(
+                                    f"HouseArrest upload size mismatch ({written} vs {total_size} bytes)"
+                                )
+                            await asyncio.wait_for(ha.rename(tmp_remote, remote_path), timeout=15.0)
+                        except Exception:
+                            try:
+                                await asyncio.wait_for(ha.rm_single(tmp_remote, force=True), timeout=8.0)
                             except Exception:
                                 pass
-                        st = await asyncio.wait_for(ha.stat(remote_path), timeout=10.0)
-                        written = int(st.get("st_size") or 0)
-                        if written != total_size:
-                            raise OSError(
-                                f"HouseArrest upload size mismatch ({written} vs {total_size} bytes)"
-                            )
+                            raise
                     delivered.append(remote_path)
     return delivered
 

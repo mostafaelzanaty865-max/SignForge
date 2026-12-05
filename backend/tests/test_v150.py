@@ -203,12 +203,12 @@ def test_jit_gdb_packet_framing():
     assert _gdb_packet("vAttach;1a4") == b"$vAttach;1a4#cc"
 
 
-def test_v200_version_and_deb_xz_extraction():
+def test_v210_version_and_deb_xz_extraction():
     from core.config import APP_VERSION
     from core.jit_enabler import ensure_ddi_mounted, mount_ddi_for_device
     import inspect
 
-    assert APP_VERSION == "2.0.3"
+    assert APP_VERSION == "2.1.0"
     assert inspect.iscoroutinefunction(ensure_ddi_mounted)
     assert inspect.iscoroutinefunction(mount_ddi_for_device)
 
@@ -233,3 +233,82 @@ def test_v200_version_and_deb_xz_extraction():
         extracted = extract_deb_tweak(deb_path, root / "xz_stage")
         assert len(extracted.dylibs) == 1
         assert extracted.dylibs[0].name == "XzTweak.dylib"
+
+
+def test_v210_deb_zst_libsubstrate_and_drive_letter_rejection():
+    from backports import zstd as bp_zstd
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 1. libsubstrate.dylib short-slot remap -> @rpath/libsubstrate.dylib
+        sub_bin = root / "sub.dylib"
+        sub_bin.write_bytes(_build_synthetic_arm64_macho())
+        inject_load_dylib(sub_bin, "/usr/lib/libsubstrate.dylib")
+        assert remap_legacy_substrate_refs(sub_bin) == 1
+        assert "@rpath/libsubstrate.dylib" in list_macho_load_dylibs(sub_bin)
+
+        # 2. .deb with data.tar.zst decompresses out-of-the-box via backports.zstd
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+            raw = sub_bin.read_bytes()
+            info = tarfile.TarInfo(name="./Library/MobileSubstrate/DynamicLibraries/ZstTweak.dylib")
+            info.size = len(raw)
+            tf.addfile(info, io.BytesIO(raw))
+        tar_zst = bp_zstd.compress(tar_buf.getvalue())
+        ar = bytearray(b"!<arch>\n")
+        hdr = f"{'data.tar.zst':<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(tar_zst):<10}`\n"
+        ar.extend(hdr.encode("ascii"))
+        ar.extend(tar_zst)
+        deb_zst = root / "ZstTweak.deb"
+        deb_zst.write_bytes(bytes(ar))
+
+        extracted = extract_deb_tweak(deb_zst, root / "zst_stage")
+        assert len(extracted.dylibs) == 1
+        assert extracted.dylibs[0].name == "ZstTweak.dylib"
+
+        # 3. Windows drive-letter / traversal entry in .deb tar must be rejected
+        evil_tar = io.BytesIO()
+        with tarfile.open(fileobj=evil_tar, mode="w:gz") as tf:
+            info = tarfile.TarInfo(name="C:/Windows/Evil.dylib")
+            info.size = 4
+            tf.addfile(info, io.BytesIO(b"evil"))
+        evil_gz = evil_tar.getvalue()
+        ar_evil = bytearray(b"!<arch>\n")
+        hdr_e = f"{'data.tar.gz':<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(evil_gz):<10}`\n"
+        ar_evil.extend(hdr_e.encode("ascii"))
+        ar_evil.extend(evil_gz)
+        evil_deb = root / "Evil.deb"
+        evil_deb.write_bytes(bytes(ar_evil))
+        with pytest.raises(ValueError, match="Path traversal rejected"):
+            extract_deb_tweak(evil_deb, root / "evil_stage")
+
+
+def test_v210_semver_prerelease_empty_repos_recursive_backup_and_unc_guard():
+    from api.routes import InspectPathRequest, SideloadRequest
+    from core.repo_directory import parse_saved_repo_urls
+
+    # SemVer prerelease ordering
+    assert is_newer_version("2.0.3-beta1", "2.0.3") is True
+    assert is_newer_version("2.0.3", "2.0.3-beta1") is False
+    assert is_newer_version("2.0.3-alpha1", "2.0.3-beta1") is True
+    assert is_newer_version("2.0.3-beta2", "2.0.3-beta10") is True
+
+    # Explicit empty repo list stays empty (vs None returning defaults)
+    assert parse_saved_repo_urls("[]") == []
+    assert len(parse_saved_repo_urls(None)) >= 2
+
+    # Recursive secret scrubbing inside nested backup dicts
+    nested = {
+        "settings": {"language": "ar", "nested_token": "SECRET", "deep": {"p12_data": "SECRET"}},
+        "repo_sources": [],
+    }
+    env = encrypt_backup_payload(nested, "SignForge-Strong-Pass-2026!")
+    dec = decrypt_backup_payload(env, "SignForge-Strong-Pass-2026!")
+    assert "nested_token" not in dec["settings"]
+    assert "p12_data" not in dec["settings"]["deep"]
+
+    # UNC paths rejected on local API request schemas
+    with pytest.raises(ValueError):
+        InspectPathRequest(ipa_path=r"\\evil-smb\share\app.ipa")
+    with pytest.raises(ValueError):
+        SideloadRequest(ipa_path="//evil-smb/share/app.ipa", device_udid="00008150-0000000000000000")

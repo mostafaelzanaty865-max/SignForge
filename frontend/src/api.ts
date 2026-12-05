@@ -87,6 +87,8 @@ export const api = {
       file_name: string
       file_path: string
       size_bytes: number
+      has_rppairing?: boolean
+      requires_usb_for_rppairing?: boolean
     }>(`/api/devices/${encodeURIComponent(udid)}/pairing-file`, { method: 'POST' }),
 
   inspectIpaPath: (ipaPath: string) =>
@@ -308,10 +310,14 @@ export const api = {
     ),
 
   mountDdi: (udid: string) =>
-    req<{ ok: boolean; udid: string; device_name?: string; ios_version?: string; detail?: string }>(
-      `/api/jit/mount-ddi/${encodeURIComponent(udid)}`,
-      { method: 'POST' },
-    ),
+    req<{
+      ok: boolean
+      udid: string
+      device_name?: string
+      ios_version?: string
+      detail?: string
+      error?: string
+    }>(`/api/jit/mount-ddi/${encodeURIComponent(udid)}`, { method: 'POST' }),
 
   // v1.5.0: Open-Source Repo Directory & Smart Updates
   repoCatalog: () =>
