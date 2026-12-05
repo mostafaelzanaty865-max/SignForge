@@ -1,7 +1,8 @@
 # SignForge
 
 [![Latest Release](https://img.shields.io/github/v/release/mostafaelzanaty865-max/SignForge?color=3b82f6&label=Release)](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest)
-[![Windows CI](https://github.com/mostafaelzanaty865-max/SignForge/actions/workflows/ci-release.yml/badge.svg)](https://github.com/mostafaelzanaty865-max/SignForge/actions/workflows/ci-release.yml)
+[![Website](https://img.shields.io/badge/Website-SignForge%20Pages-3b82f6)](https://mostafaelzanaty865-max.github.io/SignForge/)
+[![CI & Release](https://github.com/mostafaelzanaty865-max/SignForge/actions/workflows/ci-release.yml/badge.svg)](https://github.com/mostafaelzanaty865-max/SignForge/actions/workflows/ci-release.yml)
 [![iOS Build](https://github.com/mostafaelzanaty865-max/SignForge/actions/workflows/ios-build.yml/badge.svg)](https://github.com/mostafaelzanaty865-max/SignForge/actions/workflows/ios-build.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-4cc38a.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20iOS%2015%E2%80%9327-19191b)](#quick-start)
@@ -10,7 +11,9 @@
 
 > **منظومة مفتوحة المصدر متكاملة (ويندوز + ماك + لينكس + أداة CLI بلغة Rust + تطبيق آيفون وحاوية بلا حدود) لتوقيع وحقن التويكات `.dylib`/`.deb` وتفعيل JIT بضغطة زر مع تحميل DDI تلقائياً، ومزامنة تلقائية لملفات IPA إلى خزنة الآيفون من اليوم الأول، وتثبيت مستقل على الشاشة الرئيسية بدون كمبيوتر عبر محرك Rust ثنائي المراحل فائق الثبات، وتشغيل عدة تطبيقات معاً عبر `LiveProcess`، وإشعارات فورية من 3 طبقات حتى iOS 27.**
 
-[Quick Start](#quick-start) · [Multi-App Multitask & Zero-Delay Notifications](docs/MULTITASK_AND_NOTIFICATIONS.md) · [Architecture](#architecture) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+[Website & Downloads](https://mostafaelzanaty865-max.github.io/SignForge/) · [Quick Start](#quick-start) · [1-Tap iOS Repo (`repo.json`)](https://mostafaelzanaty865-max.github.io/SignForge/repo.json) · [Multi-App Multitask & Zero-Delay Notifications](docs/MULTITASK_AND_NOTIFICATIONS.md) · [Architecture](#architecture) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+
+> **Official AltStore / SideStore / Feather Source:** `https://mostafaelzanaty865-max.github.io/SignForge/repo.json` — or open the [SignForge Website](https://mostafaelzanaty865-max.github.io/SignForge/#ios-source) on iPhone for 1-tap **Add to SideStore / AltStore / Feather**.
 
 ![SignForge Signing Workbench](docs/screenshots/workbench-en.png)
 

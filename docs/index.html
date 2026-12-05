@@ -1,0 +1,1311 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SignForge — Open-Source iOS Sideloading Studio</title>
+  <meta name="description" content="Open-source iOS sideloading studio, Mach-O tweak injector, 1-tap wireless JIT enabler, and native Zero-PC iPhone companion with unlimited Multi-App Container for Windows, macOS, Linux, CLI, and iOS 15–27." />
+  <meta name="theme-color" content="#0E0E10" />
+  <link rel="icon" type="image/png" href="./icon.png" />
+
+  <!-- Open Graph / Social Preview -->
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://mostafaelzanaty865-max.github.io/SignForge/" />
+  <meta property="og:title" content="SignForge — Open-Source iOS Sideloading Studio" />
+  <meta property="og:description" content="Sign, patch, inject .deb/.dylib tweaks, enable wireless JIT, and auto-renew iOS apps across Windows, macOS, Linux, Pure-Rust CLI, and iPhone (iOS 15–27)." />
+  <meta property="og:image" content="https://mostafaelzanaty865-max.github.io/SignForge/social-preview.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
+
+  <!-- X / Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="SignForge — Open-Source iOS Sideloading Studio" />
+  <meta name="twitter:description" content="Cross-platform iOS sideloading, Mach-O tweak injection, wireless JIT, and Zero-PC iPhone renewal with Multi-App Container (iOS 15–27)." />
+  <meta name="twitter:image" content="https://mostafaelzanaty865-max.github.io/SignForge/social-preview.png" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+
+  <style>
+    :root {
+      --bg: #0E0E10;
+      --surface: #141416;
+      --surface-2: #1B1B1F;
+      --surface-hover: #222227;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --text: #F4F4F5;
+      --text-secondary: #A1A1AA;
+      --text-muted: #71717A;
+      --accent: #3B82F6;
+      --accent-soft: rgba(59, 130, 246, 0.14);
+      --ok: #22C55E;
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-ar: "IBM Plex Sans Arabic", "Inter", -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html {
+      scroll-behavior: smooth;
+      background-color: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      font-size: 15px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    html[dir="rtl"] body {
+      font-family: var(--font-ar);
+    }
+
+    a { color: inherit; text-decoration: none; }
+    button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
+    button:focus-visible, a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Navigation */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background-color: rgba(14, 14, 16, 0.88);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav-inner {
+      height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+
+    .brand img {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      display: block;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      color: var(--text-secondary);
+      font-size: 14px;
+    }
+
+    .nav-links a {
+      transition: color 140ms var(--ease);
+    }
+
+    .nav-links a:hover { color: var(--text); }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .lang-btn {
+      height: 34px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      font-size: 13px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+    }
+
+    .lang-btn:hover {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    .nav-gh {
+      height: 34px;
+      padding: 0 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+    }
+
+    .nav-gh:hover {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 64px 0 48px;
+    }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 36px;
+    }
+
+    .hero-head {
+      max-width: 720px;
+    }
+
+    .meta-strip {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+
+    .meta-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ok);
+      flex-shrink: 0;
+    }
+
+    .accent-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+
+    h1 {
+      font-size: clamp(32px, 4.6vw, 48px);
+      line-height: 1.12;
+      font-weight: 600;
+      letter-spacing: -0.028em;
+      color: var(--text);
+      margin-bottom: 16px;
+    }
+
+    html[dir="rtl"] h1 { letter-spacing: 0; line-height: 1.24; }
+
+    .hero-sub {
+      font-size: 16px;
+      line-height: 1.65;
+      color: var(--text-secondary);
+      max-width: 620px;
+      margin-bottom: 28px;
+    }
+
+    .hero-cta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .btn-primary {
+      height: 44px;
+      padding: 0 20px;
+      border-radius: var(--radius-sm);
+      background: var(--text);
+      color: var(--bg);
+      font-size: 14px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      transition: opacity 140ms var(--ease), transform 120ms var(--ease);
+    }
+
+    .btn-primary:hover { opacity: 0.9; }
+    .btn-primary:active { transform: scale(0.985); }
+
+    .btn-secondary {
+      height: 44px;
+      padding: 0 18px;
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-2);
+      border-color: rgba(255, 255, 255, 0.22);
+    }
+
+    /* Product Preview Showcase */
+    .showcase-frame {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 12px;
+    }
+
+    .showcase-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 4px 4px 12px;
+    }
+
+    .tab-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .tab-btn {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      border: 1px solid transparent;
+      transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+    }
+
+    .tab-btn:hover { color: var(--text); background: var(--surface-2); }
+
+    .tab-btn.active {
+      background: var(--surface-2);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    .showcase-caption {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .showcase-stage {
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: #0A0A0C;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 360px;
+    }
+
+    .showcase-stage img {
+      display: block;
+      width: 100%;
+      height: auto;
+      max-height: 640px;
+      object-fit: contain;
+    }
+
+    .showcase-stage.phone-view {
+      padding: 24px 16px;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+
+    .showcase-stage.phone-view img {
+      width: auto;
+      max-height: 540px;
+      border-radius: 22px;
+      border: 1px solid var(--border-strong);
+    }
+
+    /* Sections */
+    section {
+      padding: 56px 0;
+      border-top: 1px solid var(--border);
+    }
+
+    .section-head {
+      max-width: 640px;
+      margin-bottom: 32px;
+    }
+
+    .section-kicker {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--accent);
+      margin-bottom: 8px;
+      display: block;
+    }
+
+    h2 {
+      font-size: 26px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+      margin-bottom: 8px;
+    }
+
+    html[dir="rtl"] h2 { letter-spacing: 0; }
+
+    .section-desc {
+      color: var(--text-secondary);
+      font-size: 15px;
+    }
+
+    /* Asymmetric Capabilities Grid */
+    .cap-grid {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 24px;
+    }
+
+    .col-7 { grid-column: span 7; }
+    .col-5 { grid-column: span 5; }
+    .col-6 { grid-column: span 6; }
+    .col-4 { grid-column: span 4; }
+    .col-12 { grid-column: span 12; }
+
+    .card-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-secondary);
+      margin-bottom: 16px;
+    }
+
+    .card h3 {
+      font-size: 16px;
+      font-weight: 600;
+      margin-bottom: 8px;
+      letter-spacing: -0.01em;
+    }
+
+    html[dir="rtl"] .card h3 { letter-spacing: 0; }
+
+    .card p {
+      font-size: 14px;
+      color: var(--text-secondary);
+      line-height: 1.6;
+    }
+
+    .spec-list {
+      list-style: none;
+      margin-top: 16px;
+      display: grid;
+      gap: 8px;
+    }
+
+    .spec-list li {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .spec-bullet {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+      transform: translateY(-2px);
+    }
+
+    /* Source Box (AltStore / SideStore / Feather) */
+    .source-panel {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      padding: 28px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: 28px;
+      align-items: center;
+    }
+
+    .source-url-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 8px 8px 14px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      margin-top: 16px;
+      direction: ltr;
+    }
+
+    .source-url-box code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+
+    .copy-btn {
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 500;
+      flex-shrink: 0;
+      transition: background-color 140ms var(--ease);
+    }
+
+    .copy-btn:hover { background: var(--surface-hover); }
+
+    .source-actions {
+      display: grid;
+      gap: 10px;
+    }
+
+    .source-link {
+      height: 44px;
+      padding: 0 16px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 14px;
+      font-weight: 500;
+      transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+    }
+
+    .source-link:hover {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    .source-link.primary-source {
+      background: var(--accent-soft);
+      border-color: rgba(59, 130, 246, 0.35);
+      color: var(--text);
+    }
+
+    .source-link span.tag {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Downloads Table */
+    .dl-table {
+      width: 100%;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      background: var(--surface);
+    }
+
+    .dl-row {
+      display: grid;
+      grid-template-columns: 200px minmax(0, 1fr) 120px auto;
+      align-items: center;
+      gap: 16px;
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      transition: background-color 140ms var(--ease);
+    }
+
+    .dl-row:last-child { border-bottom: none; }
+    .dl-row.dl-header {
+      background: var(--surface-2);
+      font-size: 12px;
+      color: var(--text-muted);
+      font-weight: 500;
+      padding: 12px 20px;
+    }
+    .dl-row:not(.dl-header):hover { background: rgba(255, 255, 255, 0.02); }
+
+    .dl-platform {
+      font-weight: 500;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .dl-desc {
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .dl-size {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+      text-align: end;
+    }
+
+    .dl-btns {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      justify-content: flex-end;
+    }
+
+    .dl-btn {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background-color 140ms var(--ease);
+      white-space: nowrap;
+    }
+
+    .dl-btn:hover { background: var(--surface-hover); }
+
+    .dl-btn.main {
+      background: var(--text);
+      color: var(--bg);
+      border-color: var(--text);
+    }
+
+    .dl-btn.main:hover { opacity: 0.9; background: var(--text); }
+
+    /* CLI Block */
+    .cli-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      direction: ltr;
+    }
+
+    .cli-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .cli-code {
+      padding: 20px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.75;
+      color: var(--text-secondary);
+      overflow-x: auto;
+    }
+
+    .cli-code .cmd { color: var(--text); }
+    .cli-code .cm { color: var(--text-muted); }
+    .cli-code .ac { color: var(--accent); }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 36px 0 48px;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
+    }
+
+    .footer-links a:hover { color: var(--text); }
+
+    @media (max-width: 880px) {
+      .nav-links { display: none; }
+      .col-7, .col-5, .col-6, .col-4 { grid-column: span 12; }
+      .source-panel { grid-template-columns: 1fr; }
+      .dl-row { grid-template-columns: 1fr; gap: 10px; }
+      .dl-row.dl-header { display: none; }
+      .dl-size { text-align: start; }
+      .dl-btns { justify-content: flex-start; flex-wrap: wrap; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav-inner">
+      <a class="brand" href="#top">
+        <img src="./icon.png" alt="SignForge icon" width="28" height="28" />
+        <span>SignForge</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features" data-i18n="nav_features">Capabilities</a>
+        <a href="#ios-source" data-i18n="nav_source">iOS Repo</a>
+        <a href="#downloads" data-i18n="nav_downloads">Downloads</a>
+        <a href="#cli" data-i18n="nav_cli">Rust CLI</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button id="langToggle" class="lang-btn" type="button" aria-label="Switch language">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          <span id="langLabel">العربية</span>
+        </button>
+        <a class="nav-gh" href="https://github.com/mostafaelzanaty865-max/SignForge" target="_blank" rel="noopener noreferrer">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-1.94c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a10.9 10.9 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.7 5.38-5.26 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <div class="container">
+      <!-- Hero -->
+      <section class="hero" style="border-top:none;">
+        <div class="hero-grid">
+          <div class="hero-head">
+            <div class="meta-strip">
+              <span class="meta-pill"><span class="status-dot"></span><span id="versionBadge">v2.1.0</span></span>
+              <span class="meta-pill">iOS 15–27</span>
+              <span class="meta-pill">Windows · macOS · Linux · iPhone</span>
+              <span class="meta-pill">GPL-3.0</span>
+            </div>
+
+            <h1 data-i18n="hero_title">Sign, tweak, and renew iOS apps without keeping a PC nearby</h1>
+            <p class="hero-sub" data-i18n="hero_sub">
+              SignForge is an open-source sideloading studio across Desktop, Pure-Rust CLI, and a native iOS app. Inject .deb and .dylib tweaks into Mach-O binaries, enable wireless JIT in one tap, run unlimited container apps simultaneously, and auto-renew every 7 days directly on iPhone.
+            </p>
+
+            <div class="hero-cta">
+              <a id="primaryDownloadBtn" class="btn-primary" href="https://github.com/mostafaelzanaty865-max/SignForge/releases/latest">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span id="primaryDownloadLabel">Download for Windows x64</span>
+              </a>
+              <a class="btn-secondary" href="#downloads" data-i18n="cta_all_platforms">All 5 platforms</a>
+              <a class="btn-secondary" href="#ios-source" data-i18n="cta_add_source">Add to SideStore / AltStore</a>
+            </div>
+          </div>
+
+          <!-- Interactive Real Product Preview -->
+          <div class="showcase-frame">
+            <div class="showcase-toolbar">
+              <div class="tab-row" role="tablist" aria-label="Product screens">
+                <button class="tab-btn active" role="tab" aria-selected="true" data-screen="workbench" data-i18n="tab_workbench">Desktop Workbench</button>
+                <button class="tab-btn" role="tab" aria-selected="false" data-screen="shield" data-i18n="tab_shield">7-Day Shield</button>
+                <button class="tab-btn" role="tab" aria-selected="false" data-screen="ios" data-i18n="tab_ios">iPhone All-in-One</button>
+                <button class="tab-btn" role="tab" aria-selected="false" data-screen="repos" data-i18n="tab_repos">Repos & JIT</button>
+                <button class="tab-btn" role="tab" aria-selected="false" data-screen="zeropc" data-i18n="tab_zeropc">Zero-PC Lab</button>
+              </div>
+              <span class="showcase-caption" id="screenCaption">Desktop · Signing workbench</span>
+            </div>
+            <div class="showcase-stage" id="showcaseStage">
+              <img id="screenImgPrimary" src="./screenshots/workbench-en.png" alt="SignForge desktop signing workbench" loading="eager" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Capabilities -->
+      <section id="features">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="kicker_cap">Architecture</span>
+          <h2 data-i18n="cap_title">Built end to end for modern iOS signing</h2>
+          <p class="section-desc" data-i18n="cap_sub">Every layer is open source: native Slot 5 XML + Slot 7 DER signing, Pure-Rust Zero-PC networking, and local-first encrypted vaults.</p>
+        </div>
+
+        <div class="cap-grid">
+          <article class="card col-7">
+            <div class="card-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </div>
+            <h3 data-i18n="c1_title">Zero-PC iPhone Engine & Unlimited Multi-App Container</h3>
+            <p data-i18n="c1_body">SignForge All-in-One combines a Pure-Rust Zero-PC signing engine with LiveContainer and LiveProcess.appex in a single Apple ID slot. Renew standalone apps over LocalDevVPN with zero PC, and run two container apps side by side.</p>
+            <ul class="spec-list">
+              <li><span class="spec-bullet"></span><span data-i18n="c1_b1">Auto-syncs every PC-installed IPA into on-device IPA_Vault for day-one renewal</span></li>
+              <li><span class="spec-bullet"></span><span data-i18n="c1_b2">Simultaneous Multi-App Stage (e.g. music player + messaging running together)</span></li>
+              <li><span class="spec-bullet"></span><span data-i18n="c1_b3">3-tier notifications with live ntfy relay and native app icons</span></li>
+            </ul>
+          </article>
+
+          <article class="card col-5">
+            <div class="card-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+            </div>
+            <h3 data-i18n="c2_title">Mach-O Tweak Injector (.deb & .dylib)</h3>
+            <p data-i18n="c2_body">Inject single or multiple tweaks directly into arm64 and FAT64 binaries on both Desktop and iPhone without jailbreak tools.</p>
+            <ul class="spec-list">
+              <li><span class="spec-bullet"></span><span data-i18n="c2_b1">Built-in .deb unpacking for gzip, xz, lzma, and zstd archives</span></li>
+              <li><span class="spec-bullet"></span><span data-i18n="c2_b2">Automatic CydiaSubstrate and libsubstrate.dylib remapping to @rpath</span></li>
+            </ul>
+          </article>
+
+          <article class="card col-4">
+            <div class="card-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            </div>
+            <h3 data-i18n="c3_title">1-Tap Wireless RSD JIT</h3>
+            <p data-i18n="c3_body">Auto-mounts Developer Disk Images and attaches debugserver over Remote Service Discovery so Dolphin, Pojav, and UTM run with full JIT on iOS 17–27.</p>
+          </article>
+
+          <article class="card col-4">
+            <div class="card-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </div>
+            <h3 data-i18n="c4_title">7-Day Renewal Shield</h3>
+            <p data-i18n="c4_body">Tracks every sideloaded app's exact certificate countdown across USB and Wi-Fi, automatically re-signing before Apple's 7-day Personal Team window expires.</p>
+          </article>
+
+          <article class="card col-4">
+            <div class="card-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            </div>
+            <h3 data-i18n="c5_title">Local-First Encrypted Vault</h3>
+            <p data-i18n="c5_body">Apple credentials never touch third-party servers. Protected with Windows DPAPI, POSIX AES-256-GCM, and iOS Keychain, plus encrypted .sfbak backups.</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- 1-Tap iOS Repo Source -->
+      <section id="ios-source">
+        <div class="source-panel">
+          <div>
+            <span class="section-kicker" data-i18n="kicker_source">Official AltStore / SideStore / Feather Source</span>
+            <h2 data-i18n="source_title">Add SignForge to your iPhone in one tap</h2>
+            <p class="section-desc" data-i18n="source_desc">
+              Subscribe to the official SignForge repository to receive SignForge All-in-One and SignForge Mobile updates straight inside SideStore, AltStore, or Feather.
+            </p>
+            <div class="source-url-box">
+              <code id="repoUrlCode">https://mostafaelzanaty865-max.github.io/SignForge/repo.json</code>
+              <button class="copy-btn" type="button" id="copyRepoBtn" data-i18n="btn_copy">Copy</button>
+            </div>
+          </div>
+
+          <div class="source-actions">
+            <a class="source-link primary-source" href="sidestore://source?url=https://mostafaelzanaty865-max.github.io/SignForge/repo.json">
+              <span data-i18n="src_sidestore">Add to SideStore</span>
+              <span class="tag">sidestore://</span>
+            </a>
+            <a class="source-link" href="altstore://source?url=https://mostafaelzanaty865-max.github.io/SignForge/repo.json">
+              <span data-i18n="src_altstore">Add to AltStore</span>
+              <span class="tag">altstore://</span>
+            </a>
+            <a class="source-link" href="feather://source/https://mostafaelzanaty865-max.github.io/SignForge/repo.json">
+              <span data-i18n="src_feather">Add to Feather</span>
+              <span class="tag">feather://</span>
+            </a>
+            <a class="source-link" href="./repo.json" target="_blank" rel="noopener noreferrer">
+              <span data-i18n="src_json">Inspect raw repo.json</span>
+              <span class="tag">JSON</span>
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <!-- Downloads -->
+      <section id="downloads">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="kicker_dl">Releases</span>
+          <h2 data-i18n="dl_title">Ready-to-run builds for all 5 platforms</h2>
+          <p class="section-desc" data-i18n="dl_sub">Self-contained portable bundles built and smoke-tested on GitHub Actions. No Python or Rust installation required.</p>
+        </div>
+
+        <div class="dl-table">
+          <div class="dl-row dl-header">
+            <div data-i18n="th_platform">Platform</div>
+            <div data-i18n="th_package">Package details</div>
+            <div style="text-align:end;" data-i18n="th_size">Size</div>
+            <div style="text-align:end;" data-i18n="th_download">Download</div>
+          </div>
+
+          <div class="dl-row">
+            <div class="dl-platform"><span class="accent-dot"></span><span>Windows x64</span></div>
+            <div class="dl-desc" data-i18n="dl_win_desc">Portable Tauri desktop app, bundled engine & rcodesign.exe</div>
+            <div class="dl-size">56.8 MB</div>
+            <div class="dl-btns">
+              <a id="dlWinApp" class="dl-btn main" href="https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-v2.1.0-Windows-x64-Portable.zip">Portable .zip</a>
+              <a id="dlWinCli" class="dl-btn" href="https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-CLI-v2.1.0-Windows-x64.exe">CLI .exe</a>
+            </div>
+          </div>
+
+          <div class="dl-row">
+            <div class="dl-platform"><span class="accent-dot"></span><span>macOS</span></div>
+            <div class="dl-desc" data-i18n="dl_mac_desc">Portable bundle (native Intel x64 & Apple Silicon via Rosetta 2)</div>
+            <div class="dl-size">55.0 MB</div>
+            <div class="dl-btns">
+              <a id="dlMacApp" class="dl-btn main" href="https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-v2.1.0-macOS-x64-Portable.tar.gz">Portable .tar.gz</a>
+              <a id="dlMacCli" class="dl-btn" href="https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-CLI-v2.1.0-macOS-x64">CLI binary</a>
+            </div>
+          </div>
+
+          <div class="dl-row">
+            <div class="dl-platform"><span class="accent-dot"></span><span>Linux x64</span></div>
+            <div class="dl-desc" data-i18n="dl_lin_desc">Portable WebKitGTK Tauri shell, bundled engine & rcodesign</div>
+            <div class="dl-size">68.5 MB</div>
+            <div class="dl-btns">
+              <a id="dlLinApp" class="dl-btn main" href="https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-v2.1.0-Linux-x64-Portable.tar.gz">Portable .tar.gz</a>
+              <a id="dlLinCli" class="dl-btn" href="https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-CLI-v2.1.0-Linux-x64">CLI binary</a>
+            </div>
+          </div>
+
+          <div class="dl-row">
+            <div class="dl-platform"><span class="status-dot"></span><span>iOS 15–27</span></div>
+            <div class="dl-desc" data-i18n="dl_ios_desc">SignForge All-in-One (recommended: Zero-PC + Multi-App Container) or standalone</div>
+            <div class="dl-size">10.4 MB</div>
+            <div class="dl-btns">
+              <a id="dlIosAio" class="dl-btn main" href="https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-AllInOne.ipa">All-in-One .ipa</a>
+              <a id="dlIosStd" class="dl-btn" href="https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-iOS.ipa">Mobile .ipa</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Standalone Rust CLI -->
+      <section id="cli">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="kicker_cli">Pure-Rust CLI</span>
+          <h2 data-i18n="cli_title">Zero-dependency automation with signforge-cli</h2>
+          <p class="section-desc" data-i18n="cli_sub">Inspect IPAs, uncrush CgBI icons, inject .deb or .dylib tweaks, benchmark Anisette v3 mirrors, and arm wireless JIT from any terminal.</p>
+        </div>
+
+        <div class="cli-box">
+          <div class="cli-bar">
+            <span>signforge-cli</span>
+            <button class="copy-btn" type="button" id="copyCliBtn" data-i18n="btn_copy">Copy</button>
+          </div>
+          <pre class="cli-code" id="cliSnippet"><span class="cm"># Inspect IPA bundle, architectures & CgBI icon</span>
+<span class="ac">signforge-cli</span> <span class="cmd">inspect ./MyApp.ipa</span>
+
+<span class="cm"># Inject a .deb (gz/xz/lzma/zst) or .dylib tweak with substrate remapping</span>
+<span class="ac">signforge-cli</span> <span class="cmd">inject ./MyApp.ipa ./MyTweak.deb ./MyApp-Tweaked.ipa</span>
+
+<span class="cm"># Enable wireless RSD JIT on iOS 17–27 via LocalDevVPN</span>
+<span class="ac">signforge-cli</span> <span class="cmd">jit ./pairing.mobiledevicepairing 10.7.0.1 com.example.emulator</span>
+
+<span class="cm"># Benchmark Private Anisette v3 mirrors</span>
+<span class="ac">signforge-cli</span> <span class="cmd">anisette-bench</span></pre>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div data-i18n="footer_copy">SignForge — Open-source GPL-3.0 software by Mostafa Elzanaty.</div>
+      <div class="footer-links">
+        <a href="https://github.com/mostafaelzanaty865-max/SignForge" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/mostafaelzanaty865-max/SignForge/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="footer_releases">Releases</a>
+        <a href="https://github.com/mostafaelzanaty865-max/SignForge/blob/main/docs/MULTITASK_AND_NOTIFICATIONS.md" target="_blank" rel="noopener noreferrer" data-i18n="footer_guide">Multitask & Alerts Guide</a>
+        <a href="https://github.com/mostafaelzanaty865-max/SignForge/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer" data-i18n="footer_security">Security</a>
+        <a href="./repo.json" target="_blank" rel="noopener noreferrer">repo.json</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const i18n = {
+        en: {
+          nav_features: "Capabilities",
+          nav_source: "iOS Repo",
+          nav_downloads: "Downloads",
+          nav_cli: "Rust CLI",
+          hero_title: "Sign, tweak, and renew iOS apps without keeping a PC nearby",
+          hero_sub: "SignForge is an open-source sideloading studio across Desktop, Pure-Rust CLI, and a native iOS app. Inject .deb and .dylib tweaks into Mach-O binaries, enable wireless JIT in one tap, run unlimited container apps simultaneously, and auto-renew every 7 days directly on iPhone.",
+          cta_all_platforms: "All 5 platforms",
+          cta_add_source: "Add to SideStore / AltStore",
+          tab_workbench: "Desktop Workbench",
+          tab_shield: "7-Day Shield",
+          tab_ios: "iPhone All-in-One",
+          tab_repos: "Repos & JIT",
+          tab_zeropc: "Zero-PC Lab",
+          kicker_cap: "Architecture",
+          cap_title: "Built end to end for modern iOS signing",
+          cap_sub: "Every layer is open source: native Slot 5 XML + Slot 7 DER signing, Pure-Rust Zero-PC networking, and local-first encrypted vaults.",
+          c1_title: "Zero-PC iPhone Engine & Unlimited Multi-App Container",
+          c1_body: "SignForge All-in-One combines a Pure-Rust Zero-PC signing engine with LiveContainer and LiveProcess.appex in a single Apple ID slot. Renew standalone apps over LocalDevVPN with zero PC, and run two container apps side by side.",
+          c1_b1: "Auto-syncs every PC-installed IPA into on-device IPA_Vault for day-one renewal",
+          c1_b2: "Simultaneous Multi-App Stage (e.g. music player + messaging running together)",
+          c1_b3: "3-tier notifications with live ntfy relay and native app icons",
+          c2_title: "Mach-O Tweak Injector (.deb & .dylib)",
+          c2_body: "Inject single or multiple tweaks directly into arm64 and FAT64 binaries on both Desktop and iPhone without jailbreak tools.",
+          c2_b1: "Built-in .deb unpacking for gzip, xz, lzma, and zstd archives",
+          c2_b2: "Automatic CydiaSubstrate and libsubstrate.dylib remapping to @rpath",
+          c3_title: "1-Tap Wireless RSD JIT",
+          c3_body: "Auto-mounts Developer Disk Images and attaches debugserver over Remote Service Discovery so Dolphin, Pojav, and UTM run with full JIT on iOS 17–27.",
+          c4_title: "7-Day Renewal Shield",
+          c4_body: "Tracks every sideloaded app's exact certificate countdown across USB and Wi-Fi, automatically re-signing before Apple's 7-day Personal Team window expires.",
+          c5_title: "Local-First Encrypted Vault",
+          c5_body: "Apple credentials never touch third-party servers. Protected with Windows DPAPI, POSIX AES-256-GCM, and iOS Keychain, plus encrypted .sfbak backups.",
+          kicker_source: "Official AltStore / SideStore / Feather Source",
+          source_title: "Add SignForge to your iPhone in one tap",
+          source_desc: "Subscribe to the official SignForge repository to receive SignForge All-in-One and SignForge Mobile updates straight inside SideStore, AltStore, or Feather.",
+          btn_copy: "Copy",
+          btn_copied: "Copied",
+          src_sidestore: "Add to SideStore",
+          src_altstore: "Add to AltStore",
+          src_feather: "Add to Feather",
+          src_json: "Inspect raw repo.json",
+          kicker_dl: "Releases",
+          dl_title: "Ready-to-run builds for all 5 platforms",
+          dl_sub: "Self-contained portable bundles built and smoke-tested on GitHub Actions. No Python or Rust installation required.",
+          th_platform: "Platform",
+          th_package: "Package details",
+          th_size: "Size",
+          th_download: "Download",
+          dl_win_desc: "Portable Tauri desktop app, bundled engine & rcodesign.exe",
+          dl_mac_desc: "Portable bundle (native Intel x64 & Apple Silicon via Rosetta 2)",
+          dl_lin_desc: "Portable WebKitGTK Tauri shell, bundled engine & rcodesign",
+          dl_ios_desc: "SignForge All-in-One (recommended: Zero-PC + Multi-App Container) or standalone",
+          kicker_cli: "Pure-Rust CLI",
+          cli_title: "Zero-dependency automation with signforge-cli",
+          cli_sub: "Inspect IPAs, uncrush CgBI icons, inject .deb or .dylib tweaks, benchmark Anisette v3 mirrors, and arm wireless JIT from any terminal.",
+          footer_copy: "SignForge — Open-source GPL-3.0 software by Mostafa Elzanaty.",
+          footer_releases: "Releases",
+          footer_guide: "Multitask & Alerts Guide",
+          footer_security: "Security",
+          os_win: "Download for Windows x64",
+          os_mac: "Download for macOS",
+          os_lin: "Download for Linux x64",
+          os_ios: "Download SignForge All-in-One IPA",
+          cap_workbench: "Desktop · Signing workbench",
+          cap_shield: "Desktop · 7-Day Renewal Shield",
+          cap_ios: "iPhone · Shield, Multitask & 3-Tier Notifications",
+          cap_repos: "Desktop · App Repositories & 1-Tap Wireless JIT",
+          cap_zeropc: "Desktop · Zero-PC Pairing & LAN Companion"
+        },
+        ar: {
+          nav_features: "المميزات",
+          nav_source: "مصدر الآيفون",
+          nav_downloads: "التحميلات",
+          nav_cli: "أداة Rust CLI",
+          hero_title: "وقّع التطبيقات واحقن التويكات وجددها تلقائياً بدون كمبيوتر",
+          hero_sub: "SignForge منصة مفتوحة المصدر لتثبيت وتوقيع تطبيقات iOS على الكمبيوتر و CLI والآيفون. احقن ملفات .deb و .dylib في تطبيقاتك، فعّل JIT لاسلكياً بضغطة واحدة، شغّل عدد لا نهائي من التطبيقات في نفس الوقت، وجدد التوقيع كل 7 أيام مباشرة من الآيفون.",
+          cta_all_platforms: "كل المنصات الـ 5",
+          cta_add_source: "إضافة إلى SideStore / AltStore",
+          tab_workbench: "واجهة التوقيع",
+          tab_shield: "درع الـ 7 أيام",
+          tab_ios: "تطبيق الآيفون الشامل",
+          tab_repos: "المتاجر و JIT",
+          tab_zeropc: "معمل بدون كمبيوتر",
+          kicker_cap: "البنية التقنية",
+          cap_title: "مبني من الصفر لتوقيع تطبيقات iOS الحديثة",
+          cap_sub: "كل طبقة مفتوحة المصدر: توقيع أصلي Slot 5 XML + Slot 7 DER، محرك Rust خالص للآيفون، وخزنة محلية مشفرة.",
+          c1_title: "محرك آيفون بدون كمبيوتر + حاوية تعدد التطبيقات",
+          c1_body: "يجمع SignForge All-in-One بين محرك التوقيع Rust الخالص وحاوية LiveContainer + LiveProcess.appex في خانة حساب Apple ID واحدة. جدّد تطبيقاتك عبر LocalDevVPN وشغّل تطبيقين معاً في نفس الوقت.",
+          c1_b1: "نسخ تلقائي لكل ملف IPA يثبت من الكمبيوتر إلى خزنة IPA_Vault بالآيفون للتجديد الفوري",
+          c1_b2: "ساحة تعدد التطبيقات المتزامنة (مثلاً مشغل موسيقى + تطبيق محادثة في نفس الوقت)",
+          c1_b3: "نظام إشعارات ثلاثي المستويات مع ntfy وأيقونة كل تطبيق",
+          c2_title: "حاقن تويكات Mach-O لملفات .deb و .dylib",
+          c2_body: "احقن تويك واحد أو عدة تويكات مباشرة داخل ملفات arm64 و FAT64 على الكمبيوتر والآيفون بدون جيلبريك.",
+          c2_b1: "فك ضغط مدمج لملفات .deb بصيغ gzip و xz و lzma و zstd",
+          c2_b2: "إعادة توجيه تلقائية لـ CydiaSubstrate و libsubstrate.dylib إلى @rpath",
+          c3_title: "تفعيل JIT لاسلكياً بضغطة واحدة",
+          c3_body: "تركيب تلقائي لصورة المطور (DDI) وتفعيل debugserver عبر RSD لتشغيل محاكيات Dolphin و Pojav و UTM بكامل الأداء على iOS 17–27.",
+          c4_title: "درع التجديد التلقائي كل 7 أيام",
+          c4_body: "يتابع العد التنازلي الدقيق لشهادة كل تطبيق عبر USB والواي فاي، ويجدد التوقيع تلقائياً قبل انتهاء مهلة Apple المجانية.",
+          c5_title: "خزنة مشفرة محلياً بالكامل",
+          c5_body: "بيانات حساب Apple لا تخرج أبداً لسيرفرات خارجية. محمية عبر Windows DPAPI و AES-256-GCM و iOS Keychain مع نسخ احتياطي مشفر .sfbak.",
+          kicker_source: "مصدر AltStore / SideStore / Feather الرسمي",
+          source_title: "أضف SignForge على آيفونك بضغطة واحدة",
+          source_desc: "اشترك في المصدر الرسمي للحصول على تحديثات SignForge All-in-One و SignForge Mobile مباشرة داخل SideStore أو AltStore أو Feather.",
+          btn_copy: "نسخ",
+          btn_copied: "تم النسخ",
+          src_sidestore: "إضافة إلى SideStore",
+          src_altstore: "إضافة إلى AltStore",
+          src_feather: "إضافة إلى Feather",
+          src_json: "عرض ملف repo.json",
+          kicker_dl: "الإصدارات",
+          dl_title: "نسخ جاهزة للتشغيل الفوري على كل المنصات الـ 5",
+          dl_sub: "حزم محمولة مستقلة مبنية ومختبرة تلقائياً عبر GitHub Actions بدون الحاجة لتثبيت Python أو Rust.",
+          th_platform: "المنصة",
+          th_package: "تفاصيل الحزمة",
+          th_size: "الحجم",
+          th_download: "التحميل",
+          dl_win_desc: "تطبيق Tauri محمول للويندوز مع المحرك المدمج و rcodesign.exe",
+          dl_mac_desc: "حزمة محمولة لماك (تعمل نيتف على Intel وعبر Rosetta 2 على Apple Silicon)",
+          dl_lin_desc: "تطبيق Tauri محمول للينكس مع المحرك المدمج و rcodesign",
+          dl_ios_desc: "نسخة All-in-One الشاملة (الموصى بها: بدون كمبيوتر + الحاوية) أو النسخة المستقلة",
+          kicker_cli: "أداة Rust CLI المستقلة",
+          cli_title: "أتمتة سريعة بدون أي اعتماديات عبر signforge-cli",
+          cli_sub: "افحص ملفات IPA وفك ضغط أيقونات CgBI واحقن تويكات .deb/.dylib واختبر سيرفرات Anisette v3 وفعّل JIT من سطر الأوامر.",
+          footer_copy: "SignForge — مشروع مفتوح المصدر برخصة GPL-3.0 بواسطة مصطفى الزناتي.",
+          footer_releases: "الإصدارات",
+          footer_guide: "دليل التعدد والإشعارات",
+          footer_security: "الأمان",
+          os_win: "تحميل لنظام Windows x64",
+          os_mac: "تحميل لنظام macOS",
+          os_lin: "تحميل لنظام Linux x64",
+          os_ios: "تحميل SignForge All-in-One للآيفون",
+          cap_workbench: "الكمبيوتر · واجهة التوقيع والباتش",
+          cap_shield: "الكمبيوتر · درع التجديد كل 7 أيام",
+          cap_ios: "الآيفون · الدرع وتعدد التطبيقات والإشعارات",
+          cap_repos: "الكمبيوتر · المتاجر وتفعيل JIT اللاسلكي",
+          cap_zeropc: "الكمبيوتر · معمل الاقتران بدون كمبيوتر"
+        }
+      };
+
+      const releaseUrls = {
+        version: "2.1.0",
+        winApp: "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-v2.1.0-Windows-x64-Portable.zip",
+        winCli: "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-CLI-v2.1.0-Windows-x64.exe",
+        macApp: "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-v2.1.0-macOS-x64-Portable.tar.gz",
+        macCli: "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-CLI-v2.1.0-macOS-x64",
+        linApp: "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-v2.1.0-Linux-x64-Portable.tar.gz",
+        linCli: "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-CLI-v2.1.0-Linux-x64",
+        iosAio: "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-AllInOne.ipa",
+        iosStd: "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-iOS.ipa"
+      };
+
+      let currentLang = localStorage.getItem("sf_lang") === "ar" ? "ar" : "en";
+      let currentScreen = "workbench";
+
+      function detectOS() {
+        const ua = navigator.userAgent || "";
+        if (/iPhone|iPad|iPod/i.test(ua)) return "ios";
+        if (/Mac OS X|Macintosh/i.test(ua)) return "mac";
+        if (/Linux/i.test(ua) && !/Android/i.test(ua)) return "lin";
+        return "win";
+      }
+
+      const visitorOS = detectOS();
+
+      function updatePrimaryCTA() {
+        const btn = document.getElementById("primaryDownloadBtn");
+        const label = document.getElementById("primaryDownloadLabel");
+        const dict = i18n[currentLang];
+        if (visitorOS === "ios") {
+          btn.href = releaseUrls.iosAio;
+          label.textContent = dict.os_ios;
+        } else if (visitorOS === "mac") {
+          btn.href = releaseUrls.macApp;
+          label.textContent = dict.os_mac;
+        } else if (visitorOS === "lin") {
+          btn.href = releaseUrls.linApp;
+          label.textContent = dict.os_lin;
+        } else {
+          btn.href = releaseUrls.winApp;
+          label.textContent = dict.os_win;
+        }
+      }
+
+      function renderScreen(name) {
+        currentScreen = name;
+        const stage = document.getElementById("showcaseStage");
+        const cap = document.getElementById("screenCaption");
+        const dict = i18n[currentLang];
+
+        document.querySelectorAll(".tab-btn").forEach((b) => {
+          const active = b.dataset.screen === name;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-selected", active ? "true" : "false");
+        });
+
+        stage.innerHTML = "";
+        stage.classList.toggle("phone-view", name === "ios");
+
+        if (name === "ios") {
+          cap.textContent = dict.cap_ios;
+          const pics = currentLang === "ar"
+            ? ["./screenshots/ios-shield-ar.png", "./screenshots/ios-notifications-en.png", "./screenshots/ios-settings-en.png"]
+            : ["./screenshots/ios-shield-en.png", "./screenshots/ios-notifications-en.png", "./screenshots/ios-settings-en.png"];
+          pics.forEach((src) => {
+            const img = document.createElement("img");
+            img.src = src;
+            img.alt = "SignForge iOS interface";
+            stage.appendChild(img);
+          });
+          return;
+        }
+
+        const map = {
+          workbench: { src: "./screenshots/workbench-en.png", cap: dict.cap_workbench },
+          shield: { src: currentLang === "ar" ? "./screenshots/shield-ar.png" : "./screenshots/shield-en.png", cap: dict.cap_shield },
+          repos: { src: "./screenshots/repos-jit-en.png", cap: dict.cap_repos },
+          zeropc: { src: "./screenshots/zeropc-en.png", cap: dict.cap_zeropc }
+        };
+        const item = map[name] || map.workbench;
+        cap.textContent = item.cap;
+        const img = document.createElement("img");
+        img.src = item.src;
+        img.alt = item.cap;
+        stage.appendChild(img);
+      }
+
+      function applyLanguage(lang) {
+        currentLang = lang;
+        localStorage.setItem("sf_lang", lang);
+        document.documentElement.lang = lang;
+        document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
+        document.getElementById("langLabel").textContent = lang === "ar" ? "English" : "العربية";
+
+        const dict = i18n[lang];
+        document.querySelectorAll("[data-i18n]").forEach((el) => {
+          const key = el.getAttribute("data-i18n");
+          if (dict[key]) el.textContent = dict[key];
+        });
+
+        updatePrimaryCTA();
+        renderScreen(currentScreen);
+      }
+
+      document.getElementById("langToggle").addEventListener("click", () => {
+        applyLanguage(currentLang === "en" ? "ar" : "en");
+      });
+
+      document.querySelectorAll(".tab-btn").forEach((btn) => {
+        btn.addEventListener("click", () => renderScreen(btn.dataset.screen));
+      });
+
+      function bindCopy(btnId, textFn) {
+        const btn = document.getElementById(btnId);
+        btn.addEventListener("click", async () => {
+          const txt = textFn();
+          try {
+            await navigator.clipboard.writeText(txt);
+          } catch {
+            const ta = document.createElement("textarea");
+            ta.value = txt;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            ta.remove();
+          }
+          btn.textContent = i18n[currentLang].btn_copied;
+          setTimeout(() => { btn.textContent = i18n[currentLang].btn_copy; }, 1600);
+        });
+      }
+
+      bindCopy("copyRepoBtn", () => document.getElementById("repoUrlCode").textContent.trim());
+      bindCopy("copyCliBtn", () => [
+        "signforge-cli inspect ./MyApp.ipa",
+        "signforge-cli inject ./MyApp.ipa ./MyTweak.deb ./MyApp-Tweaked.ipa",
+        "signforge-cli jit ./pairing.mobiledevicepairing 10.7.0.1 com.example.emulator",
+        "signforge-cli anisette-bench"
+      ].join("\n"));
+
+      // Sync download URLs dynamically with latest GitHub Release manifest
+      fetch("https://github.com/mostafaelzanaty865-max/SignForge/releases/latest/download/latest.json")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data || !data.platforms) return;
+          if (data.version) {
+            releaseUrls.version = data.version;
+            document.getElementById("versionBadge").textContent = "v" + data.version;
+          }
+          const p = data.platforms;
+          if (p["windows-x86_64"]) {
+            if (p["windows-x86_64"].url) { releaseUrls.winApp = p["windows-x86_64"].url; document.getElementById("dlWinApp").href = releaseUrls.winApp; }
+            if (p["windows-x86_64"].cli_url) { releaseUrls.winCli = p["windows-x86_64"].cli_url; document.getElementById("dlWinCli").href = releaseUrls.winCli; }
+          }
+          const mac = p["darwin-x86_64"] || p["darwin-aarch64"];
+          if (mac) {
+            if (mac.url) { releaseUrls.macApp = mac.url; document.getElementById("dlMacApp").href = releaseUrls.macApp; }
+            if (mac.cli_url) { releaseUrls.macCli = mac.cli_url; document.getElementById("dlMacCli").href = releaseUrls.macCli; }
+          }
+          if (p["linux-x86_64"]) {
+            if (p["linux-x86_64"].url) { releaseUrls.linApp = p["linux-x86_64"].url; document.getElementById("dlLinApp").href = releaseUrls.linApp; }
+            if (p["linux-x86_64"].cli_url) { releaseUrls.linCli = p["linux-x86_64"].cli_url; document.getElementById("dlLinCli").href = releaseUrls.linCli; }
+          }
+          if (p["ios-arm64"]) {
+            if (p["ios-arm64"].all_in_one_url) { releaseUrls.iosAio = p["ios-arm64"].all_in_one_url; document.getElementById("dlIosAio").href = releaseUrls.iosAio; }
+            if (p["ios-arm64"].standalone_url) { releaseUrls.iosStd = p["ios-arm64"].standalone_url; document.getElementById("dlIosStd").href = releaseUrls.iosStd; }
+          }
+          updatePrimaryCTA();
+        })
+        .catch(() => {});
+
+      applyLanguage(currentLang);
+    })();
+  </script>
+</body>
+</html>

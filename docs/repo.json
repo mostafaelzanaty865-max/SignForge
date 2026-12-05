@@ -1,0 +1,114 @@
+{
+  "name": "SignForge Official Repo",
+  "identifier": "com.signforge.official",
+  "subtitle": "Zero-PC iOS sideloading, 7-Day Renewal Shield, Mach-O tweak injection & Multi-App Container",
+  "description": "Official AltStore, SideStore, and Feather source for SignForge Mobile and SignForge All-in-One. Open-source (GPL-3.0), built in Rust + SwiftUI for iOS 15–27.",
+  "iconURL": "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/icon.png",
+  "headerURL": "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/social-preview.png",
+  "website": "https://mostafaelzanaty865-max.github.io/SignForge/",
+  "tintColor": "#3B82F6",
+  "featuredApps": [
+    "com.kdt.livecontainer",
+    "com.signforge.mobile"
+  ],
+  "apps": [
+    {
+      "name": "SignForge All-in-One",
+      "bundleIdentifier": "com.kdt.livecontainer",
+      "developerName": "Mostafa Elzanaty",
+      "subtitle": "Zero-PC iOS sideloader + Unlimited Multi-App Container in 1 slot",
+      "localizedDescription": "SignForge All-in-One merges SignForge Mobile (Pure-Rust Zero-PC sideloading engine, 7-Day Renewal Shield, on-device .deb/.dylib Mach-O tweak injector, 1-tap RSD JIT enabler, and Live ntfy notification relay) with LiveContainer + LiveProcess.appex so you can run unlimited iOS apps simultaneously in a single Apple ID slot (iOS 15–27).\n\nHighlights:\n• Unlimited container apps + Simultaneous Multi-App Stage (Spotify + WhatsApp side by side)\n• Pure-Rust Zero-PC signing & renewal over LocalDevVPN (no PC required after pairing)\n• Auto-synced IPA Vault for one-tap 7-day renewal\n• On-device .deb (gz/xz/lzma/zst) & .dylib Mach-O tweak injection\n• 1-tap Wireless RSD JIT enabler for emulators\n• Full English & Arabic (RTL) interface",
+      "iconURL": "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/icon.png",
+      "tintColor": "#3B82F6",
+      "category": "utilities",
+      "screenshotURLs": [
+        "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/screenshots/ios-shield-en.png",
+        "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/screenshots/ios-notifications-en.png",
+        "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/screenshots/ios-settings-en.png",
+        "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/screenshots/ios-shield-ar.png"
+      ],
+      "version": "2.1.0",
+      "versionDate": "2026-12-05T05:02:10Z",
+      "versionDescription": "SignForge v2.1.0 (Build 17): comprehensive 5-surface security, reliability, and iOS 27 Multitask audit. Fixes FrontBoard/LCSharedUtils launch separation, cancellable streaming IPA downloads, loopback-locked WebClip server, parallel CgBI icon uncrushing, and bounded .deb (.gz/.xz/.lzma/.zst) Mach-O injection.",
+      "downloadURL": "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-AllInOne.ipa",
+      "size": 10916331,
+      "minOSVersion": "15.0",
+      "versions": [
+        {
+          "version": "2.1.0",
+          "buildVersion": "17",
+          "date": "2026-12-05T05:02:10Z",
+          "localizedDescription": "Comprehensive 5-surface security, reliability, and iOS 27 Multitask polish: reliable FrontBoard/LCSharedUtils handoffs, cancellable streaming IPA downloads, parallel CgBI icons, hardened Pure-Rust Zero-PC core, and 375pt/RTL UI polish.",
+          "downloadURL": "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-AllInOne.ipa",
+          "size": 10916331,
+          "minOSVersion": "15.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [
+          "get-task-allow",
+          "com.apple.security.application-groups",
+          "keychain-access-groups"
+        ],
+        "privacy": {
+          "NSCameraUsageDescription": "Scan SignForge Desktop QR codes to pair your iPhone over Wi-Fi.",
+          "NSLocalNetworkUsageDescription": "Connect to SignForge Desktop Companion and LocalDevVPN on your local network."
+        }
+      }
+    },
+    {
+      "name": "SignForge Mobile",
+      "bundleIdentifier": "com.signforge.mobile",
+      "developerName": "Mostafa Elzanaty",
+      "subtitle": "Standalone Zero-PC iOS sideloader, 7-Day Shield & 1-Tap JIT",
+      "localizedDescription": "Standalone SignForge Mobile (without LiveContainer) powered by a Pure-Rust signing engine. Sign and renew standalone IPAs on-device over LocalDevVPN, inject .deb/.dylib tweaks on-device, enable wireless RSD JIT for emulators, browse AltStore/SideStore repos, and pair seamlessly with SignForge Desktop (Windows, macOS, Linux).",
+      "iconURL": "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/icon.png",
+      "tintColor": "#3B82F6",
+      "category": "utilities",
+      "screenshotURLs": [
+        "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/screenshots/ios-shield-en.png",
+        "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/screenshots/ios-settings-en.png",
+        "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/screenshots/ios-shield-ar.png"
+      ],
+      "version": "2.1.0",
+      "versionDate": "2026-12-05T05:02:10Z",
+      "versionDescription": "SignForge v2.1.0 (Build 17): Pure-Rust Zero-PC core hardening, cancellable streaming IPA downloads, loopback WebClip server, parallel CgBI icons, and 375pt/RTL polish.",
+      "downloadURL": "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-iOS.ipa",
+      "size": 5926133,
+      "minOSVersion": "15.0",
+      "versions": [
+        {
+          "version": "2.1.0",
+          "buildVersion": "17",
+          "date": "2026-12-05T05:02:10Z",
+          "localizedDescription": "Pure-Rust Zero-PC core hardening, cancellable streaming IPA downloads, loopback WebClip server, parallel CgBI icons, and full English & Arabic (RTL) polish.",
+          "downloadURL": "https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-iOS.ipa",
+          "size": 5926133,
+          "minOSVersion": "15.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [
+          "get-task-allow"
+        ],
+        "privacy": {
+          "NSCameraUsageDescription": "Scan SignForge Desktop QR codes to pair your iPhone over Wi-Fi.",
+          "NSLocalNetworkUsageDescription": "Connect to SignForge Desktop Companion and LocalDevVPN on your local network."
+        }
+      }
+    }
+  ],
+  "news": [
+    {
+      "title": "SignForge v2.1.0 Released",
+      "identifier": "signforge-v2-1-0",
+      "caption": "Comprehensive 5-surface audit across Windows, macOS, Linux, Pure-Rust CLI, and iOS 15–27.",
+      "date": "2026-12-05T05:02:10Z",
+      "tintColor": "#3B82F6",
+      "imageURL": "https://raw.githubusercontent.com/mostafaelzanaty865-max/SignForge/main/docs/social-preview.png",
+      "notify": true,
+      "url": "https://github.com/mostafaelzanaty865-max/SignForge/releases/tag/v2.1.0",
+      "appID": "com.kdt.livecontainer"
+    }
+  ]
+}
