@@ -6,10 +6,10 @@ Publisher: Mostafa Elzanaty
 PublisherUrl: https://github.com/mostafaelzanaty865-max/SignForge
 PublisherSupportUrl: https://github.com/mostafaelzanaty865-max/SignForge/issues
 PackageName: SignForge
-PackageUrl: https://github.com/mostafaelzanaty865-max/SignForge
+PackageUrl: https://mostafaelzanaty865-max.github.io/SignForge/
 License: GPL-3.0-or-later
 LicenseUrl: https://github.com/mostafaelzanaty865-max/SignForge/blob/main/LICENSE
-ShortDescription: Open-source iOS sideloading studio, Mach-O tweak injector, 1-tap JIT enabler, unlimited multi-app container, and 7-day auto-renewal suite (iOS 14–27).
+ShortDescription: Open-source iOS sideloading studio, Mach-O tweak injector, 1-tap JIT enabler, unlimited multi-app container, and 7-day auto-renewal suite (iOS 15–27).
 Tags:
   - ios
   - sideloading
@@ -28,7 +28,6 @@ Installers:
       - RelativeFilePath: signforge.exe
         PortableCommandAlias: signforge
     InstallerUrl: https://github.com/mostafaelzanaty865-max/SignForge/releases/download/v2.1.0/SignForge-v2.1.0-Windows-x64-Portable.zip
-    # Update InstallerSha256 from GitHub Release checksum before submitting PR to microsoft/winget-pkgs
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSha256: 14CCEEAD5E25F0DBEE3B6F13BAFE3020BCF698609203712997923EAA20E1DBB1
 ManifestType: singleton
 ManifestVersion: 1.9.0
