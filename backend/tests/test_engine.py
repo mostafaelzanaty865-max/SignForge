@@ -1696,10 +1696,12 @@ def test_v140_security_audit_and_liveprocess_preservation():
     _AUTH_FAILURES.clear()
 
     # 4. send_windows_toast passes user strings purely via env vars (never interpolated into PowerShell script)
+    #    and safely no-ops on non-Windows platforms without spawning PowerShell.
     captured: dict[str, Any] = {}
     import core.auto_refresh as ar_mod
 
     orig_popen = ar_mod.subprocess.Popen
+    orig_platform = ar_mod.sys.platform
     try:
         def _fake_popen(cmd, **kwargs):
             captured["cmd"] = cmd
@@ -1707,9 +1709,15 @@ def test_v140_security_audit_and_liveprocess_preservation():
             return None
 
         ar_mod.subprocess.Popen = _fake_popen  # type: ignore[assignment]
+        ar_mod.sys.platform = "linux"
+        send_windows_toast("Ignored", "Should not spawn on Linux")
+        assert captured == {}
+
+        ar_mod.sys.platform = "win32"
         send_windows_toast("Mostafa\u2019s App", "Body $(calc.exe)")
     finally:
         ar_mod.subprocess.Popen = orig_popen  # type: ignore[assignment]
+        ar_mod.sys.platform = orig_platform
     assert "$env:SF_TOAST_TITLE" in captured["cmd"][-1]
     assert "calc.exe" not in captured["cmd"][-1]
     assert captured["env"]["SF_TOAST_BODY"] == "Body (calc.exe)"

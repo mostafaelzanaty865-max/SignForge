@@ -612,7 +612,11 @@ class CompanionBridgeManager:
     async def start_if_enabled(self) -> None:
         settings = db.get_settings()
         if bool(settings.get("companion_enabled", False)):
-            await self.start(port=get_companion_port())
+            try:
+                await self.start(port=get_companion_port())
+            except Exception as exc:
+                # Never crash main SignForge startup if LAN companion port is already occupied
+                self._last_error = str(exc)
 
     async def start(self, port: int | None = None) -> dict[str, Any]:
         async with self._lock:
@@ -647,6 +651,10 @@ class CompanionBridgeManager:
             async def _run() -> None:
                 try:
                     await server.serve()
+                except SystemExit as exc:
+                    self._last_error = (
+                        f"Companion Bridge failed to bind port {target_port} (already in use; code {exc.code})"
+                    )
                 except Exception as exc:
                     self._last_error = str(exc)
 
@@ -685,7 +693,7 @@ class CompanionBridgeManager:
         if self._task is not None:
             try:
                 await asyncio.wait_for(self._task, timeout=3.0)
-            except (asyncio.TimeoutError, Exception):
+            except (asyncio.TimeoutError, Exception, SystemExit):
                 self._task.cancel()
         self._server = None
         self._task = None

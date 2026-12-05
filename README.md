@@ -162,7 +162,7 @@ signforge/
 ### Option 1: Ready-to-Use Releases (Windows + macOS + Linux + CLI + iPhone)
 1. **Install Apple Drivers on Windows:** Install Apple's 64-bit iTunes drivers from [apple.com/itunes/download/win64](https://www.apple.com/itunes/download/win64) *(recommended for full Bonjour + Wi-Fi discovery; Microsoft Store **Apple Devices** also works)*.
 2. **Download Release v2.1.0** from [**GitHub Releases**](https://github.com/mostafaelzanaty865-max/SignForge/releases/latest):
-   - **`SignForge-v2.1.0-Windows-x64-Portable.zip`** / **`macOS-arm64-Portable.tar.gz`** / **`Linux-x64-Portable.tar.gz`** — extract and run *(no Python or Rust needed)*.
+   - **`SignForge-v2.1.0-Windows-x64-Portable.zip`** / **`macOS-x64-Portable.tar.gz`** / **`Linux-x64-Portable.tar.gz`** — extract and run *(no Python or Rust needed; macOS x64 runs natively on Intel and via Rosetta 2 on Apple Silicon)*.
    - **`SignForge-CLI-v2.1.0-*`** — Standalone zero-dependency Pure-Rust CLI (`inspect`, `inject`, `patch`, `anisette-bench`, `jit`).
    - **`SignForge-AllInOne.ipa`** — *(Recommended)* SignForge Mobile + Unlimited Multi-App Container (`LiveProcess.appex`) in **1 Apple ID slot**.
    - **`SignForge-iOS.ipa`** — Standalone SignForge Mobile app (without Container).

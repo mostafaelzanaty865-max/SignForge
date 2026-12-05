@@ -32,8 +32,8 @@ Comprehensive line-by-line security, stability, UX, and cross-platform audit acr
 - **React Desktop Views (`frontend/src/`):** Fixed `DoctorView` 60-second checklist IDs, offline/error update checker states, and restored language sync; fixed `ReposJitView` `mountDdi` error status, paired-device picker, and search/"Show all" toggles; lifted `WorkbenchView` selections to `App.tsx`, added multi-file + local `.framework`/`.bundle` tweak injection & accurate Watch App ID math; added shared clipboard fallback, global drop-navigation guard, disabled cursor CSS cascade fix, and Wi-Fi `RemotePairing` USB warnings.
 
 ### Fixed — CI/CD, Packaging & Docs
-- Switched macOS release runners to `macos-14` with unified PyInstaller `signforge_engine.spec` + live `/api/health` frozen-engine smoke tests across Windows, macOS, and Linux, plus dynamic asset-verified `latest.json` (zero 404 URLs).
-- Isolated `contents: write` into a dedicated `release-ios` job in `ios-build.yml`, fixed `codemagic.yaml` `--lib` flag & `CFBundleURLTypes[0]`, fixed `winget` `RelativeFilePath: signforge.exe`, added Homebrew `depends_on arch: :arm64`, and fixed the swapped `signforge-cli inject` argument order in `README.md`.
+- Switched macOS release runners to `macos-15-intel` (`macOS-x64`, Intel + Apple Silicon via Rosetta 2) with unified PyInstaller `signforge_engine.spec` + live `/api/health` frozen-engine smoke tests across Windows, macOS, and Linux, plus dynamic asset-verified `latest.json` (zero 404 URLs).
+- Isolated `contents: write` into a dedicated `release-ios` job in `ios-build.yml`, fixed `codemagic.yaml` `--lib` flag & `CFBundleURLTypes[0]`, fixed `winget` `RelativeFilePath: signforge.exe`, updated Homebrew cask to `macOS-x64-Portable.tar.gz`, and fixed the swapped `signforge-cli inject` argument order in `README.md`.
 
 ---
 

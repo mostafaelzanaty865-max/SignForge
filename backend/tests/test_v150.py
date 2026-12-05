@@ -236,7 +236,10 @@ def test_v210_version_and_deb_xz_extraction():
 
 
 def test_v210_deb_zst_libsubstrate_and_drive_letter_rejection():
-    from backports import zstd as bp_zstd
+    try:
+        from compression import zstd as zstd_mod  # type: ignore[import-not-found]
+    except ImportError:
+        from backports import zstd as zstd_mod  # type: ignore[import-not-found]
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -247,14 +250,14 @@ def test_v210_deb_zst_libsubstrate_and_drive_letter_rejection():
         assert remap_legacy_substrate_refs(sub_bin) == 1
         assert "@rpath/libsubstrate.dylib" in list_macho_load_dylibs(sub_bin)
 
-        # 2. .deb with data.tar.zst decompresses out-of-the-box via backports.zstd
+        # 2. .deb with data.tar.zst decompresses out-of-the-box via stdlib compression.zstd or backports.zstd
         tar_buf = io.BytesIO()
         with tarfile.open(fileobj=tar_buf, mode="w") as tf:
             raw = sub_bin.read_bytes()
             info = tarfile.TarInfo(name="./Library/MobileSubstrate/DynamicLibraries/ZstTweak.dylib")
             info.size = len(raw)
             tf.addfile(info, io.BytesIO(raw))
-        tar_zst = bp_zstd.compress(tar_buf.getvalue())
+        tar_zst = zstd_mod.compress(tar_buf.getvalue())
         ar = bytearray(b"!<arch>\n")
         hdr = f"{'data.tar.zst':<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(tar_zst):<10}`\n"
         ar.extend(hdr.encode("ascii"))

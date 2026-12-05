@@ -73,9 +73,9 @@ jobs:
         run: cargo check
 
   verify-macos:
-    name: Verify (macOS Apple Silicon)
+    name: Verify (macOS x64)
     if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: macos-14
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -301,9 +301,9 @@ jobs:
             release/SignForge-CLI-*-Windows-x64.exe
 
   release-macos:
-    name: Release (macOS arm64 + CLI)
+    name: Release (macOS x64 + CLI)
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-14
+    runs-on: macos-15-intel
     timeout-minutes: 45
     permissions:
       contents: write
@@ -338,7 +338,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: bin
-          key: rcodesign-macos-0.29.0
+          key: rcodesign-macos-x64-0.29.0
 
       - name: Install apple-codesign (rcodesign)
         if: steps.cache-rcodesign.outputs.cache-hit != 'true'
@@ -364,22 +364,22 @@ jobs:
         working-directory: src-tauri
         run: cargo build --release
 
-      - name: Build standalone Pure-Rust signforge-cli (macOS arm64)
+      - name: Build standalone Pure-Rust signforge-cli (macOS x64)
         working-directory: mobile-core
         run: |
           cargo build --release --bin signforge-cli
           mkdir -p ../release
           TAG="${GITHUB_REF_NAME#v}"
-          cp target/release/signforge-cli "../release/SignForge-CLI-v${TAG}-macOS-arm64"
-          chmod +x "../release/SignForge-CLI-v${TAG}-macOS-arm64"
-          "../release/SignForge-CLI-v${TAG}-macOS-arm64" version
+          cp target/release/signforge-cli "../release/SignForge-CLI-v${TAG}-macOS-x64"
+          chmod +x "../release/SignForge-CLI-v${TAG}-macOS-x64"
+          "../release/SignForge-CLI-v${TAG}-macOS-x64" version
 
-      - name: Package & smoke-check portable macOS arm64 archive
+      - name: Package & smoke-check portable macOS x64 archive
         shell: bash
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME#v}"
-          BUNDLE="release/SignForge-macOS-arm64"
+          BUNDLE="release/SignForge-macOS-x64"
           mkdir -p "$BUNDLE/bin" "$BUNDLE/engine"
           cp "src-tauri/target/release/signforge" "$BUNDLE/signforge"
           chmod +x "$BUNDLE/signforge"
@@ -405,14 +405,14 @@ jobs:
           wait "$ENG_PID" 2>/dev/null || true
           test "$HEALTHY" -eq 1
 
-          tar -czf "release/SignForge-v${TAG}-macOS-arm64-Portable.tar.gz" -C release "SignForge-macOS-arm64"
+          tar -czf "release/SignForge-v${TAG}-macOS-x64-Portable.tar.gz" -C release "SignForge-macOS-x64"
 
       - name: Upload macOS Release artifacts
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release/SignForge-*-macOS-arm64-Portable.tar.gz
-            release/SignForge-CLI-*-macOS-arm64
+            release/SignForge-*-macOS-x64-Portable.tar.gz
+            release/SignForge-CLI-*-macOS-x64
 
   release-linux:
     name: Release (Linux x64 + CLI)
@@ -575,15 +575,15 @@ jobs:
                   platforms["windows-x86_64"] = entry
 
           if os.environ.get("MAC_OK") == "success":
-              mac_tgz = f"SignForge-v{ver}-macOS-arm64-Portable.tar.gz"
-              mac_cli = f"SignForge-CLI-v{ver}-macOS-arm64"
+              mac_tgz = f"SignForge-v{ver}-macOS-x64-Portable.tar.gz"
+              mac_cli = f"SignForge-CLI-v{ver}-macOS-x64"
               entry = {}
               if not assets or mac_tgz in assets:
                   entry["url"] = f"{base}/{mac_tgz}"
               if not assets or mac_cli in assets:
                   entry["cli_url"] = f"{base}/{mac_cli}"
               if entry:
-                  platforms["darwin-aarch64"] = entry
+                  platforms["darwin-x86_64"] = entry
 
           if os.environ.get("LIN_OK") == "success":
               lin_tgz = f"SignForge-v{ver}-Linux-x64-Portable.tar.gz"

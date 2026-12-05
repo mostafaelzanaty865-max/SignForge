@@ -55,7 +55,7 @@ hiddenimports = (
         "python_multipart",
         "lzma",
         "_lzma",
-        "backports.zstd",
+        *(["compression.zstd"] if sys.version_info >= (3, 14) else ["backports.zstd"]),
         "pymobiledevice3.services.springboard",
         "pymobiledevice3.services.mobile_image_mounter",
     ]
